@@ -756,7 +756,9 @@ fn it_does_not_leak_a_callees_address_allocation_into_the_callers_scope() {
         vec![],
     );
 
-    assert_reject_reason(reason, RuntimeError::AddressAllocationNotInScope { id: 0 });
+    assert_reject_reason(reason, RuntimeError::UnreturnedAddressAllocations {
+        allocation_ids: vec![0],
+    });
 }
 
 #[test]

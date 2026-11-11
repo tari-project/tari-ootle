@@ -1882,6 +1882,24 @@ impl<TStore: StateReader> WorkingState<TStore> {
             });
         }
 
+        let returned_allocations = returned
+            .component_address_allocations()
+            .iter()
+            .map(|a| a.id())
+            .chain(returned.resource_address_allocations().iter().map(|a| a.id()))
+            .collect::<HashSet<_>>();
+        let dangling_allocations = scope
+            .address_allocations_owed()
+            .filter(|id| self.address_allocations.contains_key(*id))
+            .filter(|id| !returned_allocations.contains(*id))
+            .copied()
+            .collect::<Vec<_>>();
+        if !dangling_allocations.is_empty() {
+            return Err(RuntimeError::UnreturnedAddressAllocations {
+                allocation_ids: dangling_allocations,
+            });
+        }
+
         // Update the parent call scope
         debug!(target: LOG_TARGET, "pop_frame:\n{}", scope);
         self.current_call_scope_mut()?.update_from_child_scope(scope, returned);
@@ -3053,6 +3071,129 @@ mod tests {
                 argument: "ResourceAddressRef::Workspace",
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn pop_frame_rejects_unreturned_address_allocations_and_tolerates_inherited_or_consumed() {
+        let mut state = test_working_state();
+        let template_a = TemplateAddress::from_array([0xAA; 32]);
+        let inherited_addr = ComponentAddress::from_array([21u8; ObjectKey::LENGTH]);
+        let consumed_addr = ComponentAddress::from_array([22u8; ObjectKey::LENGTH]);
+        let leaked_comp_addr = ComponentAddress::from_array([23u8; ObjectKey::LENGTH]);
+        let leaked_resx_addr = ResourceAddress::new(ObjectKey::from_array([24u8; ObjectKey::LENGTH]));
+
+        // 1. Inherited allocation passed into child frame need not be returned if left unconsumed
+        let inherited_id = state.new_address_allocation(inherited_addr).unwrap();
+        let arg_val = tari_bor::to_value(&ComponentAddressAllocation::new(inherited_id)).unwrap();
+        let arg_scope = IndexedWellKnownTypes::from_value(&arg_val).unwrap();
+        let child_with_inherited = PushCallFrame::Static {
+            template_address: template_a,
+            module_name: "A".to_string(),
+            arg_scope,
+            entity_id: EntityId::default(),
+        }
+        .into_new_call_frame();
+        state.push_frame(child_with_inherited, 10).unwrap();
+        let consumed_id = state.new_address_allocation(consumed_addr).unwrap();
+        state.use_allocated_address(consumed_id).unwrap();
+        let returned_addr = ComponentAddress::from_array([25u8; ObjectKey::LENGTH]);
+        let returned_id = state.new_address_allocation(returned_addr).unwrap();
+        let returned_val = tari_bor::to_value(&ComponentAddressAllocation::new(returned_id)).unwrap();
+        let returned_types = IndexedWellKnownTypes::from_value(&returned_val).unwrap();
+        state.pop_frame(&returned_types).unwrap();
+        state.use_allocated_address(inherited_id).unwrap();
+        state.use_allocated_address(returned_id).unwrap();
+
+        // 2. Child-created allocations that are neither consumed nor returned fail pop_frame
+        let child_leaking = PushCallFrame::Static {
+            template_address: template_a,
+            module_name: "A".to_string(),
+            arg_scope: IndexedWellKnownTypes::new(),
+            entity_id: EntityId::default(),
+        }
+        .into_new_call_frame();
+        state.push_frame(child_leaking, 10).unwrap();
+        let leaked_comp_id = state.new_address_allocation(leaked_comp_addr).unwrap();
+        let leaked_resx_id = state.new_address_allocation(leaked_resx_addr).unwrap();
+        let err = state.pop_frame(&IndexedWellKnownTypes::new()).unwrap_err();
+        assert_eq!(
+            err.failure_code(),
+            tari_engine_types::commit_result::ExecutionFailureCode::DanglingResources
+        );
+        assert!(matches!(
+            err,
+            RuntimeError::UnreturnedAddressAllocations { ref allocation_ids }
+                if allocation_ids == &vec![leaked_comp_id, leaked_resx_id]
+        ));
+    }
+
+    #[test]
+    fn pop_frame_tracks_nested_inherited_and_returned_resource_allocations() {
+        let mut state = test_working_state();
+        let template_a = TemplateAddress::from_array([0xAA; 32]);
+        let template_b = TemplateAddress::from_array([0xBB; 32]);
+        let root_resx_addr = ResourceAddress::new(ObjectKey::from_array([31u8; ObjectKey::LENGTH]));
+        let child_resx_addr = ResourceAddress::new(ObjectKey::from_array([32u8; ObjectKey::LENGTH]));
+        let grandchild_leaked = ResourceAddress::new(ObjectKey::from_array([33u8; ObjectKey::LENGTH]));
+
+        let root_resx_id = state.new_address_allocation(root_resx_addr).unwrap();
+        let root_arg = IndexedWellKnownTypes::from_value(
+            &tari_bor::to_value(&ResourceAddressAllocation::new(root_resx_id)).unwrap(),
+        )
+        .unwrap();
+
+        // Push child frame receiving root's resource allocation
+        let child = PushCallFrame::Static {
+            template_address: template_a,
+            module_name: "Child".to_string(),
+            arg_scope: root_arg.clone(),
+            entity_id: EntityId::default(),
+        }
+        .into_new_call_frame();
+        state.push_frame(child, 10).unwrap();
+
+        // Child allocates a new resource address and forwards root's allocation to grandchild
+        let child_resx_id = state.new_address_allocation(child_resx_addr).unwrap();
+        let grandchild = PushCallFrame::Static {
+            template_address: template_b,
+            module_name: "Grandchild".to_string(),
+            arg_scope: root_arg,
+            entity_id: EntityId::default(),
+        }
+        .into_new_call_frame();
+        state.push_frame(grandchild, 10).unwrap();
+
+        // Grandchild creates an allocation, consumes it, and exits without returning the inherited root allocation
+        let consumed_in_grandchild = state.new_address_allocation(grandchild_leaked).unwrap();
+        state.use_allocated_address(consumed_in_grandchild).unwrap();
+        state.pop_frame(&IndexedWellKnownTypes::new()).unwrap();
+
+        // Child returns its newly allocated resource address to root; both root and child allocations stay usable
+        let returned_resx = IndexedWellKnownTypes::from_value(
+            &tari_bor::to_value(&ResourceAddressAllocation::new(child_resx_id)).unwrap(),
+        )
+        .unwrap();
+        state.pop_frame(&returned_resx).unwrap();
+        state.use_allocated_address(child_resx_id).unwrap();
+        state.use_allocated_address(root_resx_id).unwrap();
+
+        // A nested frame that creates a resource allocation and neither consumes nor returns it fails pop_frame
+        let leaking_child = PushCallFrame::Static {
+            template_address: template_b,
+            module_name: "Leaking".to_string(),
+            arg_scope: IndexedWellKnownTypes::new(),
+            entity_id: EntityId::default(),
+        }
+        .into_new_call_frame();
+        state.push_frame(leaking_child, 10).unwrap();
+        let leaked_id = state
+            .new_address_allocation(ResourceAddress::new(ObjectKey::from_array([34u8; ObjectKey::LENGTH])))
+            .unwrap();
+        let err = state.pop_frame(&IndexedWellKnownTypes::new()).unwrap_err();
+        assert!(matches!(
+            err,
+            RuntimeError::UnreturnedAddressAllocations { ref allocation_ids } if allocation_ids == &vec![leaked_id]
         ));
     }
 }

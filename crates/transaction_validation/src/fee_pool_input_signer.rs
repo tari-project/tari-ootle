@@ -38,9 +38,9 @@ impl Validator<Transaction> for FeePoolInputSignerValidator {
             .all_inputs_iter()
             .filter_map(|input| input.substate_id().as_validator_fee_pool_address())
             .find(|address| {
-                !transaction
+                transaction
                     .signers_iter()
-                    .any(|signer| is_fee_pool_address_of_claim_key(address, signer))
+                    .all(|signer| !is_fee_pool_address_of_claim_key(address, signer))
             });
 
         if let Some(address) = unsigned_pool {

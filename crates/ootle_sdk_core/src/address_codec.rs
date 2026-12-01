@@ -87,7 +87,10 @@ pub fn parse_address(s: &str) -> Result<ParsedAddress, OotleSdkError> {
     } else if trimmed.starts_with("resource_") {
         let canonical = ResourceAddressStr::parse(trimmed)?.0;
         Ok(ParsedAddress::Resource { canonical })
-    } else if trimmed.starts_with(IDENTITY_HRP_STEM) {
+    } else if trimmed
+        .get(..IDENTITY_HRP_STEM.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(IDENTITY_HRP_STEM))
+    {
         let addr = OotleAddress::decode_bech32(trimmed)
             .map_err(|e| OotleSdkError::Parse(format!("invalid identity address '{trimmed}': {e}")))?;
         Ok(identity_from_ootle_address(&addr))
@@ -331,6 +334,21 @@ mod tests {
         let err = parse_address("component_not_hex").unwrap_err();
         assert_eq!(err.code(), "PARSE");
         let err = parse_address("resource_zzzz").unwrap_err();
+        assert_eq!(err.code(), "PARSE");
+    }
+
+    #[test]
+    fn uppercase_bech32m_identity_address_parses_and_mixed_case_rejected() {
+        let lower = format_identity_address(Network::Esmeralda, &account(), &view(), None).unwrap();
+        let upper = lower.to_ascii_uppercase();
+
+        let parsed_lower = parse_address(&lower).unwrap();
+        let parsed_upper = parse_address(&upper).expect("valid all-uppercase bech32m address must parse");
+        assert_eq!(parsed_upper, parsed_lower);
+
+        let mut mixed = lower.clone();
+        mixed.replace_range(0..1, "O");
+        let err = parse_address(&mixed).unwrap_err();
         assert_eq!(err.code(), "PARSE");
     }
 }

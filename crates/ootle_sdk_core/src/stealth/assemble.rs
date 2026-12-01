@@ -25,7 +25,10 @@
 
 use std::collections::HashMap;
 
-use tari_crypto::{ristretto::RistrettoSecretKey, tari_utilities::ByteArray};
+use tari_crypto::{
+    ristretto::{RistrettoPublicKey, RistrettoSecretKey},
+    tari_utilities::ByteArray,
+};
 use tari_engine_types::stealth::validate_transfer;
 use tari_ootle_transaction::{TransactionBuilder, UnsignedTransaction, args};
 use tari_ootle_wallet_crypto::balance_proof::{
@@ -60,6 +63,25 @@ use crate::{
 fn parse_mask(bytes: &SecretKeyBytes) -> Result<RistrettoSecretKey, OotleSdkError> {
     RistrettoSecretKey::from_canonical_bytes(bytes.as_bytes())
         .map_err(|e| OotleSdkError::Key(format!("invalid aggregate mask: {e}")))
+}
+
+/// Resolves the resource view key shared across `intent.outputs`.
+fn resolve_resource_view_key(intent: &StealthTransferIntent) -> Result<Option<RistrettoPublicKey>, OotleSdkError> {
+    let mut iter = intent.outputs.iter().map(|o| o.resource_view_key.as_ref());
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.any(|vk| vk != first) {
+        return Err(OotleSdkError::Validation(
+            "all outputs in a stealth transfer must share the same resource_view_key".to_string(),
+        ));
+    }
+    match first {
+        Some(pk_bytes) => RistrettoPublicKey::from_canonical_bytes(pk_bytes.as_bytes())
+            .map(Some)
+            .map_err(|e| OotleSdkError::Key(format!("invalid resource_view_key: {e}"))),
+        None => Ok(None),
+    }
 }
 
 /// Builds the [`StealthInputsStatement`] from the intent's stealth inputs + revealed input amount.
@@ -147,10 +169,10 @@ pub fn assemble_stealth_transfer_statement(
         covenant_claims,
     };
 
-    // Full pre-flight: the engine's own validation must accept the statement. `None` view key — the
-    // per-output view-key proofs are validated on the outputs path; here we validate the
-    // transfer-level balance.
-    validate_transfer(&transfer, None)
+    // Full pre-flight: the engine's own validation must accept the statement, including any
+    // viewable-balance proofs generated for a viewable resource.
+    let view_key = resolve_resource_view_key(intent)?;
+    validate_transfer(&transfer, view_key.as_ref())
         .map_err(|e| OotleSdkError::Stealth(format!("transfer validation failed: {e}")))?;
 
     // Build the unsigned transaction around the assembled statement.
@@ -1659,5 +1681,36 @@ mod tests {
             0,
             "only one output carries a revealed slice, so no TakeFromBucket split should be emitted"
         );
+    }
+
+    #[test]
+    fn viewable_resource_stealth_transfer_passes_validation() {
+        let mut intent = balanced_intent(1_000_000, 1_000_000);
+        intent.outputs[0].resource_view_key = Some(pk_bytes(5));
+        let entropy = entropy_for(1, 0x33);
+
+        let partial = assemble_from_intent(&intent, &entropy)
+            .expect("viewable-resource stealth transfer with valid ElGamal proof must pass validate_transfer");
+        let stmt = partial
+            .unsigned()
+            .instructions()
+            .iter()
+            .find_map(|ix| match ix {
+                Instruction::StealthTransfer { statement, .. } => Some(statement),
+                _ => None,
+            })
+            .expect("StealthTransfer instruction");
+        assert!(stmt.outputs_statement.outputs[0].output.viewable_balance_proof.is_some());
+    }
+
+    #[test]
+    fn mixed_resource_view_keys_across_outputs_is_rejected() {
+        let mut intent = balanced_intent(500_000, 1_000_000);
+        intent.outputs[0].resource_view_key = Some(pk_bytes(5));
+        intent.outputs.push(output_spec(500_000));
+        let entropy = entropy_for(2, 0x34);
+
+        let err = assemble_from_intent(&intent, &entropy).unwrap_err();
+        assert_eq!(err.code(), "VALIDATION");
     }
 }

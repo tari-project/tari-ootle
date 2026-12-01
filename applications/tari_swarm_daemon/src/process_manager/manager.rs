@@ -264,6 +264,9 @@ impl ProcessManager {
         let mut instances_to_remove = vec![];
         for instance in self.instance_manager.instances_mut() {
             if !instance.is_running() {
+                if instance.instance_type().is_miner() {
+                    instances_to_remove.push(instance.id());
+                }
                 // Already been checked
                 continue;
             }
@@ -464,15 +467,13 @@ impl ProcessManager {
                 settings,
                 reply,
             } => {
-                let result = match self.executable_manager.get_executable(instance_type) {
-                    Some(executable) => {
+                let result = match self.executable_manager.compile_executable_if_required(instance_type).await {
+                    Ok(executable) => {
                         self.instance_manager
                             .create_instance(executable, instance_type, name, settings)
                             .await
                     },
-                    None => Err(anyhow!(
-                        "No configuration for instance type '{instance_type}'. Please add this to the configuration",
-                    )),
+                    Err(err) => Err(err),
                 };
 
                 if reply.send(result).is_err() {
@@ -872,10 +873,8 @@ impl ProcessManager {
         info!("⛏️ Mining {blocks} block(s)");
         let executable = self
             .executable_manager
-            .get_executable(InstanceType::MinoTariMiner)
-            .ok_or_else(|| {
-                anyhow!("No executable configuration for 'MinoTariMiner'. Please add this to the configuration")
-            })?;
+            .compile_executable_if_required(InstanceType::MinoTariMiner)
+            .await?;
 
         let settings = HashMap::from([("max_blocks".to_string(), blocks.to_string())]);
         let id = self
@@ -890,7 +889,11 @@ impl ProcessManager {
             )
             .await?;
 
-        let status = self.instance_manager.wait(id).await?;
+        let status = self.instance_manager.wait(id).await;
+        if let Err(err) = self.instance_manager.remove_instance(id) {
+            log::warn!("Failed to remove finished miner instance {id}: {err}");
+        }
+        let status = status?;
         if !status.success() {
             return Err(anyhow!("Failed to mine blocks. Process exited with {status}"));
         }

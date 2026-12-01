@@ -3,10 +3,11 @@
 
 use std::{
     collections::HashMap,
-    io::BufReader as StdBufReader,
+    io::{self, BufReader as StdBufReader},
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -670,10 +671,38 @@ impl InstanceManager {
     }
 }
 
+static NEXT_LOG_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Creates a fresh empty log file at `path` by creating a sibling temporary file and renaming it into place.
+/// Replacing via rename rather than truncating in place leaves any concurrent `logfile::map_window` mmap on
+/// the original unlinked inode instead of shrinking a mapped file.
+async fn replace_log_file(path: &Path) -> io::Result<File> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("log");
+    let unique = NEXT_LOG_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{}.{unique}.tmp", std::process::id()));
+
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .await?;
+
+    if let Err(err) = fs::rename(&tmp_path, path).await {
+        let _ = fs::remove_file(&tmp_path).await;
+        return Err(err);
+    }
+
+    Ok(file)
+}
+
 fn forward_logs<R: AsyncRead + Unpin + Send + 'static>(path: PathBuf, reader: R, target: String) {
     let mut lines = BufReader::new(reader).lines();
     task::spawn(async move {
-        let mut log_file = match File::create(path).await {
+        let mut log_file = match replace_log_file(&path).await {
             Ok(file) => file,
             Err(err) => {
                 log::error!("Failed to create log file for {target}: {err}");
@@ -1054,5 +1083,27 @@ mod tests {
         assert_eq!(restarted.base_path(), &initial_path);
         assert_eq!(restarted.base_path_override(), Some(&custom_dir));
         manager.stop_instance(id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replace_log_file_replaces_inode_without_truncating_existing_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stdout.log");
+        let original = b"existing log bytes that may be mmapped\n";
+        fs::write(&path, original).await.unwrap();
+
+        let old_reader = std::fs::File::open(&path).unwrap();
+        let old_ino = old_reader.metadata().unwrap().ino();
+
+        let mut new_writer = replace_log_file(&path).await.unwrap();
+        new_writer.write_all(b"fresh\n").await.unwrap();
+        new_writer.flush().await.unwrap();
+
+        assert_eq!(old_reader.metadata().unwrap().len(), original.len() as u64);
+        let new_ino = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(new_ino, old_ino);
+        assert_eq!(std::fs::read(&path).unwrap(), b"fresh\n");
     }
 }

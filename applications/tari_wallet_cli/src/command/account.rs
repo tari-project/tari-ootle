@@ -55,6 +55,7 @@ pub enum AccountsSubcommand {
 pub struct CreateArgs {
     #[clap(long, alias = "name")]
     pub account_name: Option<String>,
+    #[clap(long)]
     pub is_default: bool,
     #[clap(long, short, alias = "key")]
     pub key_id: Option<u64>,
@@ -108,7 +109,7 @@ async fn handle_create(args: CreateArgs, client: &mut WalletDaemonClient) -> Res
     let resp = client
         .create_account(AccountsCreateRequest {
             account_name: args.account_name,
-            is_default: Some(args.is_default),
+            is_default: args.is_default.then_some(true),
             key_index: args.key_id,
         })
         .await?;
@@ -235,4 +236,39 @@ async fn handle_get(args: GetArgs, client: &mut WalletDaemonClient) -> Result<()
     println!();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::AccountsSubcommand;
+    use crate::{cli::Cli, command::Command};
+
+    #[test]
+    fn accounts_create_parses_without_positional_is_default() {
+        let cli = Cli::try_parse_from(["tari_ootle_wallet_cli", "accounts", "create", "--name", "alice"])
+            .expect("accounts create should not require positional <IS_DEFAULT>");
+        let Command::Accounts(AccountsSubcommand::Create(args)) = cli.command else {
+            panic!("expected Accounts::Create");
+        };
+        assert_eq!(args.account_name.as_deref(), Some("alice"));
+        assert!(!args.is_default);
+        assert_eq!(args.is_default.then_some(true), None);
+
+        let cli = Cli::try_parse_from([
+            "tari_ootle_wallet_cli",
+            "accounts",
+            "create",
+            "--name",
+            "bob",
+            "--is-default",
+        ])
+        .expect("--is-default flag should parse");
+        let Command::Accounts(AccountsSubcommand::Create(args)) = cli.command else {
+            panic!("expected Accounts::Create");
+        };
+        assert!(args.is_default);
+        assert_eq!(args.is_default.then_some(true), Some(true));
+    }
 }

@@ -101,14 +101,11 @@ function parseSubstateAddressParam(raw: string | null): {
   return { input: trimmed, fetchAddress: trimmed, error: null };
 }
 
-function templateBinaryByteLength(binary: unknown): number | null {
-  if (typeof binary === "string") {
-    return Math.floor(binary.length / 2);
+function templateBinaryByteLength(binary: string | null | undefined): number | null {
+  if (typeof binary !== "string") {
+    return null;
   }
-  if (Array.isArray(binary)) {
-    return binary.length;
-  }
-  return null;
+  return Math.floor(binary.length / 2);
 }
 
 function getSubstateType(substate: SubstateValue): string {

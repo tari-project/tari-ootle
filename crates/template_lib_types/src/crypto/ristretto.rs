@@ -169,6 +169,7 @@ mod tests {
 
     #[cfg(feature = "borsh")]
     mod borsh_tests {
+        use borsh::BorshDeserialize;
         use tari_crypto::{
             keys::PublicKey,
             ristretto::{RistrettoPublicKey, RistrettoSecretKey},
@@ -204,8 +205,13 @@ mod tests {
             let decoded_from_expanded: RistrettoPublicKeyBytes = borsh::from_slice(&encoded_expanded).unwrap();
             assert_eq!(decoded_from_expanded, bytes);
 
-            let bad_len = borsh::to_vec(&u32::MAX).unwrap();
-            assert!(borsh::from_slice::<RistrettoPublicKeyBytes>(&bad_len).is_err());
+            for bad_len in [31u32, 33] {
+                let mut buf = borsh::to_vec(&bad_len).unwrap();
+                buf.extend_from_slice(&[0u8; 32]);
+                let mut slice = buf.as_slice();
+                let err = RistrettoPublicKeyBytes::deserialize_reader(&mut slice).unwrap_err();
+                assert_eq!(err.kind(), borsh::io::ErrorKind::InvalidData);
+            }
         }
     }
 }

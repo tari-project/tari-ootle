@@ -171,12 +171,6 @@ pub async fn create_pid_file<P: AsRef<Path>>(path: P, pid: u32) -> anyhow::Resul
 }
 
 async fn check_existing_node_os(base_dir: PathBuf) -> Option<u32> {
-    let process_dir = base_dir.join("processes");
-    if !process_dir.exists() {
-        debug!("VN process directory does not exist");
-        return None;
-    }
-
     if let Ok(pid_str) = fs::read_to_string(base_dir.join(DEFAULT_VALIDATOR_PID_PATH)).await {
         debug!("Found PID file: {}", pid_str);
 
@@ -228,4 +222,27 @@ pub async fn start_validator(
         tx_alert,
         shutdown_signal,
     );
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn check_existing_node_os_finds_running_pid_without_processes_subdir() {
+        let base_dir = std::env::temp_dir().join(format!("tari_watcher_pid_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir).await;
+        fs::create_dir_all(&base_dir).await.unwrap();
+
+        let pid = std::process::id();
+        create_pid_file(base_dir.join(DEFAULT_VALIDATOR_PID_PATH), pid)
+            .await
+            .unwrap();
+        assert!(!base_dir.join("processes").exists());
+
+        let found = check_existing_node_os(base_dir.clone()).await;
+        let _ = fs::remove_dir_all(&base_dir).await;
+
+        assert_eq!(found, Some(pid));
+    }
 }

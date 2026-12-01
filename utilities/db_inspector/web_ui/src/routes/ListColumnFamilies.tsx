@@ -9,7 +9,6 @@ import { useEffect, useState } from "react";
 import { Link as RouterLink, useParams } from "react-router-dom";
 import { useDatabaseCfsList } from "../store/databases.ts";
 
-
 export default function ListColumnFamilies() {
   const theme = useTheme();
   const { dbName } = useParams();

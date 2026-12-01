@@ -213,6 +213,8 @@ pub(crate) fn build_stealth_outputs_statement_from_entropy(
         )));
     }
 
+    let expected_view_key = intent.outputs.first().and_then(|o| o.resource_view_key.as_ref());
+
     // Build each witness; accumulate the aggregated output mask as a Ristretto scalar.
     let mut witnesses = Vec::with_capacity(intent.outputs.len());
     let mut agg_output_mask = RistrettoSecretKey::default();
@@ -223,6 +225,11 @@ pub(crate) fn build_stealth_outputs_statement_from_entropy(
                 spec.resource_address.as_str(),
                 intent.resource_address.as_str()
             )));
+        }
+        if spec.resource_view_key.as_ref() != expected_view_key {
+            return Err(OotleSdkError::Validation(
+                "all outputs in a stealth transfer must share the same resource_view_key".to_string(),
+            ));
         }
         let witness = build_stealth_output_witness(network, spec, per_entropy)?;
         agg_output_mask = agg_output_mask + &witness.witness.mask;
@@ -623,6 +630,14 @@ mod tests {
         let it = intent(vec![spec], 0);
         let e = entropy_for(&[(10, false)]);
         let err = build_stealth_outputs_statement_from_entropy(Network::LocalNet, &it, &e, None).unwrap_err();
+        assert_eq!(err.code(), "VALIDATION");
+    }
+
+    #[test]
+    fn rejects_mixed_output_resource_view_keys() {
+        let seed = BuildSeed::from_array([0x88; 32]);
+        let it = intent(vec![output_spec(500, true), output_spec(500, false)], 0);
+        let err = build_stealth_outputs_statement_with_seed(Network::LocalNet, &it, &seed, None).unwrap_err();
         assert_eq!(err.code(), "VALIDATION");
     }
 }

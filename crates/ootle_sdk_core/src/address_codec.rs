@@ -30,9 +30,10 @@ use crate::types::{
 };
 
 /// The `otl` stem shared by every network-qualified identity HRP (MainNet `otl_`, LocalNet
-/// `otl_loc_`, …). A parse candidate that starts with this stem is routed to the bech32m identity
-/// decoder, which validates the *full* HRP. (Substate ids never collide: they start with
-/// `component_` / `resource_` / … and the engine canonical strings are not bech32m.)
+/// `otl_loc_`, …). A parse candidate that starts with this stem (ignoring ASCII case) is routed to
+/// the bech32m identity decoder, which validates the *full* HRP and enforces single-case input.
+/// (Substate ids never collide: they start with `component_` / `resource_` / … and the engine
+/// canonical strings are not bech32m.)
 const IDENTITY_HRP_STEM: &str = "otl";
 
 /// A parsed address, tagged by kind so a host never confuses an engine substate id with an `otl_…`
@@ -74,8 +75,8 @@ pub enum ParsedAddress {
 ///
 /// - `component_<hex>` / `resource_<hex>` → the existing engine substate validators ([`ComponentAddressStr::parse`] /
 ///   [`ResourceAddressStr::parse`]).
-/// - an `otl`-stem string → the bech32m identity decoder ([`OotleAddress::decode_bech32`], which validates the full
-///   network-qualified HRP and the checksum).
+/// - an `otl`-stem string (ignoring ASCII case) → the bech32m identity decoder ([`OotleAddress::decode_bech32`],
+///   which validates the full network-qualified HRP, enforces single-case input, and verifies the checksum).
 ///
 /// Any unknown prefix, or a malformed substate id / bech32m string, maps to [`OotleSdkError::Parse`].
 /// The identity fields are read back by name so the two keys can never be swapped.
@@ -87,7 +88,10 @@ pub fn parse_address(s: &str) -> Result<ParsedAddress, OotleSdkError> {
     } else if trimmed.starts_with("resource_") {
         let canonical = ResourceAddressStr::parse(trimmed)?.0;
         Ok(ParsedAddress::Resource { canonical })
-    } else if trimmed.starts_with(IDENTITY_HRP_STEM) {
+    } else if trimmed
+        .get(..IDENTITY_HRP_STEM.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(IDENTITY_HRP_STEM))
+    {
         let addr = OotleAddress::decode_bech32(trimmed)
             .map_err(|e| OotleSdkError::Parse(format!("invalid identity address '{trimmed}': {e}")))?;
         Ok(identity_from_ootle_address(&addr))
@@ -331,6 +335,21 @@ mod tests {
         let err = parse_address("component_not_hex").unwrap_err();
         assert_eq!(err.code(), "PARSE");
         let err = parse_address("resource_zzzz").unwrap_err();
+        assert_eq!(err.code(), "PARSE");
+    }
+
+    #[test]
+    fn uppercase_bech32m_identity_address_parses_and_mixed_case_rejected() {
+        let lower = format_identity_address(Network::Esmeralda, &account(), &view(), None).unwrap();
+        let upper = lower.to_ascii_uppercase();
+
+        let parsed_lower = parse_address(&lower).unwrap();
+        let parsed_upper = parse_address(&upper).expect("valid all-uppercase bech32m address must parse");
+        assert_eq!(parsed_upper, parsed_lower);
+
+        let mut mixed = lower.clone();
+        mixed.replace_range(0..1, "O");
+        let err = parse_address(&mixed).unwrap_err();
         assert_eq!(err.code(), "PARSE");
     }
 }

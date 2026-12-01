@@ -190,7 +190,8 @@ mod tests {
         .unwrap_err();
         assert_jrpc_reason(err, JsonRpcErrorReason::InvalidParams);
 
-        let valid_addr = OotleAddress::new(Network::LocalNet, Default::default(), Default::default()).to_bech32_string();
+        let valid_addr =
+            OotleAddress::new(Network::LocalNet, Default::default(), Default::default()).to_bech32_string();
         handle_add(&daemon.context, tok, AddressBookAddRequest {
             name: "alice".into(),
             address: valid_addr.clone(),

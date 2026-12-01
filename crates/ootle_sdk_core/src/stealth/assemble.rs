@@ -65,18 +65,10 @@ fn parse_mask(bytes: &SecretKeyBytes) -> Result<RistrettoSecretKey, OotleSdkErro
         .map_err(|e| OotleSdkError::Key(format!("invalid aggregate mask: {e}")))
 }
 
-/// Resolves the resource view key shared across `intent.outputs`.
+/// Parses the resource view key shared across `intent.outputs` (consistency across outputs is
+/// enforced in `build_stealth_outputs_statement_from_entropy`).
 fn resolve_resource_view_key(intent: &StealthTransferIntent) -> Result<Option<RistrettoPublicKey>, OotleSdkError> {
-    let mut iter = intent.outputs.iter().map(|o| o.resource_view_key.as_ref());
-    let Some(first) = iter.next() else {
-        return Ok(None);
-    };
-    if iter.any(|vk| vk != first) {
-        return Err(OotleSdkError::Validation(
-            "all outputs in a stealth transfer must share the same resource_view_key".to_string(),
-        ));
-    }
-    match first {
+    match intent.outputs.first().and_then(|o| o.resource_view_key.as_ref()) {
         Some(pk_bytes) => RistrettoPublicKey::from_canonical_bytes(pk_bytes.as_bytes())
             .map(Some)
             .map_err(|e| OotleSdkError::Key(format!("invalid resource_view_key: {e}"))),

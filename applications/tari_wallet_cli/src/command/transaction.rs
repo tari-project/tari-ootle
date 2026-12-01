@@ -70,7 +70,6 @@ use tari_template_lib::types::{
     NonFungibleId,
     ResourceAddress,
     TemplateAddress,
-    constants::STEALTH_TARI_RESOURCE_ADDRESS,
     crypto::RistrettoPublicKeyBytes,
 };
 use tari_transaction_manifest::{ManifestInstructions, ManifestValue, parse_manifest};
@@ -177,9 +176,9 @@ pub struct ConfidentialTransferArgs {
     common: CommonSubmitArgs,
     #[clap(long, short = 'a', alias = "account")]
     source_account: Option<ComponentAddressOrName>,
-    /// The address of the resource to send. If not provided, use the default Tari confidential resource
+    /// The address of the confidential resource to send
     #[clap(long)]
-    resource_address: Option<ResourceAddress>,
+    resource_address: ResourceAddress,
     /// An optional memo to include in the confidential output
     #[clap(long, short = 'm')]
     memo_message: Option<String>,
@@ -547,7 +546,7 @@ pub async fn handle_confidential_transfer(
             account: source_account,
             input_selection: UtxoInputSelection::PreferConfidential,
             amount: amount.into(),
-            resource_address: resource_address.unwrap_or(STEALTH_TARI_RESOURCE_ADDRESS),
+            resource_address,
             destination_address,
             max_fee: common.max_fee,
             output_to_revealed: false,
@@ -1169,5 +1168,41 @@ mod tests {
                 args: vec![InstructionArg::Workspace(WorkspaceOffsetId::new(1))],
             },
         ]);
+    }
+
+    #[test]
+    fn confidential_transfer_requires_resource_address() {
+        use clap::Parser;
+        use tari_ootle_address::Network;
+
+        use crate::{cli::Cli, command::Command};
+
+        let dest = OotleAddress::new(Network::LocalNet, Default::default(), Default::default()).to_bech32_string();
+
+        let err = Cli::try_parse_from([
+            "tari_ootle_wallet_cli",
+            "transactions",
+            "confidential-transfer",
+            "100",
+            &dest,
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+
+        let resource = ResourceAddress::from_array([0x22; 32]).to_string();
+        let cli = Cli::try_parse_from([
+            "tari_ootle_wallet_cli",
+            "transactions",
+            "confidential-transfer",
+            "100",
+            &dest,
+            "--resource-address",
+            &resource,
+        ])
+        .expect("confidential-transfer with explicit --resource-address should parse");
+        let Command::Transactions(TransactionSubcommand::ConfidentialTransfer(args)) = cli.command else {
+            panic!("expected Transactions::ConfidentialTransfer");
+        };
+        assert_eq!(args.resource_address.to_string(), resource);
     }
 }

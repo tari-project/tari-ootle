@@ -41,15 +41,20 @@ pub async fn handle_list(
 ) -> Result<BurnProofsListResponse, anyhow::Error> {
     context.authorize(token, &[Permission::BurnProofs(ReadOnly::Read)])?;
     let dir = context.config().get_burn_proof_dir(context.wallet_sdk().network());
+    let proofs = list_burn_proofs_in_dir(&dir, req.filter_by_public_key.as_deref()).await;
 
-    let mut read_dir = match tokio::fs::read_dir(&dir).await {
+    Ok(BurnProofsListResponse { proofs })
+}
+
+async fn list_burn_proofs_in_dir(dir: &std::path::Path, filter_by_public_key: Option<&str>) -> Vec<BurnProofFileInfo> {
+    let mut read_dir = match tokio::fs::read_dir(dir).await {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(BurnProofsListResponse { proofs: Vec::new() });
+            return Vec::new();
         },
         Err(e) => {
             warn!(target: LOG_TARGET, "Failed to read burn proofs directory {}: {}", dir.display(), e);
-            return Ok(BurnProofsListResponse { proofs: Vec::new() });
+            return Vec::new();
         },
     };
 
@@ -66,7 +71,7 @@ pub async fn handle_list(
 
         let is_file = entry.file_type().await.map(|ft| ft.is_file()).unwrap_or(false);
         let path = entry.path();
-        if !is_file || path.extension().is_some_and(|ext| ext != "json") {
+        if !is_file || path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -74,10 +79,10 @@ pub async fn handle_list(
         };
 
         // Apply account public key filter if provided
-        if let Some(ref filter_pk) = req.filter_by_public_key {
+        if let Some(filter_pk) = filter_by_public_key {
             // A file named `{pubkey}-{commitment}.json` must name the filter key; a parsed proof must be for it too.
             if let Some(file_pk) = extract_public_key_prefix(name) &&
-                !file_pk.eq_ignore_ascii_case(filter_pk.as_str())
+                !file_pk.eq_ignore_ascii_case(filter_pk)
             {
                 continue;
             }
@@ -87,12 +92,12 @@ pub async fn handle_list(
         let value = match tokio::fs::read(&path).await {
             Ok(bytes) => match serde_json::from_slice::<CompleteClaimBurnProof>(&bytes) {
                 Ok(proof) => {
-                    if let Some(ref filter_pk) = req.filter_by_public_key &&
+                    if let Some(filter_pk) = filter_by_public_key &&
                         !proof
                             .claim_proof
                             .burn_public_key
                             .to_string()
-                            .eq_ignore_ascii_case(filter_pk.as_str())
+                            .eq_ignore_ascii_case(filter_pk)
                     {
                         continue;
                     }
@@ -100,7 +105,7 @@ pub async fn handle_list(
                 },
                 Err(e) => {
                     warn!(target: LOG_TARGET, "Failed to parse burn proof {}: {}", path.display(), e);
-                    if req.filter_by_public_key.is_some() {
+                    if filter_by_public_key.is_some() {
                         continue;
                     }
                     None
@@ -108,7 +113,7 @@ pub async fn handle_list(
             },
             Err(e) => {
                 warn!(target: LOG_TARGET, "Failed to read burn proof {}: {}", path.display(), e);
-                if req.filter_by_public_key.is_some() {
+                if filter_by_public_key.is_some() {
                     continue;
                 }
                 None
@@ -123,7 +128,7 @@ pub async fn handle_list(
 
     proofs.sort_by(|a, b| a.file_name.cmp(&b.file_name));
 
-    Ok(BurnProofsListResponse { proofs })
+    proofs
 }
 
 pub async fn handle_get(
@@ -154,7 +159,7 @@ pub async fn handle_get(
 
 #[cfg(test)]
 mod tests {
-    use super::extract_public_key_prefix;
+    use super::{extract_public_key_prefix, list_burn_proofs_in_dir};
 
     #[test]
     fn extract_public_key_prefix_parses_hyphen_format() {
@@ -164,5 +169,22 @@ mod tests {
         );
         assert_eq!(extract_public_key_prefix("custom.json"), None);
         assert_eq!(extract_public_key_prefix("-deadbeef.json"), None);
+    }
+
+    #[tokio::test]
+    async fn list_burn_proofs_skips_extensionless_and_non_json_files() {
+        let temp = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp.path().join("README"), b"not a burn proof")
+            .await
+            .unwrap();
+        tokio::fs::write(temp.path().join(".DS_Store"), b"\x00\x00\x00\x01Bud1")
+            .await
+            .unwrap();
+        tokio::fs::write(temp.path().join("notes.txt"), b"also not json")
+            .await
+            .unwrap();
+
+        let proofs = list_burn_proofs_in_dir(temp.path(), None).await;
+        assert!(proofs.is_empty(), "expected non-json files to be ignored, got: {proofs:?}");
     }
 }

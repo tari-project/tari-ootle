@@ -5,7 +5,7 @@ import { Box, Button, Divider, Grid, Typography } from "@mui/material";
 import { useTheme } from "@mui/material/styles";
 import { DataGrid, GridSortModel } from "@mui/x-data-grid";
 import prettyBytes from "pretty-bytes";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link as RouterLink, useParams } from "react-router-dom";
 import { useDatabaseCfsList } from "../store/databases.ts";
 
@@ -15,16 +15,32 @@ export default function ListColumnFamilies() {
   const [selectedCf, setSelectedCf] = useState<string | number | null>(null);
   const [sortModel, setSortModel] = useState<GridSortModel>([{ field: "name", sort: "asc" }]);
 
-  const { data, isLoading } = useDatabaseCfsList(dbName || "<NOTHING>");
+  useEffect(() => {
+    setSelectedCf(null);
+  }, [dbName]);
+
+  const { data, isLoading, error } = useDatabaseCfsList(dbName || "<NOTHING>");
+
+  if (error) {
+    return (
+      <div>
+        <p>Error loading column families: {error.message}</p>
+      </div>
+    );
+  }
 
   if (isLoading || !data) {
     return <div>Loading...</div>;
   }
 
-  const cfs = data?.cfs;
-  const cfNames = data?.cf_names;
-  const dirSize = data?.dir_size;
+  const cfs = data.cfs;
+  const cfNames = data.cf_names;
+  const dirSize = data.dir_size;
   const totalBytes = cfs.reduce((acc, cf: any) => acc + cf.total_entries_bytes, 0);
+  const inspectPath =
+    dbName && selectedCf !== null
+      ? `/databases/${encodeURIComponent(dbName)}/column-families/${encodeURIComponent(String(selectedCf))}`
+      : "#";
 
   const cols = [
     {
@@ -73,8 +89,8 @@ export default function ListColumnFamilies() {
               variant="contained"
               color="primary"
               component={RouterLink}
-              to={`/databases/${dbName}/column-families/${selectedCf}`}
-              disabled={!selectedCf}
+              to={inspectPath}
+              disabled={!dbName || selectedCf === null}
             >
               Inspect
             </Button>
@@ -104,6 +120,7 @@ export default function ListColumnFamilies() {
           onSortModelChange={setSortModel}
           sortingOrder={["desc", "asc", null]}
           disableMultipleRowSelection
+          rowSelectionModel={{ type: "include", ids: new Set(selectedCf === null ? [] : [selectedCf]) }}
           onRowSelectionModelChange={(selections) => {
             const first = selections.ids.values().next().value;
             onSelectedRowChange(first ?? null);

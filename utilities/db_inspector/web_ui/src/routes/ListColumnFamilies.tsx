@@ -9,9 +9,6 @@ import { useEffect, useState } from "react";
 import { Link as RouterLink, useParams } from "react-router-dom";
 import { useDatabaseCfsList } from "../store/databases.ts";
 
-function formatBytes(value: number): string {
-  return Number.isFinite(value) && value >= 0 ? prettyBytes(value) : "--";
-}
 
 export default function ListColumnFamilies() {
   const theme = useTheme();
@@ -63,10 +60,10 @@ export default function ListColumnFamilies() {
       width: 400,
       valueFormatter: (_n: unknown, value: any) => {
         const bytes = value.total_entries_bytes;
-        if (!Number.isFinite(value.num_entries) || value.num_entries <= 0) {
-          return `${formatBytes(bytes)} (avg: --)`;
+        if (value.num_entries === 0) {
+          return `${prettyBytes(bytes)} (avg: --)`;
         }
-        return `${formatBytes(bytes)} (avg: ${formatBytes(bytes / value.num_entries)})`;
+        return `${prettyBytes(bytes)} (avg: ${prettyBytes(bytes / value.num_entries)})`;
       },
     },
   ];
@@ -124,6 +121,7 @@ export default function ListColumnFamilies() {
           onSortModelChange={setSortModel}
           sortingOrder={["desc", "asc", null]}
           disableMultipleRowSelection
+          rowSelectionModel={{ type: "include", ids: new Set(selectedCf === null ? [] : [selectedCf]) }}
           onRowSelectionModelChange={(selections) => {
             const first = selections.ids.values().next().value;
             onSelectedRowChange(first ?? null);
@@ -138,10 +136,10 @@ export default function ListColumnFamilies() {
       <Grid container spacing={3}>
         <Grid size={{ xs: 12, md: 12, lg: 12 }}>
           <Typography variant="h6" style={{ paddingBottom: theme.spacing(2) }}>
-            Total Bytes: {formatBytes(totalBytes)}
+            Total Bytes: {prettyBytes(totalBytes)}
           </Typography>
           <Typography variant="h6" style={{ paddingBottom: theme.spacing(2) }}>
-            Directory Size: {formatBytes(dirSize)}
+            Directory Size: {prettyBytes(dirSize)}
           </Typography>
         </Grid>
       </Grid>

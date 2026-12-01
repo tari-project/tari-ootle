@@ -78,30 +78,6 @@ async fn spawn_validator_node(
 
 const EXISTING_PID_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-pub fn spawn_validator_node_os(
-    binary_path: PathBuf,
-    vn_base_dir: PathBuf,
-    auto_restart: bool,
-    minotari_node_grpc_url: Url,
-    network: Network,
-    tx_log: mpsc::Sender<ProcessStatus>,
-    tx_alert: mpsc::Sender<ProcessStatus>,
-    shutdown_signal: ShutdownSignal,
-) {
-    supervise_validator_node_os(
-        binary_path,
-        vn_base_dir,
-        auto_restart,
-        minotari_node_grpc_url,
-        network,
-        tx_log,
-        tx_alert,
-        shutdown_signal,
-        None,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
 fn supervise_validator_node_os(
     binary_path: PathBuf,
     vn_base_dir: PathBuf,
@@ -264,7 +240,6 @@ async fn is_validator_process(pid: u32, validator_path: &Path) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn monitor_existing_pid(
     pid: u32,
     validator_path: PathBuf,

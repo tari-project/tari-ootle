@@ -112,20 +112,38 @@ impl TransactionWatcher {
     }
 
     async fn run(mut self, mut rx_requests: mpsc::Receiver<TxWatchRequest>) {
+        let mut requests_closed = false;
         loop {
+            if requests_closed && self.pending_requests.is_empty() {
+                break;
+            }
+
             self.update_pause_state();
 
             let next_reap_time = self.next_reap_time();
             let sleep = pin!(sleep_until(next_reap_time.into()));
 
             tokio::select! {
-                Some(request) =  rx_requests.recv() => {
-                    self.handle_request(request).await;
+                maybe_request = rx_requests.recv(), if !requests_closed => {
+                    match maybe_request {
+                        Some(request) => self.handle_request(request).await,
+                        None => requests_closed = true,
+                    }
                 },
 
-                Some(event) = self.stream.next() => {
-                    self.handle_event(event).await;
-                }
+                maybe_event = self.stream.next() => {
+                    match maybe_event {
+                        Some(event) => self.handle_event(event).await,
+                        None => {
+                            for (_, watches) in self.pending_requests.drain() {
+                                for watch in watches {
+                                    let _ignore = watch.reply.send(Err(PendingTransactionError::ClientDropped));
+                                }
+                            }
+                            break;
+                        },
+                    }
+                },
 
                 // Wake up to reap timed out requests even if there are no other events/requests.
                 _ = sleep => {}
@@ -940,5 +958,19 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(500), active).await.is_err(),
             "stale deadline from dropped watch timed out the active watch early"
         );
+    }
+
+    #[tokio::test]
+    async fn watcher_exits_when_all_handles_are_dropped() {
+        let (tx_requests, rx_requests) = mpsc::channel(2);
+        let watcher = TransactionWatcher::new(Box::pin(futures::stream::pending()), Paused::default());
+        let task = tokio::spawn(watcher.run(rx_requests));
+
+        drop(tx_requests);
+
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("watcher task must exit once all request senders are dropped")
+            .expect("watcher task must not panic");
     }
 }

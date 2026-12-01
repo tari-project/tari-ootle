@@ -112,20 +112,42 @@ impl TransactionWatcher {
     }
 
     async fn run(mut self, mut rx_requests: mpsc::Receiver<TxWatchRequest>) {
+        let mut requests_closed = false;
         loop {
+            if requests_closed && self.pending_requests.is_empty() {
+                break;
+            }
+
             self.update_pause_state();
 
             let next_reap_time = self.next_reap_time();
             let sleep = pin!(sleep_until(next_reap_time.into()));
 
             tokio::select! {
-                Some(request) =  rx_requests.recv() => {
-                    self.handle_request(request).await;
+                maybe_request = rx_requests.recv(), if !requests_closed => {
+                    match maybe_request {
+                        Some(request) => self.handle_request(request).await,
+                        None => requests_closed = true,
+                    }
                 },
 
-                Some(event) = self.stream.next() => {
-                    self.handle_event(event).await;
-                }
+                maybe_event = self.stream.next() => {
+                    match maybe_event {
+                        Some(event) => self.handle_event(event).await,
+                        None => {
+                            rx_requests.close();
+                            while let Ok(request) = rx_requests.try_recv() {
+                                let _ignore = request.reply.send(Err(PendingTransactionError::ClientDropped));
+                            }
+                            for (_, watches) in self.pending_requests.drain() {
+                                for watch in watches {
+                                    let _ignore = watch.reply.send(Err(PendingTransactionError::ClientDropped));
+                                }
+                            }
+                            break;
+                        },
+                    }
+                },
 
                 // Wake up to reap timed out requests even if there are no other events/requests.
                 _ = sleep => {}
@@ -296,10 +318,9 @@ impl TransactionWatcherHandle {
             timeout,
             reply: tx_reply,
         };
-        self.tx_requests
-            .send(request)
-            .await
-            .expect("TransactionWatcher not alive");
+        if let Err(err) = self.tx_requests.send(request).await {
+            let _ignore = err.0.reply.send(Err(PendingTransactionError::ClientDropped));
+        }
         PendingTransactionOutcome {
             tx_id,
             outcome_rx: rx_reply,
@@ -940,5 +961,94 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(500), active).await.is_err(),
             "stale deadline from dropped watch timed out the active watch early"
         );
+    }
+
+    #[tokio::test]
+    async fn watcher_exits_when_all_handles_are_dropped() {
+        let (tx_requests, rx_requests) = mpsc::channel(2);
+        let watcher = TransactionWatcher::new(Box::pin(futures::stream::pending()), Paused::default());
+        let task = tokio::spawn(watcher.run(rx_requests));
+
+        drop(tx_requests);
+
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("watcher task must exit once all request senders are dropped")
+            .expect("watcher task must not panic");
+    }
+
+    #[tokio::test]
+    async fn watcher_drains_pending_watch_before_exiting_when_handles_dropped() {
+        let (tx_event, rx_event) = oneshot::channel::<sse::Event>();
+        let stream = futures::stream::once(async move {
+            Ok::<_, EventStreamError>(rx_event.await.expect("test sends finalized event"))
+        })
+        .chain(futures::stream::pending());
+
+        let (tx_requests, rx_requests) = mpsc::channel(2);
+        let handle = TransactionWatcherHandle::new(tx_requests);
+        let watcher = TransactionWatcher::new(Box::pin(stream), Paused::default());
+        let mut task = tokio::spawn(watcher.run(rx_requests));
+
+        let pending = handle.watch_transaction(TRANSACTION_ID, Duration::from_secs(5)).await;
+        drop(handle);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut task)
+                .await
+                .is_err(),
+            "watcher task must stay alive until the pending watch resolves"
+        );
+
+        let event = sse::Event {
+            event_type: "TransactionFinalized".to_string(),
+            data: serde_json::to_string(&TransactionFinalizedEvent {
+                transaction_id: TRANSACTION_ID,
+                outcome: FinalizeOutcome::Commit,
+            })
+            .unwrap(),
+            last_event_id: None,
+            retry: None,
+        };
+        tx_event.send(event).unwrap();
+
+        assert!(matches!(pending.await.unwrap(), FinalizeOutcome::Commit));
+
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("watcher task must exit once the last pending watch resolves")
+            .expect("watcher task must not panic");
+    }
+
+    #[tokio::test]
+    async fn watcher_fails_pending_and_later_watches_with_client_dropped_when_stream_ends() {
+        let (tx_end, rx_end) = oneshot::channel::<()>();
+        let stream = futures::stream::unfold(Some(rx_end), |state| async move {
+            if let Some(rx) = state {
+                let _ = rx.await;
+            }
+            None::<(Result<sse::Event, EventStreamError>, Option<oneshot::Receiver<()>>)>
+        });
+
+        let (tx_requests, rx_requests) = mpsc::channel(2);
+        let handle = TransactionWatcherHandle::new(tx_requests);
+        let watcher = TransactionWatcher::new(Box::pin(stream), Paused::default());
+        let task = tokio::spawn(watcher.run(rx_requests));
+
+        let pending = handle.watch_transaction(TRANSACTION_ID, Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        drop(tx_end);
+
+        let err = pending.await.unwrap_err();
+        assert!(matches!(err, PendingTransactionError::ClientDropped), "{err}");
+
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("watcher task must exit when event stream ends")
+            .expect("watcher task must not panic");
+
+        let after_exit = handle.watch_transaction(TRANSACTION_ID, Duration::from_secs(5)).await;
+        let err = after_exit.await.unwrap_err();
+        assert!(matches!(err, PendingTransactionError::ClientDropped), "{err}");
     }
 }

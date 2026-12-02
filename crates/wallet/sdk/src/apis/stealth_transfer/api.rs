@@ -893,8 +893,9 @@ impl<'a, TSpec: WalletSdkSpec> StealthTransferApi<'a, TSpec> {
 
             // A transfer statement whose revealed remainder covers the fee replaces the separate fee
             // statement, doing in one statement what otherwise takes two. It requires the fee and the
-            // transfer resource to coincide, and the merged statement's whole verification then runs in
-            // the fee intent ahead of `pay_fee`, funded by FREE_COMPUTE_GRACE_POINTS alone.
+            // transfer resource and input selection to coincide, and the merged statement's whole
+            // verification then runs in the fee intent ahead of `pay_fee`, funded by
+            // FREE_COMPUTE_GRACE_POINTS alone.
             let merge_candidate = params.fee_params.pay_fee_with_swap.is_none() &&
                 params.resource_address == TARI_TOKEN &&
                 params.fee_params.input_selection == params.input_selection &&

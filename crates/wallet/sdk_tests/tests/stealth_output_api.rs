@@ -1360,13 +1360,14 @@ async fn merged_fallback_with_prefer_revealed_locks_only_recipient_amount_for_tr
     };
 
     // Pre-fallback `PreferRevealed` for `300 + 50` locks all 300 revealed plus the 100 UTXO (`total = 400 > 350`),
-    // adding a change output (`num_outputs = 4`) and triggering the fallback. On fallback, the fee statement
-    // spends the 100 UTXO and the transfer re-selects for `300` alone from revealed vault funds.
+    // adding a change output (`num_outputs = 4`) and triggering the fallback. On fallback, the pre-fallback lock is
+    // released, the `PreferRevealed` fee statement locks `50` revealed, and the transfer re-selects for `300` using
+    // the remaining `250` revealed plus the `100` UTXO.
     let (_lock, output) = test
         .sdk()
         .stealth_transfer_api()
         .transfer(account.clone(), StealthTransferParams {
-            fee_params: TransferFeeParams::new(UtxoInputSelection::ConfidentialOnly),
+            fee_params: TransferFeeParams::new(UtxoInputSelection::PreferRevealed),
             input_selection: UtxoInputSelection::PreferRevealed,
             inputs: None,
             outputs: vec![blinded_output(), blinded_output(), blinded_output()],
@@ -1379,8 +1380,10 @@ async fn merged_fallback_with_prefer_revealed_locks_only_recipient_amount_for_tr
         .await
         .unwrap();
 
-    assert_eq!(output.transfer_inputs.revealed, Amount::from(300u64));
-    assert!(output.transfer_inputs.inputs.is_empty());
+    assert_eq!(output.fee_inputs.revealed, Amount::from(50u64));
+    assert!(output.fee_inputs.inputs.is_empty());
+    assert_eq!(output.transfer_inputs.revealed, Amount::from(250u64));
+    assert_eq!(output.transfer_inputs.inputs.len(), 1);
     let vault = test
         .sdk()
         .accounts_api()

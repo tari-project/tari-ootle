@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { formatNftTransferRejection, resolveSelectedNftTransferState } from "./nftTransferHelpers";
 
 const RESOURCE_A = "resource_0000000000000000000000000000000000000000000000000000000000000001" as ResourceAddress;
+const RESOURCE_B = "resource_0000000000000000000000000000000000000000000000000000000000000002" as ResourceAddress;
 
 function makeNft(id: number, resourceAddress: ResourceAddress = RESOURCE_A): NonFungibleToken {
   return {
@@ -52,6 +53,16 @@ describe("resolveSelectedNftTransferState", () => {
     expect(resolveSelectedNftTransferState(selected, available)).toEqual({
       nfts: [{ Uint32: 2 }],
       resourceAddress: RESOURCE_A,
+      maxFee: "",
+    });
+  });
+
+  it("scopes NFT lookup to fallbackResourceAddress when two collections share an NFT ID", () => {
+    const multiCollection = [makeNft(1, RESOURCE_A), makeNft(1, RESOURCE_B)];
+    const selected = [JSON.stringify({ Uint32: 1 })];
+    expect(resolveSelectedNftTransferState(selected, multiCollection, RESOURCE_B)).toEqual({
+      nfts: [{ Uint32: 1 }],
+      resourceAddress: RESOURCE_B,
       maxFee: "",
     });
   });

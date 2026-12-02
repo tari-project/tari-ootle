@@ -17,10 +17,14 @@ export function parseMaxFeeAmount(maxFee: string): bigint | null {
 export function findSelectedNft(
   availableNfts: NonFungibleToken[] | undefined,
   preSelectedNftId: NonFungibleId | undefined,
+  resourceAddress?: string,
 ): NonFungibleToken | undefined {
   if (!preSelectedNftId || !availableNfts?.length) {
     return undefined;
   }
   const targetKey = nftIdToString(preSelectedNftId);
-  return availableNfts.find((nft) => nftIdToString(nft.nft_id) === targetKey);
+  return availableNfts.find(
+    (nft) =>
+      nftIdToString(nft.nft_id) === targetKey && (!resourceAddress || nft.resource_address === resourceAddress),
+  );
 }

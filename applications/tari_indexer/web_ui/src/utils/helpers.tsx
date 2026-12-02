@@ -22,13 +22,19 @@
 
 import { HttpError } from "@tari-project/indexer-client";
 import type { Amount } from "@tari-project/ootle-ts-bindings";
-import { ReactNode } from "react";
 import { toHexString } from "../routes/VN/Components/helpers";
 import { CURRENCY } from "./constants";
 
 type JSONObj = Record<string, unknown>;
 type JSONArr = Array<unknown>;
 type JSONRenderItem = JSONArr | JSONObj | string | unknown;
+
+function isByteArray32(arr: unknown[]): arr is number[] {
+  return (
+    arr.length === 32 &&
+    arr.every((item) => typeof item === "number" && Number.isInteger(item) && item >= 0 && item <= 255)
+  );
+}
 
 const renderJson = (json: JSONRenderItem) => {
   function handleObj(obj: JSONObj) {
@@ -46,8 +52,8 @@ const renderJson = (json: JSONRenderItem) => {
     );
   }
   function handleArr(arr: JSONArr) {
-    if (arr.length === 32) {
-      return <span className="string">"{toHexString(arr as number[])}"</span>;
+    if (isByteArray32(arr)) {
+      return <span className="string">"{toHexString(arr)}"</span>;
     }
     const mapped = arr.map((val, i) => <li key={`json-arr-item-${i}`}>{renderJson(val)},</li>);
     return (
@@ -64,7 +70,10 @@ const renderJson = (json: JSONRenderItem) => {
     return handleObj(json as JSONObj);
   }
   if (typeof json === "string") return <span className="string">"{json}"</span>;
-  return <span className="other">{json as ReactNode}</span>;
+  if (typeof json === "number") return <span className="number">{json}</span>;
+  if (typeof json === "boolean") return <span className="boolean">{String(json)}</span>;
+  if (json === null) return <span className="null">null</span>;
+  return <span className="other">{String(json)}</span>;
 };
 
 export { displayDuration } from "./duration";
@@ -157,17 +166,20 @@ export function bigintToDecimalString(int: Amount, decimalPlaces: number, locale
       maximumFractionDigits: 0,
     });
   }
-  const wholeValues = (number / BigInt(10 ** decimalPlaces)).toLocaleString(locale, {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
-  });
-  const fractionalValues = number.toString().slice(-decimalPlaces);
-  if (wholeValues === "0" && fractionalValues === "0") {
+
+  if (number === 0n) {
     return "0";
   }
 
-  const padding = "0".repeat(decimalPlaces - fractionalValues.length);
-  return `${wholeValues}.${padding}${fractionalValues}`;
+  const isNegative = number < 0n;
+  const absNumber = isNegative ? -number : number;
+  const divisor = 10n ** BigInt(decimalPlaces);
+  const wholeValues = (absNumber / divisor).toLocaleString(locale, {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
+  });
+  const fractionalValues = (absNumber % divisor).toString().padStart(decimalPlaces, "0");
+  return `${isNegative ? "-" : ""}${wholeValues}.${fractionalValues}`;
 }
 
 // Helper function for formatting currency amounts

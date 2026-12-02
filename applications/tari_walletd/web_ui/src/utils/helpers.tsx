@@ -31,9 +31,16 @@ import {
 import { Currency } from "@utils/currency";
 import { ChangeEvent } from "react";
 
+function isByteArray32(arr: unknown[]): arr is number[] {
+  return (
+    arr.length === 32 &&
+    arr.every((item) => typeof item === "number" && Number.isInteger(item) && item >= 0 && item <= 255)
+  );
+}
+
 export const renderJson = (json: any) => {
   if (Array.isArray(json)) {
-    if (json.length == 32) {
+    if (isByteArray32(json)) {
       return <span className="string">"{toHexString(json)}"</span>;
     }
     return (
@@ -276,20 +283,24 @@ export function bigintToDecimalString(int: bigint | Amount, decimalPlaces: numbe
     return noDigitFormatter.format(number);
   }
 
-  let fractionalValues = number.toString().slice(-decimalPlaces);
-  const fractionalIsZero = [...fractionalValues].every((c) => c === "0");
-
-  const wholeValues = noDigitFormatter.format(number / BigInt(10 ** decimalPlaces));
-
-  if (fractionalIsZero) {
-    fractionalValues = "0";
-  }
-  if (wholeValues === "0" && fractionalValues === "0") {
+  if (number === 0n) {
     return "0";
   }
 
-  const padding = "0".repeat(decimalPlaces - fractionalValues.length);
-  return fractionalIsZero ? wholeValues : `${wholeValues}.${padding}${fractionalValues}`;
+  const isNegative = number < 0n;
+  const absNumber = isNegative ? -number : number;
+  const divisor = 10n ** BigInt(decimalPlaces);
+  const wholePart = absNumber / divisor;
+  const fractionalPart = absNumber % divisor;
+  const sign = isNegative ? "-" : "";
+  const wholeValues = noDigitFormatter.format(wholePart);
+
+  if (fractionalPart === 0n) {
+    return `${sign}${wholeValues}`;
+  }
+
+  const fractionalValues = fractionalPart.toString().padStart(decimalPlaces, "0");
+  return `${sign}${wholeValues}.${fractionalValues}`;
 }
 
 export const formatCurrency = (amount: bigint | Amount, currency: Currency): string => {

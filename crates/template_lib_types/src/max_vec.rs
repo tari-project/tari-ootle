@@ -101,10 +101,44 @@ impl<const N: usize, T> From<MaxVec<N, T>> for Vec<T> {
 impl<'de, const N: usize, T: serde::Deserialize<'de>> serde::Deserialize<'de> for MaxVec<N, T> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: serde::Deserializer<'de> {
-        let elems: Vec<T> = serde::Deserialize::deserialize(deserializer)?;
-        let len = elems.len();
-        Self::new_checked(elems)
-            .ok_or_else(|| serde::de::Error::custom(format!("sequence length exceeds maximum of {}: got {}", N, len)))
+        use serde::de::{Error, IgnoredAny, SeqAccess, Visitor};
+        use tari_template_abi::rust::{fmt, marker::PhantomData};
+
+        const MAX_PREALLOC: usize = 64;
+
+        struct MaxVecVisitor<const N: usize, T>(PhantomData<T>);
+
+        impl<'de, const N: usize, T: serde::Deserialize<'de>> Visitor<'de> for MaxVecVisitor<N, T> {
+            type Value = MaxVec<N, T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                write!(formatter, "a sequence of at most {N} elements")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where A: SeqAccess<'de> {
+                let capacity = seq.size_hint().unwrap_or(0).min(N).min(MAX_PREALLOC);
+                let mut elems = Vec::with_capacity(capacity);
+                while elems.len() < N {
+                    match seq.next_element()? {
+                        Some(elem) => elems.push(elem),
+                        None => {
+                            return Ok(MaxVec {
+                                elems: elems.into_boxed_slice(),
+                            });
+                        },
+                    }
+                }
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(Error::custom(format!("sequence length exceeds maximum of {N}")));
+                }
+                Ok(MaxVec {
+                    elems: elems.into_boxed_slice(),
+                })
+            }
+        }
+
+        deserializer.deserialize_seq(MaxVecVisitor::<N, T>(PhantomData))
     }
 }
 
@@ -262,6 +296,31 @@ mod tests {
             let serialized = tari_bor::encode(&bytes).unwrap();
             let err = tari_bor::decode::<MaxVec<5, u8>>(&serialized).unwrap_err();
             assert!(err.to_string().contains("sequence length exceeds maximum"));
+        }
+
+        #[test]
+        fn it_stops_deserializing_once_max_length_is_exceeded() {
+            use core::sync::atomic::{AtomicUsize, Ordering};
+
+            static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+            struct CountingElem;
+
+            impl<'de> serde::Deserialize<'de> for CountingElem {
+                fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                    let _ = u8::deserialize(deserializer)?;
+                    COUNT.fetch_add(1, Ordering::Relaxed);
+                    Ok(Self)
+                }
+            }
+
+            COUNT.store(0, Ordering::Relaxed);
+            let json = serde_json::to_string(&vec![1u8; 100]).unwrap();
+            let err = serde_json::from_str::<MaxVec<5, CountingElem>>(&json)
+                .err()
+                .expect("100 elements must fail MaxVec<5>");
+            assert!(err.to_string().contains("sequence length exceeds maximum"));
+            assert_eq!(COUNT.load(Ordering::Relaxed), 5);
         }
     }
 }

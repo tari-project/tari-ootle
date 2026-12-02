@@ -6,6 +6,7 @@ use tari_template_abi::rust::{
     format,
     ops::{Deref, DerefMut},
     prelude::*,
+    vec,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
@@ -15,14 +16,24 @@ pub struct MaxString<const N: usize>(Box<str>);
 #[cfg(feature = "borsh")]
 impl<const N: usize> borsh::BorshDeserialize for MaxString<N> {
     fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> Result<Self, borsh::io::Error> {
-        let s = Box::<str>::deserialize_reader(reader)?;
-        let len = s.len();
-        Self::new_checked(s).ok_or_else(|| {
+        let len_u32 = u32::deserialize_reader(reader)?;
+        let len = usize::try_from(len_u32).map_err(|_| {
             borsh::io::Error::new(
                 borsh::io::ErrorKind::InvalidData,
-                format!("string length exceeds maximum of {}: got {}", N, len),
+                format!("string length exceeds maximum of {}: got {}", N, len_u32),
             )
-        })
+        })?;
+        if len > N {
+            return Err(borsh::io::Error::new(
+                borsh::io::ErrorKind::InvalidData,
+                format!("string length exceeds maximum of {}: got {}", N, len),
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf)?;
+        let s = String::from_utf8(buf)
+            .map_err(|e| borsh::io::Error::new(borsh::io::ErrorKind::InvalidData, e))?;
+        Ok(Self(s.into_boxed_str()))
     }
 }
 
@@ -86,10 +97,31 @@ impl<const N: usize> serde::Serialize for MaxString<N> {
 impl<'de, const N: usize> serde::Deserialize<'de> for MaxString<N> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: serde::Deserializer<'de> {
-        let s = String::deserialize(deserializer)?;
-        let len = s.len();
-        Self::new_checked(s)
-            .ok_or_else(|| serde::de::Error::custom(format!("string length exceeds maximum of {}: got {}", N, len)))
+        struct MaxStringVisitor<const N: usize>;
+
+        impl<const N: usize> serde::de::Visitor<'_> for MaxStringVisitor<N> {
+            type Value = MaxString<N>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                write!(formatter, "a string of at most {N} bytes")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let len = v.len();
+                if len > N {
+                    return Err(E::custom(format!("string length exceeds maximum of {N}: got {len}")));
+                }
+                Ok(MaxString(Box::from(v)))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                let len = v.len();
+                MaxString::new_checked(v)
+                    .ok_or_else(|| E::custom(format!("string length exceeds maximum of {N}: got {len}")))
+            }
+        }
+
+        deserializer.deserialize_str(MaxStringVisitor::<N>)
     }
 }
 
@@ -250,6 +282,12 @@ mod tests {
             let mut oversized = Vec::new();
             "123456".serialize(&mut oversized).unwrap();
             let err = MaxString::<5>::try_from_slice(&oversized).unwrap_err();
+            assert!(err.to_string().contains("string length exceeds maximum"));
+
+            // A huge length prefix with no payload fails on the bound check before allocating or reading.
+            let huge_header = u32::MAX.to_le_bytes();
+            let err = MaxString::<5>::try_from_slice(&huge_header).unwrap_err();
+            assert_eq!(err.kind(), borsh::io::ErrorKind::InvalidData);
             assert!(err.to_string().contains("string length exceeds maximum"));
         }
     }

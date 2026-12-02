@@ -2,21 +2,7 @@
 //  SPDX-License-Identifier: BSD-3-Clause
 
 import { describe, expect, it } from "vitest";
-import {
-  isCborMetadataFile,
-  isWasmFile,
-  PublishAccountCandidate,
-  resolveInitialPublishAccount,
-} from "./publishTemplateHelpers";
-
-function makeAccount(componentAddress: string, isDefault: boolean): PublishAccountCandidate {
-  return {
-    account: {
-      component_address: componentAddress,
-      is_default: isDefault,
-    },
-  };
-}
+import { isCborMetadataFile, isJsonMetadataFile, isWasmFile } from "./publishTemplateHelpers";
 
 describe("publishTemplateHelpers", () => {
   describe("isWasmFile", () => {
@@ -39,20 +25,12 @@ describe("publishTemplateHelpers", () => {
     });
   });
 
-  describe("resolveInitialPublishAccount", () => {
-    const accounts = [makeAccount("component_0001", false), makeAccount("component_0002", true)];
-
-    it("prefers the selected store account when available", () => {
-      expect(resolveInitialPublishAccount("component_0001", accounts)).toBe("component_0001");
-    });
-
-    it("falls back to the default account when the store account is null", () => {
-      expect(resolveInitialPublishAccount(null, accounts)).toBe("component_0002");
-    });
-
-    it("returns null when neither store account nor default account exists", () => {
-      expect(resolveInitialPublishAccount(null, [makeAccount("component_0001", false)])).toBeNull();
-      expect(resolveInitialPublishAccount(null, undefined)).toBeNull();
+  describe("isJsonMetadataFile", () => {
+    it("matches .json extension case-insensitively", () => {
+      expect(isJsonMetadataFile("metadata.json")).toBe(true);
+      expect(isJsonMetadataFile("METADATA.JSON")).toBe(true);
+      expect(isJsonMetadataFile("metadata.cbor")).toBe(false);
+      expect(isJsonMetadataFile(null)).toBe(false);
     });
   });
 });

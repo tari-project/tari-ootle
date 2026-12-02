@@ -48,7 +48,7 @@ import {
 import { base64FromArrayBuffer, parseFeeInput } from "@utils/helpers";
 import { DragEvent, FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { Form } from "react-router-dom";
-import { isCborMetadataFile, isWasmFile, resolveInitialPublishAccount } from "./publishTemplateHelpers";
+import { isCborMetadataFile, isJsonMetadataFile, isWasmFile } from "./publishTemplateHelpers";
 
 const MAX_WASM_SIZE = 3 * 1024 * 1024; // 3 MiB
 
@@ -158,10 +158,9 @@ function PublishTemplateDialog(props: DialogProps) {
   // Reset state when dialog opens
   useEffect(() => {
     if (props.open) {
-      const storeAccountAddress = account ? substateIdToString(account.component_address) : null;
       setFormState({
         ...INITIAL_VALUES,
-        account: resolveInitialPublishAccount(storeAccountAddress, accounts),
+        account: account ? substateIdToString(account.component_address) : null,
       });
       setEstimatedFee(null);
       setFileError(null);
@@ -268,15 +267,15 @@ function PublishTemplateDialog(props: DialogProps) {
     const files = e.target.files;
     if (files && files.length > 0) {
       const file = files[0];
-      const nameLower = file.name.toLowerCase();
-      if (!nameLower.endsWith(".json") && !nameLower.endsWith(".cbor")) {
+      const isJson = isJsonMetadataFile(file.name);
+      if (!isJson && !isCborMetadataFile(file.name)) {
         setFileError("Metadata must be a .json or .cbor file");
         return;
       }
       const reader = new FileReader();
       reader.onload = () => {
         const result = reader.result as ArrayBuffer;
-        if (nameLower.endsWith(".json")) {
+        if (isJson) {
           try {
             JSON.parse(new TextDecoder().decode(result));
           } catch {

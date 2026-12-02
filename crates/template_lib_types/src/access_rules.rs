@@ -666,16 +666,7 @@ mod serde_impl {
     use super::*;
 
     const RESTRICTED_VARIANTS: &[&str] = &["Require", "AnyOf", "AllOf"];
-    const ACCESS_RULE_VARIANTS: &[&str] = &["AllowAll", "DenyAll", "Restricted"];
     const COMPONENT_FIELDS: &[&str] = &["method_access", "default"];
-
-    fn count_nodes_de<E: de::Error>(num_nodes: &mut usize, added: usize) -> Result<(), E> {
-        *num_nodes = num_nodes.saturating_add(added);
-        if *num_nodes > MAX_ACCESS_RULE_NODES {
-            return Err(E::custom("access rules hold more than MAX_ACCESS_RULE_NODES nodes"));
-        }
-        Ok(())
-    }
 
     enum RestrictedVariant {
         Require,
@@ -741,7 +732,7 @@ mod serde_impl {
                     "RestrictedAccessRule nesting exceeds the maximum decode depth",
                 ));
             }
-            count_nodes_de::<D::Error>(self.num_nodes, 1)?;
+            count_nodes(self.num_nodes, 1).map_err(de::Error::custom)?;
             deserializer.deserialize_enum("RestrictedAccessRule", RESTRICTED_VARIANTS, self)
         }
     }
@@ -758,7 +749,7 @@ mod serde_impl {
             match variant {
                 RestrictedVariant::Require => {
                     let rule: RequireRule = access.newtype_variant()?;
-                    count_nodes_de::<A::Error>(self.num_nodes, rule.num_requirements())?;
+                    count_nodes(self.num_nodes, rule.num_requirements()).map_err(de::Error::custom)?;
                     Ok(RestrictedAccessRule::Require(rule))
                 },
                 RestrictedVariant::AnyOf => access
@@ -820,96 +811,6 @@ mod serde_impl {
         }
     }
 
-    enum AccessRuleVariant {
-        AllowAll,
-        DenyAll,
-        Restricted,
-    }
-
-    impl<'de> Deserialize<'de> for AccessRuleVariant {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct VariantVisitor;
-            impl Visitor<'_> for VariantVisitor {
-                type Value = AccessRuleVariant;
-
-                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                    f.write_str("variant identifier (`AllowAll`, `DenyAll`, or `Restricted`)")
-                }
-
-                fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                    match value {
-                        0 => Ok(AccessRuleVariant::AllowAll),
-                        1 => Ok(AccessRuleVariant::DenyAll),
-                        2 => Ok(AccessRuleVariant::Restricted),
-                        _ => Err(de::Error::invalid_value(de::Unexpected::Unsigned(value), &self)),
-                    }
-                }
-
-                fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                    match value {
-                        "AllowAll" => Ok(AccessRuleVariant::AllowAll),
-                        "DenyAll" => Ok(AccessRuleVariant::DenyAll),
-                        "Restricted" => Ok(AccessRuleVariant::Restricted),
-                        _ => Err(de::Error::unknown_variant(value, ACCESS_RULE_VARIANTS)),
-                    }
-                }
-
-                fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
-                    match value {
-                        b"AllowAll" => Ok(AccessRuleVariant::AllowAll),
-                        b"DenyAll" => Ok(AccessRuleVariant::DenyAll),
-                        b"Restricted" => Ok(AccessRuleVariant::Restricted),
-                        _ => {
-                            let s = core::str::from_utf8(value).unwrap_or("\u{fffd}");
-                            Err(de::Error::unknown_variant(s, ACCESS_RULE_VARIANTS))
-                        },
-                    }
-                }
-            }
-            deserializer.deserialize_identifier(VariantVisitor)
-        }
-    }
-
-    struct AccessRuleSeed<'a> {
-        num_nodes: &'a mut usize,
-    }
-
-    impl<'de> DeserializeSeed<'de> for AccessRuleSeed<'_> {
-        type Value = AccessRule;
-
-        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-            deserializer.deserialize_enum("AccessRule", ACCESS_RULE_VARIANTS, self)
-        }
-    }
-
-    impl<'de> Visitor<'de> for AccessRuleSeed<'_> {
-        type Value = AccessRule;
-
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("enum AccessRule")
-        }
-
-        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
-            let (variant, access) = data.variant::<AccessRuleVariant>()?;
-            match variant {
-                AccessRuleVariant::AllowAll => {
-                    access.unit_variant()?;
-                    Ok(AccessRule::AllowAll)
-                },
-                AccessRuleVariant::DenyAll => {
-                    access.unit_variant()?;
-                    Ok(AccessRule::DenyAll)
-                },
-                AccessRuleVariant::Restricted => access
-                    .newtype_variant_seed(RestrictedAccessRuleSeed {
-                        depth: 0,
-                        num_nodes: self.num_nodes,
-                    })
-                    .map(AccessRule::Restricted),
-            }
-        }
-    }
-
     struct MethodAccessSeed<'a> {
         num_nodes: &'a mut usize,
     }
@@ -937,10 +838,8 @@ mod serde_impl {
             }
             let mut method_access = BTreeMap::new();
             while let Some(method) = map.next_key::<String>()? {
-                count_nodes_de::<A::Error>(self.num_nodes, 1)?;
-                let rule = map.next_value_seed(AccessRuleSeed {
-                    num_nodes: self.num_nodes,
-                })?;
+                let rule: AccessRule = map.next_value()?;
+                count_nodes(self.num_nodes, 1 + rule.num_nodes()).map_err(de::Error::custom)?;
                 if method_access.insert(method, rule).is_some() {
                     return Err(de::Error::custom("duplicate method in ComponentAccessRules"));
                 }
@@ -1011,11 +910,10 @@ mod serde_impl {
                             num_nodes: &mut num_nodes,
                         })?
                         .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                    let default = seq
-                        .next_element_seed(AccessRuleSeed {
-                            num_nodes: &mut num_nodes,
-                        })?
+                    let default: AccessRule = seq
+                        .next_element()?
                         .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                    count_nodes(&mut num_nodes, default.num_nodes()).map_err(de::Error::custom)?;
                     Ok(ComponentAccessRules { method_access, default })
                 }
 
@@ -1037,9 +935,9 @@ mod serde_impl {
                                 if default.is_some() {
                                     return Err(de::Error::duplicate_field("default"));
                                 }
-                                default = Some(map.next_value_seed(AccessRuleSeed {
-                                    num_nodes: &mut num_nodes,
-                                })?);
+                                let rule: AccessRule = map.next_value()?;
+                                count_nodes(&mut num_nodes, rule.num_nodes()).map_err(de::Error::custom)?;
+                                default = Some(rule);
                             },
                             ComponentAccessRulesField::Ignore => {
                                 let _ = map.next_value::<IgnoredAny>()?;

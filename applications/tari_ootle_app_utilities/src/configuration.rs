@@ -167,9 +167,9 @@ pub fn get_default_config() -> [&'static str; 6] {
 /// Writes a single file concatenating all the provided sources to the specified path. If the parent directory does not
 /// exist, it is created. If the file already exists, it is overwritten.
 pub fn write_config_to<P: AsRef<Path>>(path: P, sources: &[&str]) -> Result<(), std::io::Error> {
-    if let Some(d) = path.as_ref().parent() {
-        fs::create_dir_all(d)?
-    };
+    if let Some(d) = path.as_ref().parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(d)?;
+    }
     let mut file = File::create(path)?;
     for source in sources {
         file.write_all(source.trim().as_bytes())?;
@@ -236,5 +236,23 @@ mod tests {
             "esmeralda.epoch_oracle.y=cli-scoped",
             "epoch_oracle.y=cli-scoped",
         ]);
+    }
+
+    #[test]
+    fn write_config_to_accepts_bare_filename_in_current_directory() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let path = PathBuf::from(format!("tari_write_config_to_bare_test_{}.toml", std::process::id()));
+        assert_eq!(path.parent(), Some(Path::new("")));
+        let _cleanup = RemoveOnDrop(path.clone());
+
+        write_config_to(&path, &["[section]\nkey = 1"]).unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        assert_eq!(contents, "[section]\nkey = 1\n\n");
     }
 }

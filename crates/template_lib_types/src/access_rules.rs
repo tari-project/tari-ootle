@@ -124,7 +124,7 @@ pub enum InvalidAccessRule {
 
 /// An enum that represents the possible ways to restrict access to components or resources
 #[derive(Debug, Clone, Encode, CborLen, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "borsh", derive(borsh::BorshSerialize))]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub enum RestrictedAccessRule {
@@ -469,7 +469,7 @@ pub enum RequireRule {
 
 /// Information needed to specify access rules to methods of a component
 #[derive(Debug, Clone, Encode, CborLen, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[cfg_attr(feature = "borsh", derive(borsh::BorshSerialize))]
 pub struct ComponentAccessRules {
@@ -645,6 +645,313 @@ fn decode_method_access<'b, C>(
 impl Default for ComponentAccessRules {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(feature = "serde")]
+mod serde_impl {
+    use serde::de::{
+        self,
+        Deserialize,
+        DeserializeSeed,
+        Deserializer,
+        EnumAccess,
+        IgnoredAny,
+        MapAccess,
+        SeqAccess,
+        VariantAccess,
+        Visitor,
+    };
+
+    use super::*;
+
+    const RESTRICTED_VARIANTS: &[&str] = &["Require", "AnyOf", "AllOf"];
+    const COMPONENT_FIELDS: &[&str] = &["method_access", "default"];
+
+    enum RestrictedVariant {
+        Require,
+        AnyOf,
+        AllOf,
+    }
+
+    impl<'de> Deserialize<'de> for RestrictedVariant {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct VariantVisitor;
+            impl Visitor<'_> for VariantVisitor {
+                type Value = RestrictedVariant;
+
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("variant identifier (`Require`, `AnyOf`, or `AllOf`)")
+                }
+
+                fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                    match value {
+                        0 => Ok(RestrictedVariant::Require),
+                        1 => Ok(RestrictedVariant::AnyOf),
+                        2 => Ok(RestrictedVariant::AllOf),
+                        _ => Err(de::Error::invalid_value(de::Unexpected::Unsigned(value), &self)),
+                    }
+                }
+
+                fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                    match value {
+                        "Require" => Ok(RestrictedVariant::Require),
+                        "AnyOf" => Ok(RestrictedVariant::AnyOf),
+                        "AllOf" => Ok(RestrictedVariant::AllOf),
+                        _ => Err(de::Error::unknown_variant(value, RESTRICTED_VARIANTS)),
+                    }
+                }
+
+                fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                    match value {
+                        b"Require" => Ok(RestrictedVariant::Require),
+                        b"AnyOf" => Ok(RestrictedVariant::AnyOf),
+                        b"AllOf" => Ok(RestrictedVariant::AllOf),
+                        _ => {
+                            let s = core::str::from_utf8(value).unwrap_or("\u{fffd}");
+                            Err(de::Error::unknown_variant(s, RESTRICTED_VARIANTS))
+                        },
+                    }
+                }
+            }
+            deserializer.deserialize_identifier(VariantVisitor)
+        }
+    }
+
+    struct RestrictedAccessRuleSeed<'a> {
+        depth: usize,
+        num_nodes: &'a mut usize,
+    }
+
+    impl<'de> DeserializeSeed<'de> for RestrictedAccessRuleSeed<'_> {
+        type Value = RestrictedAccessRule;
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+            if self.depth >= tari_bor::MAX_DECODE_DEPTH {
+                return Err(de::Error::custom(
+                    "RestrictedAccessRule nesting exceeds the maximum decode depth",
+                ));
+            }
+            count_nodes(self.num_nodes, 1).map_err(de::Error::custom)?;
+            deserializer.deserialize_enum("RestrictedAccessRule", RESTRICTED_VARIANTS, self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for RestrictedAccessRuleSeed<'_> {
+        type Value = RestrictedAccessRule;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("enum RestrictedAccessRule")
+        }
+
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (variant, access) = data.variant::<RestrictedVariant>()?;
+            match variant {
+                RestrictedVariant::Require => {
+                    let rule: RequireRule = access.newtype_variant()?;
+                    count_nodes(self.num_nodes, rule.num_requirements()).map_err(de::Error::custom)?;
+                    Ok(RestrictedAccessRule::Require(rule))
+                },
+                RestrictedVariant::AnyOf => access
+                    .newtype_variant_seed(RestrictedSliceSeed {
+                        depth: self.depth + 1,
+                        num_nodes: self.num_nodes,
+                    })
+                    .map(RestrictedAccessRule::AnyOf),
+                RestrictedVariant::AllOf => access
+                    .newtype_variant_seed(RestrictedSliceSeed {
+                        depth: self.depth + 1,
+                        num_nodes: self.num_nodes,
+                    })
+                    .map(RestrictedAccessRule::AllOf),
+            }
+        }
+    }
+
+    struct RestrictedSliceSeed<'a> {
+        depth: usize,
+        num_nodes: &'a mut usize,
+    }
+
+    impl<'de> DeserializeSeed<'de> for RestrictedSliceSeed<'_> {
+        type Value = Box<[RestrictedAccessRule]>;
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_seq(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for RestrictedSliceSeed<'_> {
+        type Value = Box<[RestrictedAccessRule]>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a sequence of RestrictedAccessRule")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut rules = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
+            while let Some(rule) = seq.next_element_seed(RestrictedAccessRuleSeed {
+                depth: self.depth,
+                num_nodes: self.num_nodes,
+            })? {
+                rules.push(rule);
+            }
+            Ok(rules.into_boxed_slice())
+        }
+    }
+
+    impl<'de> Deserialize<'de> for RestrictedAccessRule {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let mut num_nodes = 0;
+            RestrictedAccessRuleSeed {
+                depth: 0,
+                num_nodes: &mut num_nodes,
+            }
+            .deserialize(deserializer)
+        }
+    }
+
+    struct MethodAccessSeed<'a> {
+        num_nodes: &'a mut usize,
+    }
+
+    impl<'de> DeserializeSeed<'de> for MethodAccessSeed<'_> {
+        type Value = BTreeMap<String, AccessRule>;
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_map(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for MethodAccessSeed<'_> {
+        type Value = BTreeMap<String, AccessRule>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a map of method access rules")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            if map.size_hint().is_some_and(|len| len > MAX_ACCESS_RULE_NODES) {
+                return Err(de::Error::custom(
+                    "access rules hold more than MAX_ACCESS_RULE_NODES nodes",
+                ));
+            }
+            let mut method_access = BTreeMap::new();
+            while let Some(method) = map.next_key::<String>()? {
+                let rule: AccessRule = map.next_value()?;
+                count_nodes(self.num_nodes, 1 + rule.num_nodes()).map_err(de::Error::custom)?;
+                if method_access.insert(method, rule).is_some() {
+                    return Err(de::Error::custom("duplicate method in ComponentAccessRules"));
+                }
+            }
+            Ok(method_access)
+        }
+    }
+
+    enum ComponentAccessRulesField {
+        MethodAccess,
+        Default,
+        Ignore,
+    }
+
+    impl<'de> Deserialize<'de> for ComponentAccessRulesField {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct FieldVisitor;
+            impl Visitor<'_> for FieldVisitor {
+                type Value = ComponentAccessRulesField;
+
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("field identifier")
+                }
+
+                fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                    match value {
+                        0 => Ok(ComponentAccessRulesField::MethodAccess),
+                        1 => Ok(ComponentAccessRulesField::Default),
+                        _ => Ok(ComponentAccessRulesField::Ignore),
+                    }
+                }
+
+                fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                    match value {
+                        "method_access" => Ok(ComponentAccessRulesField::MethodAccess),
+                        "default" => Ok(ComponentAccessRulesField::Default),
+                        _ => Ok(ComponentAccessRulesField::Ignore),
+                    }
+                }
+
+                fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                    match value {
+                        b"method_access" => Ok(ComponentAccessRulesField::MethodAccess),
+                        b"default" => Ok(ComponentAccessRulesField::Default),
+                        _ => Ok(ComponentAccessRulesField::Ignore),
+                    }
+                }
+            }
+            deserializer.deserialize_identifier(FieldVisitor)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for ComponentAccessRules {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ComponentAccessRulesVisitor;
+
+            impl<'de> Visitor<'de> for ComponentAccessRulesVisitor {
+                type Value = ComponentAccessRules;
+
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("struct ComponentAccessRules")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut num_nodes = 0;
+                    let method_access = seq
+                        .next_element_seed(MethodAccessSeed {
+                            num_nodes: &mut num_nodes,
+                        })?
+                        .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                    let default: AccessRule = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                    count_nodes(&mut num_nodes, default.num_nodes()).map_err(de::Error::custom)?;
+                    Ok(ComponentAccessRules { method_access, default })
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut num_nodes = 0;
+                    let mut method_access = None;
+                    let mut default = None;
+                    while let Some(key) = map.next_key::<ComponentAccessRulesField>()? {
+                        match key {
+                            ComponentAccessRulesField::MethodAccess => {
+                                if method_access.is_some() {
+                                    return Err(de::Error::duplicate_field("method_access"));
+                                }
+                                method_access = Some(map.next_value_seed(MethodAccessSeed {
+                                    num_nodes: &mut num_nodes,
+                                })?);
+                            },
+                            ComponentAccessRulesField::Default => {
+                                if default.is_some() {
+                                    return Err(de::Error::duplicate_field("default"));
+                                }
+                                let rule: AccessRule = map.next_value()?;
+                                count_nodes(&mut num_nodes, rule.num_nodes()).map_err(de::Error::custom)?;
+                                default = Some(rule);
+                            },
+                            ComponentAccessRulesField::Ignore => {
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            },
+                        }
+                    }
+                    let method_access = method_access.ok_or_else(|| de::Error::missing_field("method_access"))?;
+                    let default = default.ok_or_else(|| de::Error::missing_field("default"))?;
+                    Ok(ComponentAccessRules { method_access, default })
+                }
+            }
+
+            deserializer.deserialize_struct("ComponentAccessRules", COMPONENT_FIELDS, ComponentAccessRulesVisitor)
+        }
     }
 }
 
@@ -1800,11 +2107,90 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn require_rule_deserializes_up_to_max_requirements() {
-        fn deserializes(rule: &RestrictedAccessRule) -> bool {
+        fn deserializes(rule: &RequireRule) -> bool {
             let json = serde_json::to_string(rule).unwrap();
-            serde_json::from_str::<RestrictedAccessRule>(&json).is_ok()
+            serde_json::from_str::<RequireRule>(&json).is_ok()
         }
-        assert!(deserializes(&requirements(MAX_ACCESS_RULE_NODES)));
-        assert!(!deserializes(&requirements(MAX_ACCESS_RULE_NODES + 1)));
+        let make = |n| {
+            RequireRule::AnyOf(
+                (0..n)
+                    .map(|_| RuleRequirement::Resource(ResourceAddress::new(ObjectKey::default())))
+                    .collect(),
+            )
+        };
+        assert!(deserializes(&make(MAX_ACCESS_RULE_NODES)));
+        assert!(!deserializes(&make(MAX_ACCESS_RULE_NODES + 1)));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_restricted_access_rule_enforces_max_nodes_and_depth() {
+        for rule in [
+            any_of_empty(MAX_ACCESS_RULE_NODES),
+            requirements(MAX_ACCESS_RULE_NODES - 1),
+        ] {
+            let json = serde_json::to_string(&rule).unwrap();
+            assert_eq!(serde_json::from_str::<RestrictedAccessRule>(&json).unwrap(), rule);
+            let cbor = tari_bor::serde_codec::to_vec(&rule).unwrap();
+            assert_eq!(
+                tari_bor::serde_codec::from_slice::<RestrictedAccessRule>(&cbor).unwrap(),
+                rule
+            );
+        }
+
+        for rule in [
+            any_of_empty(MAX_ACCESS_RULE_NODES + 1),
+            requirements(MAX_ACCESS_RULE_NODES),
+        ] {
+            let json = serde_json::to_string(&rule).unwrap();
+            assert!(serde_json::from_str::<RestrictedAccessRule>(&json).is_err());
+            let cbor = tari_bor::serde_codec::to_vec(&rule).unwrap();
+            assert!(tari_bor::serde_codec::from_slice::<RestrictedAccessRule>(&cbor).is_err());
+        }
+
+        // Verify our own MAX_DECODE_DEPTH bound via serde_codec with a generous outer depth limit.
+        let ok_depth = nested_any_of(tari_bor::MAX_DECODE_DEPTH - 1);
+        let ok_bytes = tari_bor::serde_codec::to_vec(&ok_depth).unwrap();
+        assert_eq!(
+            tari_bor::serde_codec::from_slice_with_max_depth::<RestrictedAccessRule>(&ok_bytes, 1024).unwrap(),
+            ok_depth
+        );
+
+        let too_deep = nested_any_of(tari_bor::MAX_DECODE_DEPTH);
+        let too_deep_bytes = tari_bor::serde_codec::to_vec(&too_deep).unwrap();
+        let err = tari_bor::serde_codec::from_slice_with_max_depth::<RestrictedAccessRule>(&too_deep_bytes, 1024)
+            .unwrap_err();
+        assert!(err.to_string().contains("maximum decode depth"), "{err}");
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_component_access_rules_enforces_max_nodes_and_rejects_duplicates() {
+        for rules in [
+            method_rules(MAX_ACCESS_RULE_NODES, AccessRule::DenyAll),
+            method_rules(MAX_ACCESS_RULE_NODES - 2, AccessRule::Restricted(any_of_empty(2))),
+        ] {
+            let json = serde_json::to_string(&rules).unwrap();
+            assert_eq!(serde_json::from_str::<ComponentAccessRules>(&json).unwrap(), rules);
+            let cbor = tari_bor::serde_codec::to_vec(&rules).unwrap();
+            assert_eq!(
+                tari_bor::serde_codec::from_slice::<ComponentAccessRules>(&cbor).unwrap(),
+                rules
+            );
+        }
+
+        for rules in [
+            method_rules(MAX_ACCESS_RULE_NODES + 1, AccessRule::DenyAll),
+            method_rules(MAX_ACCESS_RULE_NODES - 1, AccessRule::Restricted(any_of_empty(2))),
+        ] {
+            let json = serde_json::to_string(&rules).unwrap();
+            assert!(serde_json::from_str::<ComponentAccessRules>(&json).is_err());
+            let cbor = tari_bor::serde_codec::to_vec(&rules).unwrap();
+            assert!(tari_bor::serde_codec::from_slice::<ComponentAccessRules>(&cbor).is_err());
+        }
+
+        let dup = r#"{"method_access":{"foo":"AllowAll","foo":"DenyAll"},"default":"DenyAll"}"#;
+        let err = serde_json::from_str::<ComponentAccessRules>(dup).unwrap_err();
+        assert!(err.to_string().contains("duplicate method in ComponentAccessRules"), "{err}");
     }
 }

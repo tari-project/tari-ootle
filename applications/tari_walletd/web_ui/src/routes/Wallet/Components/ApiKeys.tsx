@@ -313,7 +313,7 @@ export default function ApiKeys() {
       expires_at = BigInt(ts);
     } else if (expiryChoice === "custom") {
       const parsed = parseCustomExpiryDate(customExpiresOn);
-      if (parsed.error) {
+      if (!parsed.ok) {
         setCreateError(parsed.error);
         return;
       }

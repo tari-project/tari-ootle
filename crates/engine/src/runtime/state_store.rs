@@ -101,6 +101,10 @@ impl<TStore: StateReader> WorkingStateStore<TStore> {
         Ok(())
     }
 
+    /// Runs `callback` on the value behind `lock_id`. On `Ok(Some(_))`, the value is promoted to
+    /// `new_substates`; on `Ok(None)` or `Err(_)`, it is restored to `loaded_substates` so the lock
+    /// remains valid. On `Err(_)`, any partial writes made before the callback failed remain in the
+    /// restored value, so callers must treat callback errors as fatal to the working state.
     pub fn mutate_locked_substate_with<
         R,
         F: FnOnce(&SubstateId, &mut SubstateValue) -> Result<Option<R>, RuntimeError>,

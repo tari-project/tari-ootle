@@ -24,7 +24,11 @@ use tari_ootle_common_types::{SubstateRequirementRef, optional::Optional};
 use tari_template_builtin::try_get_template_builtin;
 use tari_template_lib_types::TemplateAddress;
 
-use crate::rest_api::{context::HandlerContext, error::ErrorResponse, handlers::HandlerResult};
+use crate::rest_api::{
+    context::HandlerContext,
+    error::ErrorResponse,
+    handlers::{HandlerResult, substates::substate_lookup_error},
+};
 
 #[utoipa::path(
     get,
@@ -33,6 +37,7 @@ use crate::rest_api::{context::HandlerContext, error::ErrorResponse, handlers::H
     responses(
         (status = 200, description = "Template definition", body = GetTemplateDefinitionResponse),
         (status = 404, description = "Template not found", body = ErrorResponse),
+        (status = SERVICE_UNAVAILABLE, description = "Unable to reach committee", body = ErrorResponse),
         (status = INTERNAL_SERVER_ERROR, description = "Failed to fetch template definition", body = ErrorResponse),
     ),
 )]
@@ -49,7 +54,7 @@ pub async fn get_template_definition(
                 .get_substate(SubstateRequirementRef::unversioned(&id))
                 .await
                 .optional()
-                .map_err(|err| ErrorResponse::internal_error(format!("Error fetching template: {}", err)))?
+                .map_err(substate_lookup_error)?
                 .ok_or_else(|| {
                     ErrorResponse::not_found(format!("Template with address {} not found", template_address))
                 })?;
@@ -84,6 +89,7 @@ pub async fn get_template_definition(
     responses(
         (status = 200, description = "Template catalogue entries", body = ListTemplateCatalogueResponse),
         (status = BAD_REQUEST, description = "Invalid request parameters", body = ErrorResponse),
+        (status = 404, description = "Cursor template address not found", body = ErrorResponse),
         (status = INTERNAL_SERVER_ERROR, description = "Failed to list template catalogue", body = ErrorResponse),
     ),
 )]
@@ -102,7 +108,14 @@ pub async fn list_template_catalogue(
         .read_only_store()
         .list_template_catalogue(req.name_filter.as_deref(), req.after.as_ref(), limit)
         .await
+        .optional()
         .map_err(ErrorResponse::anyhow)?
+        .ok_or_else(|| {
+            ErrorResponse::not_found(format!(
+                "Template catalogue cursor {} not found",
+                req.after.unwrap_or_default()
+            ))
+        })?
         .into_iter()
         .map(TemplateCatalogueItem::from)
         .collect();

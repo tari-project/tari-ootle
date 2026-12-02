@@ -99,13 +99,21 @@ enum WireFinalizedResult {
 ///
 /// A deserialize failure is an [`OotleSdkError::Parse`].
 pub fn parse_finalized_result(raw: &str) -> Result<FinalizedResult, OotleSdkError> {
-    // A dry-run response (`SubmitTransactionDryRunResponse`) is an unwrapped `ExecuteResult` under a
-    // top-level `result` key — structurally distinct from the committed `Finalized`/`Rejected`/`Pending`
-    // enum envelope. Detect it cheaply and route to the dry-run parser (which fills `estimated_fee`).
-    let value: serde_json::Value =
+    // Both `GET /transactions/{id}/result` (`GetTransactionResultResponse { result, receipt }`) and
+    // `POST /transactions/dry-run` (`SubmitTransactionDryRunResponse { transaction_id, result }`) carry a
+    // top-level `result` key: dry-run holds a base64 CBOR `Encoded<ExecuteResult>` string, whereas the
+    // finalized-result envelope holds `"Pending"`, `{"Finalized": ...}`, or `{"Rejected": ...}`.
+    let mut value: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| OotleSdkError::Parse(format!("indexer finalized-result JSON: {e}")))?;
-    if value.get("result").is_some() {
-        return parse_dry_run_result_value(value);
+    if let Some(inner) = value.get("result") {
+        if inner.is_object() || inner.as_str() == Some("Pending") {
+            value = value
+                .as_object_mut()
+                .and_then(|map| map.remove("result"))
+                .expect("result key present");
+        } else {
+            return parse_dry_run_result_value(value);
+        }
     }
 
     let wire: WireFinalizedResult = serde_json::from_value(value)
@@ -672,5 +680,45 @@ mod tests {
                 message: "substate component_01 was not found".to_string(),
             }))
         );
+    }
+
+    #[test]
+    fn parses_wrapped_get_transaction_result_response_envelopes() {
+        let finalized_inner: serde_json::Value =
+            serde_json::from_str(&finalized_wire_json(execute_result(
+                TransactionResult::Accept(accept_diff()),
+                Some(42),
+            )))
+            .unwrap();
+        let wrapped_finalized = serde_json::json!({
+            "result": finalized_inner,
+            "receipt": null,
+        })
+        .to_string();
+        let parsed = parse_finalized_result(&wrapped_finalized).unwrap();
+        assert_eq!(parsed.submit.outcome, Some(TransactionOutcome::Commit));
+        assert_eq!(parsed.epoch, Some(42));
+        assert_eq!(parsed.estimated_fee, None);
+
+        let wrapped_rejected = serde_json::json!({
+            "result": { "Rejected": { "details": "bad signature" } },
+            "receipt": null,
+        })
+        .to_string();
+        let parsed = parse_finalized_result(&wrapped_rejected).unwrap();
+        assert!(matches!(
+            parsed.submit.outcome,
+            Some(TransactionOutcome::Reject(ref r)) if r.code == "MEMPOOL_REJECTED" && r.message == "bad signature"
+        ));
+        assert_eq!(parsed.estimated_fee, None);
+
+        let wrapped_pending = serde_json::json!({
+            "result": "Pending",
+            "receipt": null,
+        })
+        .to_string();
+        let parsed = parse_finalized_result(&wrapped_pending).unwrap();
+        assert_eq!(parsed.submit.outcome, None);
+        assert_eq!(parsed.estimated_fee, None);
     }
 }

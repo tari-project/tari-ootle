@@ -136,9 +136,24 @@ pub async fn spawn_metrics_server(
     Ok(listen_addr)
 }
 
+struct PendingRequestGuard(Gauge);
+
+impl PendingRequestGuard {
+    fn new(gauge: Gauge) -> Self {
+        gauge.inc();
+        Self(gauge)
+    }
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        self.0.dec();
+    }
+}
+
 pub async fn layer(State(metrics): State<RequestMetrics>, req: Request<Body>, next: Next) -> Response {
     metrics.request_counter.inc();
-    metrics.requests_pending.inc();
+    let _pending = PendingRequestGuard::new(metrics.requests_pending.clone());
 
     let timer = Instant::now();
     let response = next.run(req).await;
@@ -147,7 +162,6 @@ pub async fn layer(State(metrics): State<RequestMetrics>, req: Request<Body>, ne
     }
     let elapsed = timer.elapsed().as_secs_f64();
     metrics.response_time_histogram.observe(elapsed);
-    metrics.requests_pending.dec();
 
     response
 }
@@ -235,5 +249,56 @@ mod tests {
 
         let response = http_get(listen_addr, "/transactions").await;
         assert!(response.starts_with("HTTP/1.1 404"), "unexpected response: {response}");
+    }
+
+    #[tokio::test]
+    async fn pending_requests_gauge_decrements_when_request_is_cancelled() {
+        let mut registry = Registry::default();
+        let metrics = register(&mut registry);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_handler = entered.clone();
+
+        let router = Router::new()
+            .route(
+                "/hang",
+                get(move || {
+                    let entered = entered_handler.clone();
+                    async move {
+                        entered.notify_one();
+                        future::pending::<StatusCode>().await
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(metrics.requests.clone(), layer));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Shutdown::new();
+        let shutdown_signal = shutdown.to_signal();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router.into_make_service())
+                .with_graceful_shutdown(shutdown_signal)
+                .await;
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(format!("GET /hang HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("handler should be entered");
+        assert_eq!(metrics.requests.requests_pending.get(), 1);
+
+        drop(stream);
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while metrics.requests.requests_pending.get() != 0 {
+            assert!(Instant::now() < deadline, "requests_pending leaked after client disconnect");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(metrics.requests.requests_pending.get(), 0);
     }
 }

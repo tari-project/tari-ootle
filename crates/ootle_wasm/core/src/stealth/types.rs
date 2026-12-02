@@ -11,7 +11,9 @@
 //! `EncryptedData` hex encoding; `auth` and `tag` are the same shapes used by the wallet daemon
 //! RPC layer.
 
-use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, de};
 use tari_crypto::{
     ristretto::{RistrettoPublicKey, RistrettoSecretKey},
     tari_utilities::ByteArray,
@@ -32,12 +34,13 @@ use crate::{
 /// Unblinded data for a single stealth output (sender side).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputWitnessJson {
+    #[serde(deserialize_with = "deserialize_u64")]
     pub amount: u64,
     /// Hex-encoded 32-byte Ristretto scalar.
     pub mask: String,
     /// Hex-encoded 32-byte Ristretto public key.
     pub sender_public_nonce: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u64")]
     pub minimum_value_promise: u64,
     pub encrypted_data: EncryptedData,
     /// Optional hex-encoded 32-byte Ristretto public key for the resource view-key holder.
@@ -122,6 +125,7 @@ impl TryFrom<StealthOutputWitnessJson> for StealthOutputWitness {
 /// receiver has both halves and can construct this directly.
 #[derive(Debug, Clone, Deserialize)]
 pub struct InputWitness {
+    #[serde(deserialize_with = "deserialize_u64")]
     pub value: u64,
     /// Hex-encoded 32-byte Ristretto scalar.
     pub mask: String,
@@ -184,4 +188,74 @@ fn decode_fixed_hex<const N: usize>(hex_str: &str, field: &'static str) -> Resul
     let mut out = [0u8; N];
     hex::decode_to_slice(hex_str, &mut out)?;
     Ok(out)
+}
+
+fn deserialize_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where D: Deserializer<'de> {
+    struct U64OrStringVisitor;
+
+    impl de::Visitor<'_> for U64OrStringVisitor {
+        type Value = u64;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a u64 integer or a decimal string")
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where E: de::Error {
+            v.parse::<u64>().map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_any(U64OrStringVisitor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_witness_accepts_integer_and_decimal_string_u64() {
+        let numeric: InputWitness = serde_json::from_str(r#"{"value":100,"mask":"00"}"#).unwrap();
+        assert_eq!(numeric.value, 100);
+
+        let big_str = format!(r#"{{"value":"{}","mask":"00"}}"#, u64::MAX);
+        let parsed: InputWitness = serde_json::from_str(&big_str).unwrap();
+        assert_eq!(parsed.value, u64::MAX);
+
+        for invalid in [
+            r#"{"value":"-1","mask":"00"}"#,
+            r#"{"value":"18446744073709551616","mask":"00"}"#,
+            r#"{"value":"abc","mask":"00"}"#,
+        ] {
+            assert!(serde_json::from_str::<InputWitness>(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn output_witness_accepts_integer_and_decimal_string_u64() {
+        let encrypted_hex = hex::encode(vec![0u8; EncryptedData::min_size()]);
+
+        let with_strings = format!(
+            r#"{{"amount":"{}","mask":"00","sender_public_nonce":"00","minimum_value_promise":"{}","encrypted_data":"{}"}}"#,
+            u64::MAX,
+            u64::MAX - 1,
+            encrypted_hex,
+        );
+        let parsed: OutputWitnessJson = serde_json::from_str(&with_strings).unwrap();
+        assert_eq!(parsed.amount, u64::MAX);
+        assert_eq!(parsed.minimum_value_promise, u64::MAX - 1);
+
+        let with_defaults = format!(
+            r#"{{"amount":42,"mask":"00","sender_public_nonce":"00","encrypted_data":"{}"}}"#,
+            encrypted_hex,
+        );
+        let parsed: OutputWitnessJson = serde_json::from_str(&with_defaults).unwrap();
+        assert_eq!(parsed.amount, 42);
+        assert_eq!(parsed.minimum_value_promise, 0);
+    }
 }

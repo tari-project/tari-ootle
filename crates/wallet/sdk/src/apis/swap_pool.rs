@@ -56,6 +56,11 @@ pub enum SwapPoolApiError {
         input_resource: ResourceAddress,
         expected_resource: ResourceAddress,
     },
+    #[error("Pool {pool_address} has no liquidity for input resource {input_resource}")]
+    EmptyInputReserve {
+        pool_address: ComponentAddress,
+        input_resource: ResourceAddress,
+    },
     #[error("Pool {pool_address} does not have enough TARI liquidity for the desired output of {desired_output}")]
     InsufficientPoolLiquidity {
         pool_address: ComponentAddress,
@@ -90,7 +95,8 @@ impl PoolReserves {
 }
 
 /// Calculate the input amount of a non-TARI token needed for a constant-product swap to yield at least
-/// `desired_output` of the output token. Returns `None` if the pool lacks enough output liquidity.
+/// `desired_output` of the output token. Returns `None` if `desired_output` or `reserve_in` is not positive,
+/// if `reserve_out <= desired_output`, or if the resulting input exceeds `Amount::MAX`.
 ///
 /// Includes a [`SLIPPAGE_MARGIN_PERCENT`] slippage margin and uses ceiling division to avoid integer truncation.
 pub fn calculate_swap_input(desired_output: Amount, reserve_in: Amount, reserve_out: Amount) -> Option<Amount> {
@@ -196,6 +202,13 @@ where
             pool_address,
             input_resource,
             expected_resource: non_tari_resource,
+        });
+    }
+
+    if !reserve_in.is_positive() {
+        return Err(SwapPoolApiError::EmptyInputReserve {
+            pool_address,
+            input_resource,
         });
     }
 

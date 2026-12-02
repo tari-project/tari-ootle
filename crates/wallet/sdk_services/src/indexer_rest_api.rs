@@ -385,9 +385,9 @@ impl WalletNetworkInterface for IndexerRestApiNetworkInterface {
         // The indexer's substates/fetch endpoint accepts at most MAX_SUBSTATES_PER_FETCH IDs per request, so
         // larger requests are split into sequential batches. Substates the indexer cannot find are omitted from
         // the result, not an error.
-        let client = self.tracked_client();
         let mut fetched = FetchedSubstates::default();
         for chunk in substate_ids.chunks(MAX_SUBSTATES_PER_FETCH) {
+            let client = self.tracked_client();
             let requests = chunk.to_vec().try_into().map_err(|_| {
                 IndexerRestApiNetworkInterfaceError::IndexerClientError(IndexerRestClientError::RequestInvariant {
                     details: "Too many substate IDs requested".to_string(),
@@ -433,9 +433,9 @@ impl WalletNetworkInterface for IndexerRestApiNetworkInterface {
         &self,
         substate_ids: &[SubstateId],
     ) -> Result<HashMap<SubstateId, SubstateVersion>, Self::Error> {
-        let client = self.tracked_client();
         let mut versions = HashMap::with_capacity(substate_ids.len());
         for chunk in substate_ids.chunks(MAX_SUBSTATES_PER_FETCH) {
+            let client = self.tracked_client();
             let ids = chunk.to_vec().try_into().map_err(|_| {
                 IndexerRestApiNetworkInterfaceError::IndexerClientError(IndexerRestClientError::RequestInvariant {
                     details: "Too many substate IDs requested".to_string(),
@@ -652,7 +652,6 @@ impl WalletNetworkInterface for IndexerRestApiNetworkInterface {
         resource_address: ResourceAddress,
         tag_and_nonce_pairs: Vec<PlacedTagAndNoncePair>,
     ) -> Result<FetchedUtxos, Self::Error> {
-        let client = self.tracked_client();
         let (tag_and_nonce_pairs, mut unspent_at): (Vec<_>, Vec<_>) = tag_and_nonce_pairs.into_iter().unzip();
         if unspent_at.iter().all(Option::is_none) {
             unspent_at.clear();
@@ -665,6 +664,7 @@ impl WalletNetworkInterface for IndexerRestApiNetworkInterface {
         };
         let mut cursor = None;
         loop {
+            let client = self.tracked_client();
             let (unspent, spent, next_cursor) = self
                 .observe_read(
                     &client,
@@ -2027,5 +2027,63 @@ mod tests {
         }
 
         assert_eq!(network.get_endpoint(), other);
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_get_substates_attributes_post_switch_timeout_to_new_endpoint() {
+        let silent = spawn_silent_server().await;
+        let fallback = spawn_status_server("503 Service Unavailable", "{}").await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let initial = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+
+        let mut network = IndexerRestApiNetworkInterface::init(vec![initial.clone()]).unwrap();
+        network.request_timeout = Duration::from_millis(200);
+
+        let network_for_server = network.clone();
+        let silent_for_server = silent.clone();
+        let fallback_for_server = fallback.clone();
+        let body = serde_json::to_string(&GetSubstatesResponse::new(HashMap::new(), [])).unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ignore = socket.read(&mut buf).await;
+            // Switch active endpoint before chunk 1 finishes so chunk 2 queries `silent`.
+            network_for_server
+                .set_endpoints(vec![silent_for_server, fallback_for_server])
+                .unwrap();
+            record(&network_for_server, IndexerHealth::Unavailable, FAILOVER_THRESHOLD - 1);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ignore = socket.write_all(head.as_bytes()).await;
+            let _ignore = socket.write_all(body.as_bytes()).await;
+        });
+
+        let ids: Vec<SubstateId> = (0..=MAX_SUBSTATES_PER_FETCH)
+            .map(|i| {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                ComponentAddress::from_array(bytes).into()
+            })
+            .collect();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), network.get_substates(&ids, false))
+            .await
+            .expect("get_substates did not terminate")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                IndexerRestApiNetworkInterfaceError::IndexerTimedOut { ref endpoint, .. } if *endpoint == silent
+            ),
+            "expected timeout attributed to switched endpoint {silent}, got: {err}"
+        );
+        assert_eq!(
+            network.get_endpoint(),
+            fallback,
+            "chunk 2 timeout must count toward the switched endpoint's failover threshold"
+        );
     }
 }

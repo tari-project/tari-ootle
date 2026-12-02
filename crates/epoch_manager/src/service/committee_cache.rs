@@ -49,13 +49,25 @@ impl<TAddr: NodeAddressable> CommitteeCache<TAddr> {
         Fut: Future<Output = Result<Arc<Committee<TAddr>>, E>> + Send,
         E: Send,
     {
-        // Brief write lock on the outer map: get-or-insert the per-key cell.
-        // The lock is released before the init future is awaited.
-        let cell = {
+        let cell = if let Some(existing) = self.inner.read().await.get(&key).cloned() {
+            existing
+        } else {
             let mut map = self.inner.write().await;
             map.entry(key).or_insert_with(|| Arc::new(OnceCell::new())).clone()
         };
-        cell.get_or_try_init(init).await.cloned()
+
+        match cell.get_or_try_init(init).await {
+            Ok(committee) => Ok(committee.clone()),
+            Err(err) => {
+                let mut map = self.inner.write().await;
+                if map.get(&key).is_some_and(|cur| {
+                    Arc::ptr_eq(cur, &cell) && !cur.initialized() && Arc::strong_count(cur) == 2
+                }) {
+                    map.remove(&key);
+                }
+                Err(err)
+            },
+        }
     }
 
     /// Drop all cached entries. Called on epoch advance, when committee
@@ -191,5 +203,70 @@ mod tests {
             .unwrap();
 
         assert_eq!(calls.load(Ordering::SeqCst), 2, "init runs again after clear");
+    }
+
+    #[tokio::test]
+    async fn failed_lookups_do_not_leak_uninitialized_entries() {
+        let cache = CommitteeCache::<String>::new();
+
+        for epoch in 1..=100 {
+            let k = (Epoch(epoch), ShardGroup::new(1, 128));
+            let err: Result<_, &'static str> = cache.get_or_try_init(k, || async { Err("not found") }).await;
+            assert_eq!(err, Err("not found"));
+        }
+
+        assert!(
+            cache.inner.read().await.is_empty(),
+            "failed lookups must not leave uninitialized cells in the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_retry_after_failure_retains_initialized_entry() {
+        let cache = CommitteeCache::<String>::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let cache_a = cache.clone();
+        let calls_a = calls.clone();
+        let handle_a = tokio::spawn(async move {
+            cache_a
+                .get_or_try_init::<_, _, &'static str>(key(), || {
+                    calls_a.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        sleep(Duration::from_millis(20)).await;
+                        Err("transient")
+                    }
+                })
+                .await
+        });
+
+        // Give task A time to start initializing the cell so task B coalesces on the same cell.
+        sleep(Duration::from_millis(5)).await;
+
+        let cache_b = cache.clone();
+        let calls_b = calls.clone();
+        let handle_b = tokio::spawn(async move {
+            cache_b
+                .get_or_try_init::<_, _, &'static str>(key(), || {
+                    calls_b.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(Arc::new(Committee::empty())) }
+                })
+                .await
+        });
+
+        assert_eq!(handle_a.await.unwrap(), Err("transient"));
+        let committee = handle_b.await.unwrap().expect("second caller should succeed");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.inner.read().await.len(), 1);
+
+        let cached = cache
+            .get_or_try_init::<_, _, &'static str>(key(), || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(Arc::new(Committee::empty())) }
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&committee, &cached));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

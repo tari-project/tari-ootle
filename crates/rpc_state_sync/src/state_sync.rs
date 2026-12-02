@@ -621,14 +621,15 @@ where TConsensusSpec: ConsensusSpec<Addr = PeerAddress>
     async fn presync_inner(&mut self, shard_group: ShardGroup, current_epoch: Epoch) -> Result<(), RpcStateSyncError> {
         info!(target: LOG_TARGET, "🛜 Presyncing {shard_group} at epoch {current_epoch}");
         let our_address = PeerAddress::from(self.signer_service.public_key().clone());
-        let committee_info = self
-            .epoch_manager
-            .get_committee_info(current_epoch, shard_group)
-            .await?;
-        let committee = self
-            .epoch_manager
-            .get_committee_by_shard_group(current_epoch, shard_group)
-            .await?;
+        let Some((committee_info, committee)) =
+            presync_target(&self.epoch_manager, current_epoch, shard_group).await?
+        else {
+            info!(
+                target: LOG_TARGET,
+                "🛜 No active committee for {shard_group} at epoch {current_epoch}; skipping presync."
+            );
+            return Ok(());
+        };
         self.sync_shard_group(
             current_epoch,
             shard_group,
@@ -1298,6 +1299,36 @@ fn holds_missing_values<TTx: StateStoreReadTransaction>(
     Ok(false)
 }
 
+/// Resolves the committee info and active committee for `shard_group` at `current_epoch`, returning `Ok(None)` when
+/// no active committee exists at that epoch (e.g. before the network's first active epoch or during a layout change).
+async fn presync_target<TEpochManager: EpochManagerReader<Addr = PeerAddress>>(
+    epoch_manager: &TEpochManager,
+    current_epoch: Epoch,
+    shard_group: ShardGroup,
+) -> Result<
+    Option<(
+        tari_ootle_common_types::committee::CommitteeInfo,
+        std::sync::Arc<Committee<PeerAddress>>,
+    )>,
+    RpcStateSyncError,
+> {
+    let Some(committee_info) = epoch_manager
+        .get_committee_info(current_epoch, shard_group)
+        .await
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let Some(committee) = epoch_manager
+        .get_committee_by_shard_group(current_epoch, shard_group)
+        .await
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((committee_info, committee)))
+}
+
 async fn local_state_matches_checkpoint_at<TEpochManager, TStateStore>(
     epoch_manager: &TEpochManager,
     state_store: &TStateStore,
@@ -1961,10 +1992,17 @@ mod tests {
 
         async fn get_committee_info(
             &self,
-            _epoch: Epoch,
-            _shard_group: ShardGroup,
+            epoch: Epoch,
+            shard_group: ShardGroup,
         ) -> Result<LocalCommitteeInfo, EmError> {
-            unimplemented!()
+            Ok(LocalCommitteeInfo::new(
+                NumPreshards::P4,
+                0,
+                1,
+                shard_group,
+                epoch,
+                tari_ootle_common_types::VotePower::of(0),
+            ))
         }
 
         async fn get_committee_info_for_substate(
@@ -2008,10 +2046,13 @@ mod tests {
 
         async fn get_committee_by_shard_group(
             &self,
-            _epoch: Epoch,
+            epoch: Epoch,
             _shards: ShardGroup,
         ) -> Result<std::sync::Arc<Committee<Self::Addr>>, EmError> {
-            unimplemented!()
+            if epoch < self.registered_from {
+                return Err(EmError::NoEpochFound(epoch));
+            }
+            Err(EmError::SendError)
         }
 
         async fn get_committees_overlapping_shard_group(
@@ -2085,5 +2126,28 @@ mod tests {
             .await
             .unwrap();
         assert!(complete);
+    }
+
+    #[tokio::test]
+    async fn presync_target_skips_missing_committee_and_propagates_other_errors() {
+        let shard_group = ShardGroup::new(Shard::from(1u32), Shard::from(4u32));
+        let epoch_manager = RegisteredFromEpoch {
+            registered_from: Epoch(4),
+            shard_group,
+        };
+
+        // Before the first active epoch, NoEpochFound maps to Ok(None) so presync skips cleanly.
+        assert!(
+            presync_target(&epoch_manager, Epoch(1), shard_group)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Non-not-found epoch manager failures still propagate as errors.
+        let err = presync_target(&epoch_manager, Epoch(4), shard_group)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RpcStateSyncError::EpochManagerError(EmError::SendError)));
     }
 }

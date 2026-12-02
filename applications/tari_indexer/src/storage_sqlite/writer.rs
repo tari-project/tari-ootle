@@ -917,19 +917,18 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
         }
 
         // A committee member that is behind can answer with a version below the head already held.
-        let cached: Option<(Option<i64>, bool, i64, Vec<u8>)> = substate_cache::table
+        let cached: Option<(Option<i64>, bool, i64)> = substate_cache::table
             .select((
                 substate_cache::version,
                 substate_cache::verified,
                 substate_cache::cached_at,
-                substate_cache::substate_result,
             ))
             .filter(substate_cache::substate_id.eq(&id))
             .first(self.connection())
             .optional()
             .map_err(|e| StorageError::general(OPERATION, e))?;
 
-        if let Some((cached_version, cached_verified, cached_at, cached_result)) = cached {
+        if let Some((cached_version, cached_verified, cached_at)) = cached {
             // A proof attests that a version existed, never that it is current, so a verified head is a
             // lower bound on the real one and nothing may walk it back: a committee member that is
             // behind can prove an older version against an older signed root, and the trusted-root ring
@@ -951,8 +950,17 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
                     version.is_some() &&
                     matches!(entry.substate_result, SubstateResult::Up { .. })
                 {
-                    let cached_result: SubstateResult = decode_committed(&cached_result)?;
-                    if matches!(cached_result, SubstateResult::Down { .. }) {
+                    let cached_result: Option<Vec<u8>> = substate_cache::table
+                        .select(substate_cache::substate_result)
+                        .filter(substate_cache::substate_id.eq(&id))
+                        .first(self.connection())
+                        .optional()
+                        .map_err(|e| StorageError::general(OPERATION, e))?;
+                    if cached_result
+                        .as_deref()
+                        .and_then(|bytes| decode_committed::<SubstateResult>(bytes).ok())
+                        .is_some_and(|res| matches!(res, SubstateResult::Down { .. }))
+                    {
                         return Ok(false);
                     }
                 }

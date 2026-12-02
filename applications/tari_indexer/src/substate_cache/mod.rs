@@ -677,35 +677,94 @@ mod tests {
         );
     }
 
-    /// A cached `Down` head cannot be overwritten by a live `Up` write at the same version from a
-    /// lagging committee member.
+    /// With proof verification disabled, an unverified cached `Down` head cannot be overwritten by
+    /// an unverified live `Up` write at the same version within `head_ttl`.
     #[tokio::test]
     async fn a_cached_down_head_refuses_a_live_write_at_the_same_version() {
-        let (_d, cache, id) = cache_with_head(SubstateVersion::new(6), true).await;
+        use tari_engine_types::{
+            non_fungible::NonFungibleContainer,
+            substate::{EncodedSubstate, Substate, SubstateValue},
+        };
+
+        let (_d, cache, id) = cache_with_nonexistence(true).await;
+        let v6 = SubstateVersion::new(6);
+        let down = SubstateResult::Down { version: v6 };
+        cache
+            .write(
+                &id,
+                SubstateCacheEntryRef {
+                    version: Some(v6),
+                    substate_result: &down,
+                    cached_at: now_unix_secs().unwrap(),
+                    verified: false,
+                    proof: None,
+                },
+                FetchWatermark::new(100),
+            )
+            .await
+            .unwrap();
         assert!(matches!(
             cache.read(&id).await.unwrap().unwrap().substate_result,
-            SubstateResult::Down { version } if version == SubstateVersion::new(6)
+            SubstateResult::Down { version } if version == v6
         ));
 
-        write_live_head(&cache, &id, SubstateVersion::new(6), 101).await;
+        let live_v6 = SubstateResult::Up {
+            substate: EncodedSubstate::encode(&Substate::new(
+                v6,
+                SubstateValue::NonFungible(NonFungibleContainer::no_data()),
+            ))
+            .unwrap(),
+        };
+        cache
+            .write(
+                &id,
+                SubstateCacheEntryRef {
+                    version: Some(v6),
+                    substate_result: &live_v6,
+                    cached_at: now_unix_secs().unwrap(),
+                    verified: false,
+                    proof: None,
+                },
+                FetchWatermark::new(101),
+            )
+            .await
+            .unwrap();
         assert!(matches!(
             cache.read(&id).await.unwrap().unwrap().substate_result,
-            SubstateResult::Down { version } if version == SubstateVersion::new(6)
+            SubstateResult::Down { version } if version == v6
         ));
 
-        write_live_head(&cache, &id, SubstateVersion::new(7), 101).await;
+        let v7 = SubstateVersion::new(7);
+        let live_v7 = SubstateResult::Up {
+            substate: EncodedSubstate::encode(&Substate::new(
+                v7,
+                SubstateValue::NonFungible(NonFungibleContainer::no_data()),
+            ))
+            .unwrap(),
+        };
+        cache
+            .write(
+                &id,
+                SubstateCacheEntryRef {
+                    version: Some(v7),
+                    substate_result: &live_v7,
+                    cached_at: now_unix_secs().unwrap(),
+                    verified: false,
+                    proof: None,
+                },
+                FetchWatermark::new(101),
+            )
+            .await
+            .unwrap();
         assert!(matches!(
             cache.read(&id).await.unwrap().unwrap().substate_result,
             SubstateResult::Up { .. }
         ));
-        assert_eq!(
-            cache.read(&id).await.unwrap().unwrap().version,
-            Some(SubstateVersion::new(7))
-        );
+        assert_eq!(cache.read(&id).await.unwrap().unwrap().version, Some(v7));
     }
 
     /// Retiring ahead of the stream at an older watermark must not lower the journal's
-    /// `state_version` below one already recorded.
+    /// `state_version` below one already recorded by the stream.
     #[tokio::test]
     async fn retiring_ahead_from_an_older_watermark_does_not_regress_the_journal_state_version() {
         use tari_engine_types::{
@@ -718,9 +777,7 @@ mod tests {
         let stream_invalidation = SubstateCacheInvalidation::created(&id, SubstateVersion::ZERO).unwrap();
         cache
             .store
-            .with_write_tx(move |tx| {
-                tx.substate_cache_retire_ahead(vec![(stream_invalidation, StateVersion::new(150))])
-            })
+            .with_write_tx(move |tx| tx.substate_cache_invalidate([stream_invalidation], StateVersion::new(150)))
             .await
             .unwrap();
 

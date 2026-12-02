@@ -111,7 +111,26 @@ pub(crate) fn build_unsigned_instructions_with_extra_wants(
 
 /// Builds a [`TransactionBuilder`] for `network`: lowers the fee phase (fee instructions + the fee
 /// payment) and the main phase, and threads the epoch window + dry-run flag.
+/// `WorkspaceId` is `u16`, so `TransactionBuilder`'s `WorkspaceIds` holds at most `u16::MAX + 1` slots per phase.
+const MAX_WORKSPACE_SLOTS_PER_PHASE: usize = usize::from(u16::MAX) + 1;
+
+fn validate_workspace_capacity(instructions: &[InstructionSpec], phase: &str) -> Result<(), OotleSdkError> {
+    let count = instructions
+        .iter()
+        .filter(|instr| matches!(instr, InstructionSpec::PutLastInstructionOutputOnWorkspace { .. }))
+        .count();
+    if count > MAX_WORKSPACE_SLOTS_PER_PHASE {
+        return Err(OotleSdkError::Validation(format!(
+            "{phase} phase exceeds maximum workspace slot capacity ({MAX_WORKSPACE_SLOTS_PER_PHASE})"
+        )));
+    }
+    Ok(())
+}
+
 fn lower_intent(network: Network, intent: &GenericTransactionIntent) -> Result<TransactionBuilder, OotleSdkError> {
+    validate_workspace_capacity(&intent.fee_instructions, "fee")?;
+    validate_workspace_capacity(&intent.instructions, "main")?;
+
     // The fee phase runs first and its workspace is dropped before the main phase, so each phase
     // tracks its own bound workspace labels (matching the engine's per-phase workspace).
     let mut builder = TransactionBuilder::new(network.as_byte(), Epoch(intent.max_epoch));
@@ -1357,5 +1376,23 @@ mod tests {
             .expect("component input must be present");
         assert!(decl.is_write(), "write extra_input must upgrade read explicit input");
         assert_eq!(decl.version(), Some(SubstateVersion::from(3)));
+    }
+
+    #[test]
+    fn rejects_exceeding_workspace_slot_capacity_without_panicking() {
+        let too_many = vec![
+            InstructionSpec::PutLastInstructionOutputOnWorkspace { key: "k".to_string() };
+            MAX_WORKSPACE_SLOTS_PER_PHASE + 1
+        ];
+
+        let mut main_overflow = transfer_intent(vec![InputRef::versioned(from_component().to_string(), 0)]);
+        main_overflow.instructions = too_many.clone();
+        let err = build_unsigned_instructions_with_wants(Network::Esmeralda, &main_overflow).unwrap_err();
+        assert_eq!(err.code(), "VALIDATION");
+
+        let mut fee_overflow = transfer_intent(vec![InputRef::versioned(from_component().to_string(), 0)]);
+        fee_overflow.fee_instructions = too_many;
+        let err = build_unsigned_instructions_with_wants(Network::Esmeralda, &fee_overflow).unwrap_err();
+        assert_eq!(err.code(), "VALIDATION");
     }
 }

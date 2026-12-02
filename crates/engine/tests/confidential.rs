@@ -1211,3 +1211,83 @@ fn recalling_and_depositing_confidential_commitments_is_charged_per_commitment()
         "recalling and depositing {large} commitments rather than {small} must cost exactly the difference in moves"
     );
 }
+
+#[test]
+fn take_from_bucket_and_is_empty_do_not_overflow_on_max_revealed_plus_commitments() {
+    let (confidential_proof, mask, value_proofs) = mint_statement(200, None);
+    let (mut test, faucet, faucet_resx) = setup(confidential_proof, value_proofs, None);
+    let resource = faucet_resx.as_resource_address().unwrap();
+    let utilities = test.get_template_address("ConfidentialUtilities");
+    let (account, owner_proof, key) = test.create_empty_account();
+
+    // Create the account's confidential vault, leaving 150 in the faucet.
+    let seed_proof = generate_withdraw_proof(&mask, 50, Some(150), 0u64);
+    test.execute_expect_success(
+        Transaction::builder_localnet(Epoch(1))
+            .call_method(faucet, "take_free_coins", args![seed_proof.proof])
+            .put_last_instruction_output_on_workspace("seed")
+            .call_method(account, "deposit", args![Workspace("seed")])
+            .build_and_seal(&key),
+        vec![owner_proof.clone()],
+    );
+
+    // Seed the account's vault with Amount::MAX revealed funds so a joined bucket holds Amount::MAX revealed
+    // alongside two confidential commitments.
+    let vault_id = *test
+        .read_only_state_store()
+        .get_vaults_for_component(account)
+        .unwrap()
+        .iter()
+        .find(|(_, vault)| *vault.resource_address() == resource)
+        .expect("account holds a vault for the confidential resource")
+        .0;
+    let version = test
+        .read_only_state_store()
+        .get_substate(&SubstateId::Vault(vault_id))
+        .unwrap()
+        .version();
+    let max_vault = SubstateValue::Vault(Vault::new(ResourceContainer::confidential(
+        resource,
+        [],
+        Amount::MAX,
+    )));
+    test.get_state_store_mut()
+        .set_state(SubstateId::Vault(vault_id), Substate::new(version, max_vault))
+        .unwrap();
+
+    let change_mask = seed_proof.change_mask.expect("faucet retains change commitment");
+    let conf_proof_1 = generate_withdraw_proof(&change_mask, 60, Some(90), 0u64);
+    let conf_proof_2 = generate_withdraw_proof(
+        &conf_proof_1.change_mask.expect("second commitment mask"),
+        90,
+        None,
+        0u64,
+    );
+
+    // Join 2 confidential commitments with Amount::MAX revealed, check Bucket::is_empty(), then take 1 revealed
+    // unit via Instruction::TakeFromBucket (leaving Amount::MAX - 1 revealed + 2 commitments, whose sum would
+    // overflow Amount::MAX under BucketGetAmountArg::Everything).
+    test.execute_expect_success(
+        Transaction::builder_localnet(Epoch(1))
+            .call_method(faucet, "take_free_coins", args![conf_proof_1.proof])
+            .put_last_instruction_output_on_workspace("conf1")
+            .call_method(faucet, "take_free_coins", args![conf_proof_2.proof])
+            .put_last_instruction_output_on_workspace("conf2")
+            .call_function(utilities, "join_buckets", args![Workspace("conf1"), Workspace("conf2")])
+            .put_last_instruction_output_on_workspace("two_conf")
+            .call_method(account, "withdraw", args![resource, Amount::MAX])
+            .put_last_instruction_output_on_workspace("max_revealed")
+            .call_function(utilities, "join_buckets", args![
+                Workspace("two_conf"),
+                Workspace("max_revealed")
+            ])
+            .put_last_instruction_output_on_workspace("full_bucket")
+            .call_function(utilities, "assert_bucket_not_empty", args![Workspace("full_bucket")])
+            .put_last_instruction_output_on_workspace("full_bucket")
+            .take_from_bucket("full_bucket", Amount::ONE, "one")
+            .call_method(account, "deposit", args![Workspace("one")])
+            .call_method(account, "deposit", args![Workspace("full_bucket")])
+            .build_and_seal(&key),
+        vec![owner_proof],
+    );
+}

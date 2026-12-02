@@ -210,11 +210,11 @@ impl Bucket {
         let resp: InvokeResult = call_engine(EngineOp::BucketInvoke, &BucketInvokeArg {
             bucket_ref: BucketRef::Ref(self.id),
             action: BucketAction::GetAmount,
-            args: invoke_args![BucketGetAmountArg::Everything],
+            args: invoke_args![BucketGetAmountArg::AmountAndLocked],
         });
 
         let amount: Amount = resp.decode().expect("Bucket GetAmount returned invalid amount");
-        amount.is_zero()
+        amount.is_zero() && self.count_confidential_commitments() == 0
     }
 
     /// Returns the amount of tokens held in this bucket.

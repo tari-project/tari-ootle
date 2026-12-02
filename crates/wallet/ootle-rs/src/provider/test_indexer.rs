@@ -112,6 +112,8 @@ struct TestIndexerState {
     utxo_page_size: usize,
     /// The `cursor` of each UTXO fetch so far.
     utxo_fetch_cursors: Vec<Option<UtxoId>>,
+    /// When set, every UTXO fetch answers with this `next_cursor` regardless of paging state.
+    utxo_forced_next_cursor: Option<UtxoId>,
     results: HashMap<TransactionId, GetTransactionResultResponse>,
     /// The finalization events every event stream starts with.
     hints: Vec<TransactionFinalizedEvent>,
@@ -162,6 +164,7 @@ impl TestIndexer {
             utxos: Vec::new(),
             utxo_page_size: usize::MAX,
             utxo_fetch_cursors: Vec::new(),
+            utxo_forced_next_cursor: None,
             results: HashMap::new(),
             hints: Vec::new(),
             committee_requests: 0,
@@ -265,6 +268,11 @@ impl TestIndexer {
     /// The `cursor` of each UTXO fetch so far.
     pub(crate) fn utxo_fetch_cursors(&self) -> Vec<Option<UtxoId>> {
         self.state.lock().unwrap().utxo_fetch_cursors.clone()
+    }
+
+    /// Forces every UTXO fetch response to return `cursor` as `next_cursor`.
+    pub(crate) fn force_utxo_next_cursor(&self, cursor: Option<UtxoId>) {
+        self.state.lock().unwrap().utxo_forced_next_cursor = cursor;
     }
 
     pub(crate) fn set_result(&self, transaction_id: TransactionId, result: GetTransactionResultResponse) {
@@ -408,10 +416,13 @@ async fn fetch_utxos(State(state): Shared, Json(req): Json<GetUtxosRequest>) -> 
         .iter()
         .map(|(id, utxo)| (*id, Encoded::encode(utxo).unwrap()))
         .collect();
+    let next_cursor = state
+        .utxo_forced_next_cursor
+        .or_else(|| (end < state.utxos.len()).then(|| state.utxos[end - 1].0));
     Json(GetUtxosResponse {
         utxos,
         spent: Vec::new(),
-        next_cursor: (end < state.utxos.len()).then(|| state.utxos[end - 1].0),
+        next_cursor,
     })
 }
 

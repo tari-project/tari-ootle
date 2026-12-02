@@ -4,7 +4,7 @@
 use std::{collections::HashMap, future::Future};
 
 use futures::{StreamExt, stream::FuturesUnordered};
-use tari_ootle_common_types::SubstateVersion;
+use tari_ootle_common_types::{SubstateVersion, VotePower};
 use tari_validator_node_rpc::client::{SubstateProofData, SubstateResult};
 
 use crate::{cached_substate_manager::SubstateLookupResult, error::IndexerError};
@@ -31,35 +31,36 @@ pub type MemberResponse = Result<(SubstateResult, Option<SubstateProofData>), In
 /// `Down` count, and records an error in case no member answers for the requested version. What
 /// settles a read is decided per response: a proven `Up`, a
 /// proven `Down` of the version the read asked for (or any `Up`/`Down` while proofs are not
-/// required) answers on the spot. `DoesNotExist` answers only once more than `f` members agree, and
-/// so does a `Down` no member has proven, counted per version: a single member's word that a substate
-/// is down could otherwise make the indexer treat a live substate as spent. When `f` is 0 that one
-/// member is the threshold, so its `DoesNotExist` or unproven `Down` answers only once every member
-/// has responded and none has proven anything (with an unproven `Down` or `Up` taking precedence
-/// over `DoesNotExist`). The highest unproven `Up`
+/// required) answers on the spot. `DoesNotExist` answers only once more than `f` voting power
+/// agrees, and so does a `Down` no member has proven, summed per version: up to `f` faulty voting
+/// power saying a substate is down could otherwise make the indexer treat a live substate as spent.
+/// When `f` is 0 any positive voting power meets the threshold, so `DoesNotExist` or an unproven
+/// `Down` answers only once every member has responded and none has proven anything (with an
+/// unproven `Down` or `Up` taking precedence over `DoesNotExist`). The highest unproven `Up`
 /// is held as a fallback in case nothing settles the read; an unproven `Down` never is, and a read
-/// that ends with only too few of them fails rather than reporting the substate down or absent.
+/// that ends with only too little voting power agreeing fails rather than reporting the substate
+/// down or absent.
 ///
 /// A down proof of a `Down` shows that the version it names was committed and is no longer up. That
 /// answers a read for that version, but says nothing about whether a later version is up, so it
-/// cannot answer a read for the head; there it counts as one member's `Down`.
+/// cannot answer a read for the head; there it counts as that member's `Down` voting power.
 ///
 /// A `Down` of the version the read asked for may instead come with only an exclusion proof, which a
 /// version that never existed also satisfies, as does a version committed after the anchor. It counts
-/// as one member's unproven `Down`, and the first such proof is attached to the `Down` the read
-/// settles on, for a reader that has proven the version up at a block of an earlier epoch.
+/// as that member's unproven `Down` voting power, and the first such proof is attached to the `Down`
+/// the read settles on, for a reader that has proven the version up at a block of an earlier epoch.
 #[derive(Debug)]
 pub struct CommitteeReadTally {
-    /// Byzantine tolerance of the committee: `DoesNotExist` needs `f + 1` agreeing members before it
-    /// is believed (or every member when `f` is 0, if none reported `Up` or `Down`), since any `f`
-    /// of them may be lying or behind.
-    f: usize,
+    /// Byzantine tolerance of the committee in voting power: `DoesNotExist` needs more than `f`
+    /// agreeing voting power before it is believed (or every member when `f` is 0, if none reported
+    /// `Up` or `Down`), since up to `f` voting power may be lying or behind.
+    f: VotePower,
     verify_substate_proofs: bool,
     /// The version the read asked for, or `None` for the head.
     requested_version: Option<SubstateVersion>,
-    num_nexist: usize,
-    /// How many members reported each version down without a proof that answers the read.
-    unproven_downs: HashMap<SubstateVersion, usize>,
+    nexist_power: VotePower,
+    /// How much voting power reported each version down without a proof that answers the read.
+    unproven_downs: HashMap<SubstateVersion, VotePower>,
     /// The first exclusion proof served with a `Down` of the requested version.
     exclusion: Option<SubstateProofData>,
     last_error: Option<IndexerError>,
@@ -70,15 +71,15 @@ pub struct CommitteeReadTally {
 
 impl CommitteeReadTally {
     pub fn new(
-        committee_size: usize,
+        max_failures: VotePower,
         verify_substate_proofs: bool,
         requested_version: Option<SubstateVersion>,
     ) -> Self {
         Self {
-            f: committee_size.saturating_sub(1) / 3,
+            f: max_failures,
             verify_substate_proofs,
             requested_version,
-            num_nexist: 0,
+            nexist_power: VotePower::zero(),
             unproven_downs: HashMap::new(),
             exclusion: None,
             last_error: None,
@@ -86,8 +87,9 @@ impl CommitteeReadTally {
         }
     }
 
-    /// Folds in one member's response, returning the answer if this response settles the read.
-    pub fn observe(&mut self, response: MemberResponse) -> Option<SubstateLookupResult> {
+    /// Folds in one member's response and its voting power, returning the answer if this response
+    /// settles the read.
+    pub fn observe(&mut self, vote_power: VotePower, response: MemberResponse) -> Option<SubstateLookupResult> {
         match response {
             Ok((substate_result, proof)) => match substate_result {
                 SubstateResult::Up { .. } | SubstateResult::Down { .. } => {
@@ -113,11 +115,11 @@ impl CommitteeReadTally {
                         if self.exclusion.is_none() && self.requested_version == Some(version) {
                             self.exclusion = proof;
                         }
-                        let count = self.unproven_downs.entry(version).or_default();
-                        *count += 1;
-                        // With f = 0 the threshold is one member, whose word must not preempt a member still
+                        let power = self.unproven_downs.entry(version).or_insert_with(VotePower::zero);
+                        *power = power.saturating_add(vote_power);
+                        // With f = 0 any positive power meets the threshold and must not preempt a member still
                         // proving an Up. Such a Down is answered only once every member has responded.
-                        if self.f > 0 && *count > self.f {
+                        if !self.f.is_zero() && *power > self.f {
                             return Some(self.unproven_down(version));
                         }
                         return None;
@@ -136,8 +138,8 @@ impl CommitteeReadTally {
                     None
                 },
                 SubstateResult::DoesNotExist => {
-                    self.num_nexist += 1;
-                    (self.f > 0 && self.num_nexist > self.f).then_some(SubstateLookupResult {
+                    self.nexist_power = self.nexist_power.saturating_add(vote_power);
+                    (!self.f.is_zero() && self.nexist_power > self.f).then_some(SubstateLookupResult {
                         result: SubstateResult::DoesNotExist,
                         verified: false,
                         proof: None,
@@ -207,19 +209,20 @@ impl CommitteeReadTally {
             });
         }
 
-        // Members said the substate went down, but too few agreed to believe it. That is neither an
-        // answer nor evidence that the substate does not exist.
+        // Members said the substate went down, but too little voting power agreed to believe it.
+        // That is neither an answer nor evidence that the substate does not exist.
         if !self.unproven_downs.is_empty() {
             log::warn!(
                 target: LOG_TARGET,
-                "Too few committee members agree that {describe} is down (unproven Downs by version: {:?}, f = {})",
+                "Too little committee vote power agrees that {describe} is down (unproven Downs by version: {:?}, f = \
+                 {})",
                 self.unproven_downs,
                 self.f,
             );
             return Err(IndexerError::InvalidSubstateState);
         }
 
-        if self.num_nexist > self.f {
+        if self.nexist_power > self.f {
             return Ok(SubstateLookupResult {
                 result: SubstateResult::DoesNotExist,
                 verified: false,
@@ -257,15 +260,15 @@ pub async fn race_committee<I, D>(
 ) -> Result<SubstateLookupResult, IndexerError>
 where
     I: IntoIterator,
-    I::Item: Future<Output = MemberResponse>,
+    I::Item: Future<Output = (VotePower, MemberResponse)>,
     D: std::fmt::Display,
 {
     let mut requests = requests.into_iter();
     let mut in_flight = FuturesUnordered::new();
     in_flight.extend(requests.by_ref().take(width.max(1)));
 
-    while let Some(response) = in_flight.next().await {
-        if let Some(answer) = tally.observe(response) {
+    while let Some((vote_power, response)) = in_flight.next().await {
+        if let Some(answer) = tally.observe(vote_power, response) {
             return Ok(answer);
         }
         if let Some(request) = requests.next() {
@@ -292,6 +295,7 @@ mod tests {
         non_fungible::NonFungibleContainer,
         substate::{EncodedSubstate, Substate, SubstateValue},
     };
+    use tari_ootle_common_types::committee::max_failures_of;
 
     use super::*;
 
@@ -355,18 +359,38 @@ mod tests {
             }
         }
 
-        fn fetch(&mut self) -> impl Fn(usize) -> BoxFuture<'static, MemberResponse> + use<> {
+        fn fetch(&mut self) -> impl Fn(usize) -> BoxFuture<'static, (VotePower, MemberResponse)> + use<> {
             let started = self.started.clone();
             // Each member answers at most once, so its response is handed over rather than cloned.
             let responses = Arc::new(std::sync::Mutex::new(std::mem::take(&mut self.responses)));
             move |member| {
                 started.fetch_add(1, Ordering::SeqCst);
                 match responses.lock().unwrap().remove(&member) {
-                    Some(response) => futures::future::ready(response).boxed(),
+                    Some(response) => futures::future::ready((VotePower::of(1), response)).boxed(),
                     None => futures::future::pending().boxed(),
                 }
             }
         }
+
+        fn fetch_weighted(
+            &mut self,
+            powers: Vec<u64>,
+        ) -> impl Fn(usize) -> BoxFuture<'static, (VotePower, MemberResponse)> + use<> {
+            let started = self.started.clone();
+            let responses = Arc::new(std::sync::Mutex::new(std::mem::take(&mut self.responses)));
+            move |member| {
+                started.fetch_add(1, Ordering::SeqCst);
+                let power = VotePower::of(powers[member]);
+                match responses.lock().unwrap().remove(&member) {
+                    Some(response) => futures::future::ready((power, response)).boxed(),
+                    None => futures::future::pending().boxed(),
+                }
+            }
+        }
+    }
+
+    fn uniform_max_failures(size: usize) -> VotePower {
+        max_failures_of(VotePower::of(size as u64))
     }
 
     async fn race(
@@ -381,7 +405,34 @@ mod tests {
         race_committee(
             (0..size).map(fetch),
             width,
-            CommitteeReadTally::new(size, verify, requested_version.map(SubstateVersion::new)),
+            CommitteeReadTally::new(
+                uniform_max_failures(size),
+                verify,
+                requested_version.map(SubstateVersion::new),
+            ),
+            "test",
+        )
+        .await
+    }
+
+    async fn race_weighted(
+        powers: &[u64],
+        width: usize,
+        verify: bool,
+        requested_version: Option<u64>,
+        responses: Vec<(usize, MemberResponse)>,
+    ) -> Result<SubstateLookupResult, IndexerError> {
+        let total_power = VotePower::of(powers.iter().copied().sum());
+        let mut committee = Committee::new(responses);
+        let fetch = committee.fetch_weighted(powers.to_vec());
+        race_committee(
+            (0..powers.len()).map(fetch),
+            width,
+            CommitteeReadTally::new(
+                max_failures_of(total_power),
+                verify,
+                requested_version.map(SubstateVersion::new),
+            ),
             "test",
         )
         .await
@@ -408,7 +459,12 @@ mod tests {
         let mut committee = Committee::new(vec![]);
         let started = committee.started.clone();
         let fetch = committee.fetch();
-        let read = race_committee((0..5).map(fetch), 2, CommitteeReadTally::new(5, true, None), "test");
+        let read = race_committee(
+            (0..5).map(fetch),
+            2,
+            CommitteeReadTally::new(uniform_max_failures(5), true, None),
+            "test",
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(50), read).await.is_err(),
             "nothing answered, so the read cannot have settled"
@@ -607,9 +663,14 @@ mod tests {
         ]);
         let started = committee.started.clone();
         let fetch = committee.fetch();
-        let result = race_committee((0..4).map(fetch), 1, CommitteeReadTally::new(4, true, None), "test")
-            .await
-            .unwrap();
+        let result = race_committee(
+            (0..4).map(fetch),
+            1,
+            CommitteeReadTally::new(uniform_max_failures(4), true, None),
+            "test",
+        )
+        .await
+        .unwrap();
         assert!(matches!(result.result, SubstateResult::Down { .. }));
         assert_eq!(result.result.version(), Some(SubstateVersion::new(3)));
         assert!(!result.verified);
@@ -625,9 +686,14 @@ mod tests {
             (2, Ok((up(5), proven()))),
         ]);
         let fetch = committee.fetch();
-        let result = race_committee((0..4).map(fetch), 1, CommitteeReadTally::new(4, true, None), "test")
-            .await
-            .unwrap();
+        let result = race_committee(
+            (0..4).map(fetch),
+            1,
+            CommitteeReadTally::new(uniform_max_failures(4), true, None),
+            "test",
+        )
+        .await
+        .unwrap();
         assert!(matches!(result.result, SubstateResult::Up { .. }));
         assert!(result.verified);
     }
@@ -806,5 +872,49 @@ mod tests {
             ),
             "{result:?}"
         );
+    }
+
+    /// In a weighted committee, Byzantine members whose combined vote power does not exceed `f`
+    /// cannot settle a read as `DoesNotExist` or unproven `Down`, even when more than `(n - 1) / 3`
+    /// distinct members agree.
+    #[tokio::test]
+    async fn byzantine_minority_power_cannot_settle_nonexistence_or_unproven_down() {
+        // Total vote power = 10 -> max_failures = 3. Members 0 and 1 hold power 1 each (sum 2 <= 3).
+        let powers = [1, 1, 7, 1];
+
+        let nexist_attack = race_weighted(&powers, 1, true, None, vec![
+            (0, Ok((SubstateResult::DoesNotExist, None))),
+            (1, Ok((SubstateResult::DoesNotExist, None))),
+            (2, Ok((up(3), proven()))),
+        ])
+        .await
+        .unwrap();
+        assert!(matches!(nexist_attack.result, SubstateResult::Up { .. }));
+        assert!(nexist_attack.verified);
+
+        let down_attack = race_weighted(&powers, 1, true, None, vec![
+            (0, Ok((down(3), None))),
+            (1, Ok((down(3), None))),
+            (2, Ok((up(3), proven()))),
+        ])
+        .await
+        .unwrap();
+        assert!(matches!(down_attack.result, SubstateResult::Up { .. }));
+        assert!(down_attack.verified);
+    }
+
+    /// A member with voting power strictly above `f` settles `DoesNotExist` even after a
+    /// sub-threshold member reports an unproven `Down`.
+    #[tokio::test]
+    async fn majority_power_member_settles_over_sub_threshold_down() {
+        // Total vote power = 8 -> max_failures = 2. Member 0 has power 1 (<= 2), member 1 has power 7 (> 2).
+        let result = race_weighted(&[1, 7], 1, true, None, vec![
+            (0, Ok((down(3), None))),
+            (1, Ok((SubstateResult::DoesNotExist, None))),
+        ])
+        .await
+        .unwrap();
+        assert!(matches!(result.result, SubstateResult::DoesNotExist));
+        assert!(!result.verified);
     }
 }

@@ -992,11 +992,18 @@ where
             });
         };
 
-        let tally = CommitteeReadTally::new(committee.len(), self.verify_substate_proofs, substate_req.version());
+        let tally = CommitteeReadTally::new(
+            committee.max_failures(),
+            self.verify_substate_proofs,
+            substate_req.version(),
+        );
         race_committee(
-            committee
-                .shuffled()
-                .map(|member| self.request_substate_from_vn(&member.address, substate_req)),
+            committee.shuffled().map(|member| async move {
+                (
+                    member.vote_power,
+                    self.request_substate_from_vn(&member.address, substate_req).await,
+                )
+            }),
             READ_RACE_WIDTH,
             tally,
             substate_req,

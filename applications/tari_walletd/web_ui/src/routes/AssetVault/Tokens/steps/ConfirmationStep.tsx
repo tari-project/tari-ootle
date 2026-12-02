@@ -25,7 +25,7 @@ import { Box, Button, Divider, Stack, Typography } from "@mui/material";
 import type { ResourceAddress, ResourceType } from "@tari-project/ootle-ts-bindings";
 import { TARI_TOKEN } from "@tari-project/ootle-ts-bindings";
 import { XTR_CURRENCY } from "@utils/currency";
-import { formatCurrency } from "@utils/helpers";
+import { formatCurrency, parseFeeInput } from "@utils/helpers";
 import { PoolRateInfo, SendMoneyFormState } from "./FormStep";
 import { getOutputPrivacyDisplay } from "./outputPrivacy";
 
@@ -55,6 +55,7 @@ export default function ConfirmationStep({
   const currency = { symbol: token_symbol, decimals: divisibility };
   const isMissingSwapAmount = !!transferFormState.swapPoolAddress && !transferFormState.swapInputAmount;
   const outputPrivacy = getOutputPrivacyDisplay(resource_type, transferFormState.outputToRevealed);
+  const parsedFee = parseFeeInput(transferFormState.fee);
 
   return (
     <Stack spacing={3} sx={{ py: 2 }}>
@@ -79,7 +80,9 @@ export default function ConfirmationStep({
           <Typography variant="subtitle2" color="text.secondary">
             Transaction Fee:
           </Typography>
-          <Typography variant="body1">{formatCurrency(parseInt(transferFormState.fee) || 0, XTR_CURRENCY)}</Typography>
+          <Typography variant="body1">
+            {formatCurrency(parsedFee.kind === "valid" ? parsedFee.value : 0n, XTR_CURRENCY)}
+          </Typography>
         </Box>
 
         <Box>

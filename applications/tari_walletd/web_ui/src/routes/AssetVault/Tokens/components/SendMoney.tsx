@@ -40,11 +40,12 @@ import {
   UtxoAddress,
   UtxoInputSelection,
 } from "@tari-project/ootle-ts-bindings";
-import { divisibilityOrDefault, parseAmountToBaseUnits } from "@utils/helpers";
+import { divisibilityOrDefault } from "@utils/helpers";
 import { swapPoolGetExchangeRate, swapPoolsList, transactionsWaitResult } from "@utils/json_rpc";
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import ConfirmationStep from "../steps/ConfirmationStep";
 import FormStep, { FormError, PoolRateInfo, SendMoneyFormState } from "../steps/FormStep";
+import { parseFeeInput, parseTransferAmountInput } from "../steps/formValidation";
 import ResultStep, { TransferResult } from "../steps/ResultStep";
 
 export interface SendMoneyDialogProps {
@@ -90,6 +91,7 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
   const [poolRate, setPoolRate] = useState<PoolRateInfo | null>(null);
   const [poolError, setPoolError] = useState<string | null>(null);
   const [isLoadingPoolRate, setIsLoadingPoolRate] = useState(false);
+  const poolRateRequestIdRef = useRef(0);
 
   const { account } = useAccountStore();
 
@@ -97,22 +99,36 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
 
   // Fetch known pools when dialog opens for stealth non-TARI tokens
   useEffect(() => {
-    if (props.open && props.resource_type === "Stealth" && props.resource_address !== TARI_TOKEN) {
-      setIsLoadingPools(true);
-      swapPoolsList({
-        resource_pair: props.resource_address ? [TARI_TOKEN, props.resource_address] : null,
-        limit: 10n,
-        offset: 0n,
-      })
-        .then((resp) => {
+    if (!props.open || props.resource_type !== "Stealth" || props.resource_address === TARI_TOKEN) {
+      setIsLoadingPools(false);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingPools(true);
+    swapPoolsList({
+      resource_pair: props.resource_address ? [TARI_TOKEN, props.resource_address] : null,
+      limit: 10n,
+      offset: 0n,
+    })
+      .then((resp) => {
+        if (!cancelled) {
           setKnownPools(resp.pools);
-        })
-        .catch((e) => {
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) {
           console.warn("Failed to fetch swap pools:", e);
           setKnownPools([]);
-        })
-        .finally(() => setIsLoadingPools(false));
-    }
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingPools(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [props.open, props.resource_type, props.resource_address]);
 
   // Pre-fill the destination tag input from the tag embedded in the destination address (if any). The tag is
@@ -128,9 +144,11 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
   }, [transferFormState.address]);
 
   const fetchPoolRate = useCallback(async (poolAddress: string) => {
+    const requestId = ++poolRateRequestIdRef.current;
     if (!poolAddress) {
       setPoolRate(null);
       setPoolError(null);
+      setIsLoadingPoolRate(false);
       return;
     }
 
@@ -138,6 +156,9 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
     setPoolError(null);
     try {
       const resp = await swapPoolGetExchangeRate({ pool_address: poolAddress, desired_tari_output: null });
+      if (requestId !== poolRateRequestIdRef.current) {
+        return;
+      }
       setPoolRate({
         resource_a: resp.resource_a,
         balance_a: BigInt(resp.balance_a),
@@ -146,6 +167,9 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
       });
       setPoolError(null);
     } catch (e) {
+      if (requestId !== poolRateRequestIdRef.current) {
+        return;
+      }
       const msg = e instanceof Error ? e.message : String(e);
       setPoolError(
         msg.includes("not a liquidity pool")
@@ -154,7 +178,9 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
       );
       setPoolRate(null);
     } finally {
-      setIsLoadingPoolRate(false);
+      if (requestId === poolRateRequestIdRef.current) {
+        setIsLoadingPoolRate(false);
+      }
     }
   }, []);
 
@@ -277,6 +303,8 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
     if (poolAddress) {
       fetchPoolRate(poolAddress);
     } else {
+      poolRateRequestIdRef.current += 1;
+      setIsLoadingPoolRate(false);
       setPoolRate(null);
       setPoolError(null);
     }
@@ -291,11 +319,16 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
       return;
     }
 
+    const parsedAmount = parseTransferAmountInput(transferFormState.amount, balanceEntry.divisibility);
+    if (parsedAmount.kind !== "valid") {
+      throw new RangeError("Transfer amount must be greater than zero");
+    }
+
     setIsEstimatingFee(true);
     setPricedInputs(null);
 
     try {
-      const amount = parseAmountToBaseUnits(transferFormState.amount, balanceEntry.divisibility);
+      const amount = parsedAmount.baseUnits;
       if (!transferFormState.outputToRevealed && amount > U64_MAX) {
         throw new RangeError(
           `Amount exceeds maximum value for a UTXO (${U64_MAX / 10n ** BigInt(balanceEntry.divisibility)} ${props.token_symbol})`,
@@ -390,8 +423,18 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
       return;
     }
 
-    // Check if required fields are filled
-    if (!transferFormState.address.trim() || !transferFormState.amount) {
+    // Check if required fields are filled and valid
+    const parsedAmount = parseTransferAmountInput(transferFormState.amount, balanceEntry.divisibility);
+    if (!transferFormState.address.trim() || parsedAmount.kind !== "valid") {
+      return;
+    }
+
+    const feeState = parseFeeInput(transferFormState.fee);
+    if (feeState.kind === "invalid") {
+      setFormError({
+        type: "fee",
+        message: "Enter a positive integer fee in micro-TARI",
+      });
       return;
     }
 
@@ -405,7 +448,7 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
     }
 
     // If no fee is calculated yet, estimate it before proceeding
-    if (!transferFormState.fee) {
+    if (feeState.kind === "empty") {
       try {
         await estimateFee();
       } catch (error) {
@@ -420,7 +463,7 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
       try {
         const rateResp = await swapPoolGetExchangeRate({
           pool_address: transferFormState.swapPoolAddress,
-          desired_tari_output: Number(transferFormState.fee),
+          desired_tari_output: Number(feeState.value),
         });
         if (rateResp.swap_input_amount == null) {
           throw new Error("The pool did not return a swap amount");
@@ -449,9 +492,17 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
     setActiveStep(2);
 
     try {
-      const amount = parseAmountToBaseUnits(transferFormState.amount, balanceEntry.divisibility);
+      const parsedAmount = parseTransferAmountInput(transferFormState.amount, balanceEntry.divisibility);
+      if (parsedAmount.kind !== "valid") {
+        throw new RangeError("Transfer amount must be greater than zero");
+      }
+      const amount = parsedAmount.baseUnits;
       if (!transferFormState.outputToRevealed && amount > U64_MAX) {
         throw new RangeError("Amount exceeds maximum value for a UTXO");
+      }
+      const feeState = parseFeeInput(transferFormState.fee);
+      if (feeState.kind !== "valid") {
+        throw new RangeError("Invalid transaction fee");
       }
       const transfer = {
         account: substateIdToString(account.component_address),
@@ -475,7 +526,7 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
       const submitResult = await sendIt?.({
         ...transfer,
         dry_run: false,
-        max_fee: parseInt(transferFormState.fee),
+        max_fee: Number(feeState.value),
         inputs: pricedInputs?.fee === transferFormState.fee ? pricedInputs.inputs : null,
       });
 
@@ -522,6 +573,8 @@ export function SendMoneyDialog(props: SendMoneyDialogProps) {
 
   const handleClose = () => {
     const wasSuccessful = transferResult?.success;
+    poolRateRequestIdRef.current += 1;
+    setIsLoadingPoolRate(false);
     setActiveStep(0);
     setTransferResult(undefined);
     setUseBadge(false);

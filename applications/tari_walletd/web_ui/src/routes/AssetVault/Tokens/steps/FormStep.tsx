@@ -41,9 +41,10 @@ import {
   validateOotleAddress,
 } from "@tari-project/ootle-ts-bindings";
 import { XTR_CURRENCY } from "@utils/currency";
-import { formatCurrency, parseAmountToBaseUnits } from "@utils/helpers";
+import { formatCurrency } from "@utils/helpers";
 import { SyntheticEvent, useState } from "react";
 import { Form } from "react-router-dom";
+import { parseFeeInput, parseTransferAmountInput } from "./formValidation";
 import { filterTariSwapPools, formatPoolRate, formatTariPerTokenRate, type PoolRateInfo } from "./poolRate";
 
 export type { PoolRateInfo };
@@ -128,10 +129,13 @@ export default function FormStep({
   const [isFocusedAmount, setIsFocusedAmount] = useState(false);
   const [showCustomPool, setShowCustomPool] = useState(false);
 
-  const enteredAmount = parseFloat(transferFormState.amount);
-  const isNaNAmount = isNaN(enteredAmount);
-  const enteredAmountInBaseUnits = isNaNAmount ? 0n : parseAmountToBaseUnits(transferFormState.amount, divisibility);
+  const amountState = parseTransferAmountInput(transferFormState.amount, divisibility);
+  const feeState = parseFeeInput(transferFormState.fee);
+  const hasPositiveAmount = amountState.kind === "valid";
+  const isZeroOrInvalidAmount = amountState.kind === "zero" || amountState.kind === "invalid";
+  const enteredAmountInBaseUnits = amountState.kind === "valid" ? amountState.baseUnits : 0n;
   const hasInsufficientFunds = availableBalance !== undefined && enteredAmountInBaseUnits > BigInt(availableBalance);
+  const feeError = feeState.kind === "invalid";
   const poolHasNoLiquidity =
     !!transferFormState.swapPoolAddress &&
     poolRate !== null &&
@@ -142,10 +146,10 @@ export default function FormStep({
   const destinationTagTooLong = destinationTagByteLength > 64;
 
   const isFormValid =
-    !isNaNAmount &&
+    hasPositiveAmount &&
     validateOotleAddress(transferFormState.address) &&
-    transferFormState.amount &&
     !hasInsufficientFunds &&
+    !feeError &&
     !poolError &&
     !poolHasNoLiquidity &&
     !destinationTagTooLong;
@@ -311,14 +315,16 @@ export default function FormStep({
           onBlur={() => setIsFocusedAmount(false)}
           style={{ flexGrow: 1 }}
           disabled={disabled}
-          error={hasInsufficientFunds}
+          error={hasInsufficientFunds || isZeroOrInvalidAmount}
           placeholder={"0" + (divisibility > 0 ? "." + "0".repeat(divisibility) : "")}
           helperText={
             hasInsufficientFunds
               ? `Insufficient funds. Available balance: ${formatCurrency(availableBalance || 0, currency)}`
-              : availableBalance !== undefined
-                ? `Available balance: ${formatCurrency(availableBalance, currency)}`
-                : undefined
+              : isZeroOrInvalidAmount
+                ? "Enter an amount greater than zero"
+                : availableBalance !== undefined
+                  ? `Available balance: ${formatCurrency(availableBalance, currency)}`
+                  : undefined
           }
           slotProps={{
             input: {
@@ -327,6 +333,7 @@ export default function FormStep({
           }}
         />
 
+        <DisplayFormError forType="fee" formError={formError} />
         <TextField
           name="fee"
           label="Fee"
@@ -334,6 +341,9 @@ export default function FormStep({
           placeholder={isEstimatingFee ? "Estimating..." : "Auto-calculated"}
           onChange={(e) => onFormValueChange(e.target.name, e.target.value)}
           style={{ flexGrow: 1 }}
+          disabled={disabled || isEstimatingFee}
+          error={feeError}
+          helperText={feeError ? "Enter a positive integer fee in micro-TARI" : undefined}
           slotProps={{
             input: {
               endAdornment:
@@ -469,7 +479,7 @@ export default function FormStep({
           <Button variant="outlined" onClick={onCancel} disabled={disabled}>
             Cancel
           </Button>
-          <Button variant="contained" type="submit" disabled={disabled || !isFormValid}>
+          <Button variant="contained" type="submit" disabled={disabled || isEstimatingFee || !isFormValid}>
             {isEstimatingFee ? "Estimating..." : "Continue"}
           </Button>
         </Stack>

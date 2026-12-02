@@ -48,7 +48,7 @@ import {
 import { XTR_CURRENCY } from "@utils/currency";
 import { formatCurrency } from "@utils/helpers";
 import { validatorsClaimFees, validatorsGetFees } from "@utils/json_rpc";
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { Form } from "react-router-dom";
 import {
   canSubmitClaimFees,
@@ -80,6 +80,8 @@ export default function ClaimFees() {
   const [formState, setFormState] = useState<FormState>(INITIAL_VALUES);
   const [scannedFees, setScannedFees] = useState<GetValidatorFeesResponse | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const scanRequestIdRef = useRef(0);
+  const claimRequestIdRef = useRef(0);
   const { data: dataAccountsList } = useAccountsList(0, 1000);
   const { setPopup } = useAccountStore();
 
@@ -98,6 +100,8 @@ export default function ClaimFees() {
     if (keyIndex === formState.keyIndex) {
       return;
     }
+    scanRequestIdRef.current += 1;
+    setIsLoading(false);
     const account = findAccountAddressForClaimKey(claimKeys, keyIndex);
     setScannedFees(null);
     setFormState({
@@ -131,6 +135,7 @@ export default function ClaimFees() {
     }
 
     const isFeeSet = parsedFee.kind === "valid";
+    const requestId = ++claimRequestIdRef.current;
     setDisabled(true);
     validatorsClaimFees({
       account: formState.account ? { ComponentAddress: formState.account } : null,
@@ -141,16 +146,19 @@ export default function ClaimFees() {
       output_to_revealed: formState.outputToRevealed,
     })
       .then((resp) => {
+        const isCurrent = requestId === claimRequestIdRef.current;
         if ("Accept" in resp.result.result) {
           if (isFeeSet) {
-            setFormState(INITIAL_VALUES);
-            setScannedFees(null);
-            setOpen(false);
+            if (isCurrent) {
+              setFormState(INITIAL_VALUES);
+              setScannedFees(null);
+              setOpen(false);
+            }
             setPopup({ title: "Claim successful", error: false });
-          } else {
+          } else if (isCurrent) {
             setFormState((prev) => ({ ...prev, fee: resp.fee.toString() }));
           }
-        } else {
+        } else if (isFeeSet || isCurrent) {
           setPopup({
             title: "Claim failed",
             error: true,
@@ -161,7 +169,9 @@ export default function ClaimFees() {
         }
       })
       .catch((e) => {
-        setPopup({ title: "Claim failed", error: true, message: e.message });
+        if (isFeeSet || requestId === claimRequestIdRef.current) {
+          setPopup({ title: "Claim failed", error: true, message: e.message });
+        }
       })
       .finally(() => {
         setDisabled(false);
@@ -173,6 +183,9 @@ export default function ClaimFees() {
   };
 
   const handleClose = () => {
+    scanRequestIdRef.current += 1;
+    claimRequestIdRef.current += 1;
+    setIsLoading(false);
     setFormState(INITIAL_VALUES);
     setScannedFees(null);
     setOpen(false);
@@ -184,12 +197,16 @@ export default function ClaimFees() {
       console.warn("Claim key is not selected");
       return;
     }
+    const requestId = ++scanRequestIdRef.current;
     setIsLoading(true);
     try {
       const fees = await validatorsGetFees({
         account_or_key: { KeyId: { Derived: { key_branch: "account", index: BigInt(formState.keyIndex) } } },
         shard_group: null,
       });
+      if (requestId !== scanRequestIdRef.current) {
+        return;
+      }
       setScannedFees(fees);
       setFormState((prev) => ({
         ...prev,
@@ -197,9 +214,14 @@ export default function ClaimFees() {
         fee: "",
       }));
     } catch (e: any) {
+      if (requestId !== scanRequestIdRef.current) {
+        return;
+      }
       setPopup({ title: "Scan failed", error: true, message: e.message });
     } finally {
-      setIsLoading(false);
+      if (requestId === scanRequestIdRef.current) {
+        setIsLoading(false);
+      }
     }
   };
 

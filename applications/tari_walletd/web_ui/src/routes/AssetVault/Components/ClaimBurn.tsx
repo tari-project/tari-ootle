@@ -49,7 +49,7 @@ import { rejectReasonToString } from "@tari-project/ootle-ts-bindings";
 import { XTR_CURRENCY } from "@utils/currency";
 import { formatCurrency, parseFeeInput } from "@utils/helpers";
 import { accountsClaimBurn, burnProofsGet, burnProofsList, transactionsWaitResult } from "@utils/json_rpc";
-import React, { SyntheticEvent, useEffect, useState } from "react";
+import React, { SyntheticEvent, useEffect, useRef, useState } from "react";
 import { Form } from "react-router-dom";
 
 type ProofSource = "file" | "paste";
@@ -81,6 +81,8 @@ export default function ClaimBurn() {
   const [proofError, setProofError] = useState<string | null>(null);
   const [proofDetails, setProofDetails] = useState<ClaimBurnProofContents | null>(null);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
+  const proofDetailsRequestIdRef = useRef(0);
+  const estimateRequestIdRef = useRef(0);
 
   const { data: accountsList } = useAccountsList(0, 10);
   const { setPopup } = useAccountStore();
@@ -91,23 +93,33 @@ export default function ClaimBurn() {
   );
 
   useEffect(() => {
-    if (open) {
-      loadBurnProofs(selectedAccount?.account.owner_public_key ?? null);
+    if (!open) {
+      return;
     }
-  }, [open, formState.account]);
-
-  const loadBurnProofs = async (ownerPublicKey: string | null) => {
+    let cancelled = false;
+    const ownerPublicKey = selectedAccount?.account.owner_public_key ?? null;
     setIsLoadingProofs(true);
-    try {
-      const resp = await burnProofsList({ filter_by_public_key: ownerPublicKey });
-      setBurnProofFiles(resp.proofs);
-    } catch (e: any) {
-      console.warn("Failed to load burn proofs:", e.message);
-      setBurnProofFiles([]);
-    } finally {
-      setIsLoadingProofs(false);
-    }
-  };
+    burnProofsList({ filter_by_public_key: ownerPublicKey })
+      .then((resp) => {
+        if (!cancelled) {
+          setBurnProofFiles(resp.proofs);
+        }
+      })
+      .catch((e: any) => {
+        if (!cancelled) {
+          console.warn("Failed to load burn proofs:", e.message);
+          setBurnProofFiles([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingProofs(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, formState.account, selectedAccount?.account.owner_public_key]);
 
   const truncateHex = (hex: string, chars: number = 8): string =>
     hex.length > chars * 2 + 2 ? `${hex.slice(0, chars)}...${hex.slice(-chars)}` : hex;
@@ -158,11 +170,15 @@ export default function ClaimBurn() {
   const canEstimate = formState.account !== "" && hasProof && !feeError;
 
   const onAccountChange = (e: SelectChangeEvent) => {
+    proofDetailsRequestIdRef.current += 1;
+    setIsLoadingDetails(false);
     setFormState({ ...formState, account: e.target.value, selectedFile: "" });
     setProofDetails(null);
   };
 
   const onTabChange = (_: React.SyntheticEvent, newValue: ProofSource) => {
+    proofDetailsRequestIdRef.current += 1;
+    setIsLoadingDetails(false);
     setFormState({ ...formState, proofSource: newValue });
     setProofError(null);
     setProofDetails(null);
@@ -170,19 +186,31 @@ export default function ClaimBurn() {
 
   const onFileSelect = async (e: SelectChangeEvent) => {
     const fileName = e.target.value;
+    const requestId = ++proofDetailsRequestIdRef.current;
     setFormState({ ...formState, selectedFile: fileName });
     setProofDetails(null);
 
-    if (!fileName) return;
+    if (!fileName) {
+      setIsLoadingDetails(false);
+      return;
+    }
 
     setIsLoadingDetails(true);
     try {
       const resp = await burnProofsGet({ file_name: fileName });
+      if (requestId !== proofDetailsRequestIdRef.current) {
+        return;
+      }
       setProofDetails(resp.proof);
     } catch (err: any) {
+      if (requestId !== proofDetailsRequestIdRef.current) {
+        return;
+      }
       console.warn("Failed to load burn proof details:", err.message);
     } finally {
-      setIsLoadingDetails(false);
+      if (requestId === proofDetailsRequestIdRef.current) {
+        setIsLoadingDetails(false);
+      }
     }
   };
 
@@ -209,6 +237,7 @@ export default function ClaimBurn() {
     const proof = buildClaimProof();
     if (!proof) return;
 
+    const requestId = ++estimateRequestIdRef.current;
     setIsEstimating(true);
     setFormState((prev) => ({ ...prev, disabled: true }));
     try {
@@ -218,6 +247,9 @@ export default function ClaimBurn() {
         max_fee: 0n,
         is_dry_run: true,
       });
+      if (requestId !== estimateRequestIdRef.current) {
+        return;
+      }
 
       const dryRunResult = resp.dry_run_result;
       if (!dryRunResult) {
@@ -232,13 +264,22 @@ export default function ClaimBurn() {
         throw new Error(rejectReasonToString(txResult.AcceptFeeRejectRest[1]));
       }
 
-      const fee = resp.required_fees!;
+      if (resp.required_fees === null) {
+        throw new Error("Fee estimation did not return required fees");
+      }
+
+      const fee = resp.required_fees;
       setFormState((prev) => ({ ...prev, fee: String(fee), disabled: false }));
     } catch (e: any) {
+      if (requestId !== estimateRequestIdRef.current) {
+        return;
+      }
       setFormState((prev) => ({ ...prev, disabled: false }));
       setPopup({ title: "Fee estimation failed", error: true, message: e.message });
     } finally {
-      setIsEstimating(false);
+      if (requestId === estimateRequestIdRef.current) {
+        setIsEstimating(false);
+      }
     }
   };
 
@@ -279,6 +320,10 @@ export default function ClaimBurn() {
   };
 
   const handleClickOpen = () => {
+    proofDetailsRequestIdRef.current += 1;
+    estimateRequestIdRef.current += 1;
+    setIsLoadingDetails(false);
+    setIsEstimating(false);
     setFormState(INITIAL_FORM_STATE);
     setProofError(null);
     setProofDetails(null);
@@ -286,6 +331,10 @@ export default function ClaimBurn() {
   };
 
   const handleClose = () => {
+    proofDetailsRequestIdRef.current += 1;
+    estimateRequestIdRef.current += 1;
+    setIsLoadingDetails(false);
+    setIsEstimating(false);
     setOpen(false);
   };
 

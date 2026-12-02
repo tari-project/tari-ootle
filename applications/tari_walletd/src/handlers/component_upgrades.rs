@@ -28,7 +28,7 @@ use tari_ootle_walletd_client::{
 use tari_template_lib_types::{
     ComponentAddress,
     SubstateOwnerRule,
-    access_rules::{AccessRule, UpdateRule},
+    access_rules::{AccessRule, RulesUpdater, UpdateRule},
 };
 
 use super::{auth::jwt::AuthError, context::HandlerContext};
@@ -122,13 +122,22 @@ impl UpgradeRuleCache {
     }
 }
 
-/// The component's upgrade rule, with an `Owner` rule on an ownerless component reported as [`UpdateRule::Locked`].
+/// The component's upgrade rule, with an `Owner` rule on an ownerless component reported as [`UpdateRule::Locked`]
+/// when ownership can never be reclaimed.
 ///
-/// [`SubstateOwnerRule::None`] satisfies no caller, and replacing an owner rule requires satisfying it, so an
-/// ownerless component stays ownerless and its `Owner` upgrade rule can never pass.
+/// [`SubstateOwnerRule::None`] satisfies no caller, so when `rules_updater` requires ownership or is locked, an
+/// ownerless component stays ownerless and its `Owner` upgrade rule can never pass. When `rules_updater` is a
+/// non-`DenyAll` [`RulesUpdater::AccessRule`], a caller satisfying that rule can set a new owner rule and then
+/// upgrade the component, so the `Owner` rule remains active.
 fn effective_upgrade_rule(component: &Component) -> UpdateRule {
+    let can_reclaim_owner = matches!(
+        component.rules_updater(),
+        RulesUpdater::AccessRule(rule) if !matches!(rule, AccessRule::DenyAll)
+    );
     match component.upgrade_rule() {
-        UpdateRule::Owner if matches!(component.owner_rule(), SubstateOwnerRule::None) => UpdateRule::Locked,
+        UpdateRule::Owner if matches!(component.owner_rule(), SubstateOwnerRule::None) && !can_reclaim_owner => {
+            UpdateRule::Locked
+        },
         rule => rule.clone(),
     }
 }
@@ -396,6 +405,38 @@ mod tests {
             effective_upgrade_rule(&by_rule),
             UpdateRule::AccessRule(AccessRule::AllowAll)
         ));
+    }
+
+    #[test]
+    fn an_ownerless_component_with_access_rule_updater_remains_upgradable() {
+        let mut allow_all = component_with_owner(UpdateRule::Owner, SubstateOwnerRule::None);
+        allow_all.header.rules_updater = Some(RulesUpdater::AccessRule(AccessRule::AllowAll));
+        assert!(matches!(effective_upgrade_rule(&allow_all), UpdateRule::Owner));
+
+        let restricted = AccessRule::Restricted(RestrictedAccessRule::Require(RequireRule::Require(
+            RuleRequirement::CallerComponent(address(1)),
+        )));
+        let mut by_restricted = component_with_owner(UpdateRule::Owner, SubstateOwnerRule::None);
+        by_restricted.header.rules_updater = Some(RulesUpdater::AccessRule(restricted));
+        assert!(matches!(effective_upgrade_rule(&by_restricted), UpdateRule::Owner));
+
+        let cache = cache_with(&[(address(1), allow_all), (address(2), by_restricted)]);
+        let upgradable = resolve_upgradable_components(&cache, &[address(1), address(2)], &HashMap::new(), None);
+        assert_eq!(
+            upgradable.iter().map(|c| c.component_address).collect::<Vec<_>>(),
+            [address(1), address(2)]
+        );
+
+        for updater in [
+            None,
+            Some(RulesUpdater::Locked),
+            Some(RulesUpdater::Owner),
+            Some(RulesUpdater::AccessRule(AccessRule::DenyAll)),
+        ] {
+            let mut locked = component_with_owner(UpdateRule::Owner, SubstateOwnerRule::None);
+            locked.header.rules_updater = updater;
+            assert!(matches!(effective_upgrade_rule(&locked), UpdateRule::Locked));
+        }
     }
 
     #[test]

@@ -69,7 +69,8 @@ async fn handler(uri: Uri) -> impl IntoResponse {
 const HASHED_ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const REVALIDATE_CACHE_CONTROL: &str = "no-cache";
 
-/// The file at `path` in `dir`, or `dir`'s index.html for any other path so the SPA router can resolve it.
+/// The file at `path` in `dir`, `dir`'s index.html for any other path so the SPA router can resolve it, or `503` when
+/// `dir` holds no index.html (a build without the Web UI).
 fn serve_file(dir: &'static Dir<'static>, path: &str) -> Response<Body> {
     let path = path.strip_prefix('/').unwrap_or(path);
     let (file, path) = match dir.get_file(path) {
@@ -82,7 +83,8 @@ fn serve_file(dir: &'static Dir<'static>, path: &str) -> Response<Body> {
                     .header(CONTENT_TYPE, "text/plain; charset=utf-8")
                     .header(CACHE_CONTROL, REVALIDATE_CACHE_CONTROL)
                     .body(Body::from(
-                        "Web UI assets are not bundled in this build (index.html is missing).",
+                        "The Web UI was not built into this binary. The REST API is still available. \
+                         To include the Web UI, install pnpm and run a release build.",
                     ))
                     .unwrap();
             },

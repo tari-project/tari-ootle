@@ -130,13 +130,7 @@ impl StealthUnspentOutput {
 pub struct SpendCondition(
     #[n(0)]
     #[cbor(decode_with = "decode_conditions")]
-    #[cfg_attr(
-        feature = "serde",
-        serde(
-            deserialize_with = "ootle_serde::bounded_seq::deserialize_boxed::<{ MAX_CONDITIONS_PER_CONJUNCTION }, _, \
-                                _>"
-        )
-    )]
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_conditions"))]
     Box<[AtomicCondition]>,
 );
 
@@ -155,6 +149,23 @@ fn decode_conditions<'b, C>(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Box<[Ato
         }
         Ok(condition)
     })
+    .map(Vec::into_boxed_slice)
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_conditions<'de, D>(deserializer: D) -> Result<Box<[AtomicCondition]>, D::Error>
+where D: serde::Deserializer<'de> {
+    let mut num_nodes = 0usize;
+    ootle_serde::bounded_seq::deserialize_with_fn::<{ MAX_CONDITIONS_PER_CONJUNCTION }, AtomicCondition, _, _>(
+        deserializer,
+        |condition| {
+            num_nodes = num_nodes.saturating_add(condition.num_nodes());
+            if num_nodes > MAX_ACCESS_RULE_NODES {
+                return Err("spend condition holds more than MAX_ACCESS_RULE_NODES nodes");
+            }
+            Ok(())
+        },
+    )
     .map(Vec::into_boxed_slice)
 }
 
@@ -462,12 +473,37 @@ mod tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn template_function_deserializes_up_to_max_args() {
+    fn spend_condition_deserializes_up_to_max_nodes() {
         fn deserializes(condition: &SpendCondition) -> bool {
             let json = serde_json::to_string(condition).unwrap();
             serde_json::from_str::<SpendCondition>(&json).is_ok()
         }
-        assert!(deserializes(&template_function(MAX_ACCESS_RULE_NODES)));
-        assert!(!deserializes(&template_function(MAX_ACCESS_RULE_NODES + 1)));
+        assert!(deserializes(&template_function(MAX_ACCESS_RULE_NODES - 1)));
+        assert!(!deserializes(&template_function(MAX_ACCESS_RULE_NODES)));
+
+        let half = TemplateFunction::new(
+            Hash32::from_array([0u8; 32]),
+            FunctionName::default(),
+            (0..MAX_ACCESS_RULE_NODES / 2).map(|_| Bytes::default()).collect(),
+        );
+        let two_atoms = SpendCondition::all([
+            AtomicCondition::TemplateFunction(half.clone()),
+            AtomicCondition::TemplateFunction(half),
+        ]);
+        assert!(two_atoms.num_nodes() > MAX_ACCESS_RULE_NODES);
+        assert!(!deserializes(&two_atoms));
+
+        // Standalone TemplateFunction still enforces its own MAX_ACCESS_RULE_NODES args bound.
+        let mk_fn = |n: usize| {
+            TemplateFunction::new(
+                Hash32::from_array([0u8; 32]),
+                FunctionName::default(),
+                (0..n).map(|_| Bytes::default()).collect(),
+            )
+        };
+        let ok_json = serde_json::to_string(&mk_fn(MAX_ACCESS_RULE_NODES)).unwrap();
+        assert!(serde_json::from_str::<TemplateFunction>(&ok_json).is_ok());
+        let bad_json = serde_json::to_string(&mk_fn(MAX_ACCESS_RULE_NODES + 1)).unwrap();
+        assert!(serde_json::from_str::<TemplateFunction>(&bad_json).is_err());
     }
 }

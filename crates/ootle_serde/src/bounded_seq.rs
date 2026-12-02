@@ -27,7 +27,19 @@ where
     T: Deserialize<'de>,
     D: Deserializer<'de>,
 {
-    deserializer.deserialize_seq(BoundedSeqVisitor::<MAX, T>(PhantomData))
+    deserialize_with_fn::<MAX, T, D, _>(deserializer, |_| Ok(()))
+}
+
+pub fn deserialize_with_fn<'de, const MAX: usize, T, D, F>(deserializer: D, check: F) -> Result<Vec<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+    F: FnMut(&T) -> Result<(), &'static str>,
+{
+    deserializer.deserialize_seq(BoundedSeqVisitor::<MAX, T, F> {
+        check,
+        _marker: PhantomData,
+    })
 }
 
 pub fn deserialize_boxed<'de, const MAX: usize, T, D>(deserializer: D) -> Result<Box<[T]>, D::Error>
@@ -38,22 +50,32 @@ where
     deserialize::<MAX, T, D>(deserializer).map(Vec::into_boxed_slice)
 }
 
-struct BoundedSeqVisitor<const MAX: usize, T>(PhantomData<T>);
+struct BoundedSeqVisitor<const MAX: usize, T, F> {
+    check: F,
+    _marker: PhantomData<T>,
+}
 
-impl<'de, const MAX: usize, T: Deserialize<'de>> Visitor<'de> for BoundedSeqVisitor<MAX, T> {
+impl<'de, const MAX: usize, T, F> Visitor<'de> for BoundedSeqVisitor<MAX, T, F>
+where
+    T: Deserialize<'de>,
+    F: FnMut(&T) -> Result<(), &'static str>,
+{
     type Value = Vec<T>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         write!(formatter, "a sequence of at most {MAX} elements")
     }
 
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    fn visit_seq<A>(mut self, mut seq: A) -> Result<Self::Value, A::Error>
     where A: SeqAccess<'de> {
         let capacity = seq.size_hint().unwrap_or(0).min(MAX).min(MAX_PREALLOC_ELEMENTS);
         let mut items = Vec::with_capacity(capacity);
         while items.len() < MAX {
             match seq.next_element()? {
-                Some(item) => items.push(item),
+                Some(item) => {
+                    (self.check)(&item).map_err(Error::custom)?;
+                    items.push(item);
+                },
                 None => return Ok(items),
             }
         }
@@ -143,10 +165,38 @@ mod tests {
             }
         }
 
-        let items = BoundedSeqVisitor::<{ usize::MAX }, Vec<u32>>(PhantomData)
-            .visit_seq(DishonestSeq(2))
-            .unwrap();
+        let items = BoundedSeqVisitor::<{ usize::MAX }, Vec<u32>, _> {
+            check: |_| Ok(()),
+            _marker: PhantomData,
+        }
+        .visit_seq(DishonestSeq(2))
+        .unwrap();
         assert_eq!(items.len(), 2);
         assert!(items.capacity() <= MAX_PREALLOC_ELEMENTS);
+    }
+
+    #[test]
+    fn it_enforces_per_element_budget_in_deserialize_with_fn() {
+        fn de_budget<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u32>, D::Error> {
+            let mut sum = 0u32;
+            deserialize_with_fn::<5, u32, _, _>(d, |&v| {
+                sum = sum.saturating_add(v);
+                if sum > 10 {
+                    return Err("sum exceeds 10");
+                }
+                Ok(())
+            })
+        }
+
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Budgeted {
+            #[serde(deserialize_with = "de_budget")]
+            vals: Vec<u32>,
+        }
+
+        let ok: Budgeted = serde_json::from_str(r#"{"vals":[4,6]}"#).unwrap();
+        assert_eq!(ok.vals, vec![4, 6]);
+        let err = serde_json::from_str::<Budgeted>(r#"{"vals":[4,7]}"#).unwrap_err();
+        assert!(err.to_string().contains("sum exceeds 10"), "{err}");
     }
 }

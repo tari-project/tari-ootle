@@ -261,6 +261,12 @@ mod tests {
     }
 
     #[test]
+    fn generate_outputs_rejects_identity_revealed_receiver() {
+        let err = generate_stealth_outputs_statement("[]", 100, &[0u8; 32]).unwrap_err();
+        assert!(matches!(err, OotleWasmError::InvalidPublicKey(_)));
+    }
+
+    #[test]
     fn generate_extended_bullet_proof_empty() {
         let proof = generate_extended_bullet_proof("[]").unwrap();
         assert!(proof.is_empty());

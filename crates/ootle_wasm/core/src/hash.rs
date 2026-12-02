@@ -77,10 +77,16 @@ pub fn hash_unsealed_transaction_json(tx_json: &str) -> Result<Vec<u8>, OotleWas
 }
 
 pub(crate) fn public_key_bytes_from_bytes(bytes: &[u8]) -> Result<RistrettoPublicKeyBytes, OotleWasmError> {
-    // Validate that it's a valid curve point
+    // Validate that it's a valid, non-identity curve point usable as a signer key
     let pk =
         RistrettoPublicKey::from_canonical_bytes(bytes).map_err(|e| OotleWasmError::InvalidPublicKey(e.to_string()))?;
-    Ok(pk.to_byte_type())
+    let pk_bytes = pk.to_byte_type();
+    if pk_bytes.is_zero() {
+        return Err(OotleWasmError::InvalidPublicKey(
+            "public key cannot be the identity point".to_string(),
+        ));
+    }
+    Ok(pk_bytes)
 }
 
 #[cfg(test)]

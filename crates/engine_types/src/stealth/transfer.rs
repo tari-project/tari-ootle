@@ -298,11 +298,12 @@ fn check_revealed_amounts_and_balance_proof_presence(transfer: &StealthTransferS
             });
         }
         // The receiver reaches the auth scope as a badge, which is compared bytewise and never decompresses it, so
-        // canonicality is established here: a badge is satisfiable only by a signer whose key encodes to these bytes.
-        if RistrettoPublicKey::convert_from_byte_type(&revealed.receiver).is_err() {
+        // it must be satisfiable by an `sr25519` transaction signer, which rejects non-canonical encodings and the
+        // identity key (`[0u8; 32]`).
+        if revealed.receiver.is_zero() || RistrettoPublicKey::convert_from_byte_type(&revealed.receiver).is_err() {
             return Err(ResourceError::InvalidSpend {
                 details: format!(
-                    "Revealed output receiver is not a canonical public key: {}",
+                    "Revealed output receiver is not a valid signer public key: {}",
                     revealed.receiver
                 ),
             });
@@ -595,5 +596,44 @@ mod tests {
             "unexpected error: {checked_err:?}"
         );
         assert_eq!(checked_err.to_string(), unchecked_err.to_string());
+    }
+
+    #[test]
+    fn validate_transfer_rejects_identity_and_non_canonical_revealed_receiver() {
+        use ootle_byte_type::ToByteType;
+        use tari_crypto::keys::PublicKey;
+        use tari_template_lib::types::{
+            Amount,
+            crypto::{RangeProofBytes, RistrettoPublicKeyBytes},
+            stealth::{StealthInputsStatement, StealthOutputsStatement},
+        };
+
+        let make_stmt = |receiver: RistrettoPublicKeyBytes| StealthTransferStatement {
+            inputs_statement: StealthInputsStatement::new(vec![], Amount::from(100u64)),
+            outputs_statement: StealthOutputsStatement {
+                outputs: vec![],
+                revealed_output: Some(RevealedOutput {
+                    amount: Amount::from(100u64),
+                    receiver,
+                }),
+                agg_range_proof: RangeProofBytes::empty(),
+            },
+            balance_proof: None,
+            covenant_claims: vec![],
+        };
+
+        for bad_receiver in [RistrettoPublicKeyBytes::zero(), RistrettoPublicKeyBytes::from([0xffu8; 32])] {
+            let err = validate_transfer(&make_stmt(bad_receiver), None).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ResourceError::InvalidSpend { details } if details.contains("not a valid signer public key")
+                ),
+                "unexpected error for {bad_receiver}: {err:?}",
+            );
+        }
+
+        let valid_receiver = RistrettoPublicKey::from_secret_key(&RistrettoSecretKey::from(7u64)).to_byte_type();
+        validate_transfer(&make_stmt(valid_receiver), None).unwrap();
     }
 }

@@ -191,8 +191,66 @@ fn resolve_any_error(answer_id: axum_jrpc::Id, e: &anyhow::Error) -> JsonRpcResp
         return resolve_handler_error(answer_id, handler_err);
     }
 
+    if let Some(error) = e.downcast_ref::<JsonRpcError>() {
+        return JsonRpcResponse::error(
+            answer_id,
+            JsonRpcError::new(error.error_reason(), error.to_string(), serde_json::Value::Null),
+        );
+    }
+
     JsonRpcResponse::error(
         answer_id,
         JsonRpcError::new(JsonRpcErrorReason::ApplicationError(500), e.to_string(), json!({})),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_any_error_preserves_json_rpc_error_and_falls_back_to_500() {
+        let invalid_params: anyhow::Error = JsonRpcError::new(
+            JsonRpcErrorReason::InvalidParams,
+            "Either `by_name` or `by_id` must be provided".to_string(),
+            serde_json::Value::Null,
+        )
+        .into();
+        let resp = resolve_any_error(axum_jrpc::Id::Num(1), &invalid_params);
+        let JsonRpcAnswer::Error(err) = resp.result else {
+            panic!("expected JSON-RPC error response");
+        };
+        assert!(
+            matches!(err.error_reason(), JsonRpcErrorReason::InvalidParams),
+            "expected InvalidParams, got {:?}",
+            err.error_reason()
+        );
+
+        let not_found: anyhow::Error = JsonRpcError::new(
+            JsonRpcErrorReason::ApplicationError(404),
+            "Instance not found".to_string(),
+            serde_json::Value::Null,
+        )
+        .into();
+        let resp = resolve_any_error(axum_jrpc::Id::Num(2), &not_found);
+        let JsonRpcAnswer::Error(err) = resp.result else {
+            panic!("expected JSON-RPC error response");
+        };
+        assert!(
+            matches!(err.error_reason(), JsonRpcErrorReason::ApplicationError(404)),
+            "expected ApplicationError(404), got {:?}",
+            err.error_reason()
+        );
+
+        let generic = anyhow::anyhow!("unexpected failure");
+        let resp = resolve_any_error(axum_jrpc::Id::Num(3), &generic);
+        let JsonRpcAnswer::Error(err) = resp.result else {
+            panic!("expected JSON-RPC error response");
+        };
+        assert!(
+            matches!(err.error_reason(), JsonRpcErrorReason::ApplicationError(500)),
+            "expected ApplicationError(500), got {:?}",
+            err.error_reason()
+        );
+    }
 }

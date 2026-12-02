@@ -81,36 +81,59 @@ impl ExecutableManager {
 
     pub async fn compile_executable_if_required(&mut self, instance_type: InstanceType) -> anyhow::Result<&Executable> {
         if let Some(force_compile) = self.reprepare(instance_type) {
-            let exec = self
-                .find_config(instance_type)
-                .cloned()
-                .ok_or_else(|| anyhow!("No executable config found for instance type '{}'", instance_type))?;
-            let executable = prepare(&exec, force_compile).await?;
-            self.prepared_from.insert(instance_type, exec);
-            match self.prepared.iter_mut().find(|e| e.instance_type == instance_type) {
-                Some(prepared) => *prepared = executable,
-                None => self.prepared.push(executable),
-            }
+            self.prepare_instance_type(instance_type, force_compile).await?;
         }
 
         self.get_executable(instance_type)
             .ok_or_else(|| anyhow!("No executable found for instance type '{}'", instance_type))
     }
 
+    /// Returns the prepared executable for `instance_type`, re-preparing it only when its config differs from what
+    /// was last prepared (ignoring `always_compile`).
+    pub async fn prepare_executable_if_changed(&mut self, instance_type: InstanceType) -> anyhow::Result<&Executable> {
+        if let Some(force_compile) = self.reprepare_if_changed(instance_type) {
+            self.prepare_instance_type(instance_type, force_compile).await?;
+        }
+
+        self.get_executable(instance_type)
+            .ok_or_else(|| anyhow!("No executable found for instance type '{}'", instance_type))
+    }
+
+    async fn prepare_instance_type(&mut self, instance_type: InstanceType, force_compile: bool) -> anyhow::Result<()> {
+        let exec = self
+            .find_config(instance_type)
+            .cloned()
+            .ok_or_else(|| anyhow!("No executable config found for instance type '{}'", instance_type))?;
+        let executable = prepare(&exec, force_compile).await?;
+        self.prepared_from.insert(instance_type, exec);
+        match self.prepared.iter_mut().find(|e| e.instance_type == instance_type) {
+            Some(prepared) => *prepared = executable,
+            None => self.prepared.push(executable),
+        }
+        Ok(())
+    }
+
     /// Returns `Some(force_compile)` if the executable for `instance_type` must be prepared again before an instance
     /// of that type starts: always under `always_compile`, otherwise when the config differs from the one it was
     /// prepared from. A changed compile config forces a rebuild even if the binary exists.
     fn reprepare(&self, instance_type: InstanceType) -> Option<bool> {
+        if self.always_compile {
+            return Some(true);
+        }
+        self.reprepare_if_changed(instance_type)
+    }
+
+    fn reprepare_if_changed(&self, instance_type: InstanceType) -> Option<bool> {
         let current = self.find_config(instance_type);
         let prepared_from = self.prepared_from.get(&instance_type);
-        if !self.always_compile && current == prepared_from {
+        if current == prepared_from {
             return None;
         }
         let compile_changed = current.is_some_and(|current| {
             current.compile.is_some() &&
                 prepared_from.map(|prepared_from| &prepared_from.compile) != Some(&current.compile)
         });
-        Some(self.always_compile || compile_changed)
+        Some(compile_changed)
     }
 
     fn find_config(&self, instance_type: InstanceType) -> Option<&ExecutableConfig> {
@@ -323,5 +346,33 @@ mod tests {
         let mut uninitialized = ExecutableManager::new(vec![], false);
         uninitialized.apply_config_update(vec![with_features(exec, &["mimalloc"])], false);
         assert_eq!(uninitialized.reprepare(InstanceType::TariValidatorNode), Some(true));
+    }
+
+    #[tokio::test]
+    async fn prepare_executable_if_changed_ignores_always_compile_until_config_changes() {
+        let old_path = env::current_exe().unwrap();
+        let new_path = old_path.parent().unwrap().to_path_buf();
+        let mut manager = prepared_manager(exec_at(old_path.clone())).await;
+
+        manager.apply_config_update(vec![exec_at(old_path.clone())], true);
+        assert_eq!(manager.reprepare(InstanceType::TariValidatorNode), Some(true));
+        assert_eq!(manager.reprepare_if_changed(InstanceType::TariValidatorNode), None);
+        let executable = manager
+            .prepare_executable_if_changed(InstanceType::TariValidatorNode)
+            .await
+            .unwrap();
+        assert_eq!(executable.path, old_path);
+
+        manager.apply_config_update(vec![exec_at(new_path.clone())], true);
+        assert_eq!(
+            manager.reprepare_if_changed(InstanceType::TariValidatorNode),
+            Some(false)
+        );
+        let executable = manager
+            .prepare_executable_if_changed(InstanceType::TariValidatorNode)
+            .await
+            .unwrap();
+        assert_eq!(executable.path, new_path);
+        assert_eq!(manager.reprepare_if_changed(InstanceType::TariValidatorNode), None);
     }
 }

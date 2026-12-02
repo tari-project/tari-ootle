@@ -235,49 +235,17 @@ pub const MAX_STEALTH_OUTPUTS: usize = 16;
 #[cfg(feature = "serde")]
 fn deserialize_inputs<'de, D>(deserializer: D) -> Result<Vec<StealthInput>, D::Error>
 where D: serde::Deserializer<'de> {
-    use serde::de::{Error, IgnoredAny, SeqAccess, Visitor};
-    use tari_template_abi::rust::fmt;
-
-    const MAX_PREALLOC: usize = 64;
-
-    struct InputsVisitor;
-
-    impl<'de> Visitor<'de> for InputsVisitor {
-        type Value = Vec<StealthInput>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            write!(
-                formatter,
-                "a sequence of at most {MAX_STEALTH_INPUTS} stealth inputs with at most {MAX_ACCESS_RULE_NODES} \
-                 spend condition nodes"
-            )
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where A: SeqAccess<'de> {
-            let capacity = seq.size_hint().unwrap_or(0).min(MAX_STEALTH_INPUTS).min(MAX_PREALLOC);
-            let mut inputs = Vec::with_capacity(capacity);
-            let mut num_nodes = 0usize;
-            while inputs.len() < MAX_STEALTH_INPUTS {
-                let Some(input) = seq.next_element::<StealthInput>()? else {
-                    return Ok(inputs);
-                };
-                num_nodes = num_nodes.saturating_add(input.num_nodes());
-                if num_nodes > MAX_ACCESS_RULE_NODES {
-                    return Err(Error::custom(
-                        "stealth inputs hold more than MAX_ACCESS_RULE_NODES spend condition nodes",
-                    ));
-                }
-                inputs.push(input);
+    let mut num_nodes = 0usize;
+    ootle_serde::bounded_seq::deserialize_with_fn::<{ MAX_STEALTH_INPUTS }, StealthInput, _, _>(
+        deserializer,
+        |input| {
+            num_nodes = num_nodes.saturating_add(input.num_nodes());
+            if num_nodes > MAX_ACCESS_RULE_NODES {
+                return Err("stealth inputs hold more than MAX_ACCESS_RULE_NODES spend condition nodes");
             }
-            if seq.next_element::<IgnoredAny>()?.is_some() {
-                return Err(Error::invalid_length(MAX_STEALTH_INPUTS.saturating_add(1), &self));
-            }
-            Ok(inputs)
-        }
-    }
-
-    deserializer.deserialize_seq(InputsVisitor)
+            Ok(())
+        },
+    )
 }
 
 // Each input decodes to a fixed-size value however few bytes encode it, and its spend condition counts toward one

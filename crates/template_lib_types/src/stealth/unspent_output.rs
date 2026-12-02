@@ -155,50 +155,18 @@ fn decode_conditions<'b, C>(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Box<[Ato
 #[cfg(feature = "serde")]
 fn deserialize_conditions<'de, D>(deserializer: D) -> Result<Box<[AtomicCondition]>, D::Error>
 where D: serde::Deserializer<'de> {
-    use serde::de::{Error, IgnoredAny, SeqAccess, Visitor};
-    use tari_template_abi::rust::fmt;
-
-    struct ConditionsVisitor;
-
-    impl<'de> Visitor<'de> for ConditionsVisitor {
-        type Value = Box<[AtomicCondition]>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            write!(
-                formatter,
-                "a sequence of at most {MAX_CONDITIONS_PER_CONJUNCTION} conditions with at most \
-                 {MAX_ACCESS_RULE_NODES} nodes"
-            )
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where A: SeqAccess<'de> {
-            let capacity = seq.size_hint().unwrap_or(0).min(MAX_CONDITIONS_PER_CONJUNCTION);
-            let mut conditions = Vec::with_capacity(capacity);
-            let mut num_nodes = 0usize;
-            while conditions.len() < MAX_CONDITIONS_PER_CONJUNCTION {
-                let Some(condition) = seq.next_element::<AtomicCondition>()? else {
-                    return Ok(conditions.into_boxed_slice());
-                };
-                num_nodes = num_nodes.saturating_add(condition.num_nodes());
-                if num_nodes > MAX_ACCESS_RULE_NODES {
-                    return Err(Error::custom(
-                        "spend condition holds more than MAX_ACCESS_RULE_NODES nodes",
-                    ));
-                }
-                conditions.push(condition);
+    let mut num_nodes = 0usize;
+    ootle_serde::bounded_seq::deserialize_with_fn::<{ MAX_CONDITIONS_PER_CONJUNCTION }, AtomicCondition, _, _>(
+        deserializer,
+        |condition| {
+            num_nodes = num_nodes.saturating_add(condition.num_nodes());
+            if num_nodes > MAX_ACCESS_RULE_NODES {
+                return Err("spend condition holds more than MAX_ACCESS_RULE_NODES nodes");
             }
-            if seq.next_element::<IgnoredAny>()?.is_some() {
-                return Err(Error::invalid_length(
-                    MAX_CONDITIONS_PER_CONJUNCTION.saturating_add(1),
-                    &self,
-                ));
-            }
-            Ok(conditions.into_boxed_slice())
-        }
-    }
-
-    deserializer.deserialize_seq(ConditionsVisitor)
+            Ok(())
+        },
+    )
+    .map(Vec::into_boxed_slice)
 }
 
 impl SpendCondition {
@@ -524,5 +492,18 @@ mod tests {
         ]);
         assert!(two_atoms.num_nodes() > MAX_ACCESS_RULE_NODES);
         assert!(!deserializes(&two_atoms));
+
+        // Standalone TemplateFunction still enforces its own MAX_ACCESS_RULE_NODES args bound.
+        let mk_fn = |n: usize| {
+            TemplateFunction::new(
+                Hash32::from_array([0u8; 32]),
+                FunctionName::default(),
+                (0..n).map(|_| Bytes::default()).collect(),
+            )
+        };
+        let ok_json = serde_json::to_string(&mk_fn(MAX_ACCESS_RULE_NODES)).unwrap();
+        assert!(serde_json::from_str::<TemplateFunction>(&ok_json).is_ok());
+        let bad_json = serde_json::to_string(&mk_fn(MAX_ACCESS_RULE_NODES + 1)).unwrap();
+        assert!(serde_json::from_str::<TemplateFunction>(&bad_json).is_err());
     }
 }

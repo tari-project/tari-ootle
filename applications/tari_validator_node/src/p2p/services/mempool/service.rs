@@ -140,7 +140,6 @@ where
             metrics,
         }
     }
-
 }
 
 impl<TValidator, TStateStore, TGossip> MempoolService<TValidator, TStateStore, TGossip>
@@ -161,7 +160,7 @@ where
                         None => {
                             info!(target: LOG_TARGET, "Mempool request channel closed, shutting down");
                             break;
-                        },
+                        }
                     }
                 },
                 result = self.gossip.next_message() => {
@@ -170,21 +169,22 @@ where
                             if let Err(e) = self.handle_new_transaction_from_remote(msg).await {
                                 warn!(target: LOG_TARGET, "Mempool rejected transaction: {}", e);
                             }
-                        },
+                        }
                         None => {
                             info!(target: LOG_TARGET, "Gossip channel closed, shutting down mempool service");
                             break;
-                        },
+                        }
                     };
-                },
+                }
                 event = consensus_events.recv() => {
                     if !self.handle_consensus_event(event).await? {
                         break;
                     }
                 },
+
                 else => {
                     break;
-                },
+                }
             }
         }
 
@@ -648,6 +648,7 @@ mod tests {
     use std::{
         future,
         sync::{Mutex, atomic::AtomicU64},
+        time::Duration,
     };
 
     use tari_consensus::hotstuff::ConsensusCurrentState;
@@ -756,64 +757,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_local_submission_while_consensus_is_not_running_is_propagated_without_admission() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = RocksDbStateStore::<PeerAddress>::open(dir.path(), DatabaseOptions::default()).unwrap();
-        let (_tx_req, rx_req) = mpsc::channel(1);
-        let (tx_epoch_request, rx_epoch_request) = mpsc::channel(1);
-        // Drop the epoch-manager request receiver so any regression that calls `get_local_committee_info`
-        // while consensus is not running fails immediately with `SendError` instead of hanging.
-        drop(rx_epoch_request);
-        let (tx_epoch_events, _) = broadcast::channel(1);
-        let epoch_manager = EpochManagerHandle::new(
-            tx_epoch_request,
-            tx_epoch_events.downgrade(),
-            Arc::new(AtomicU64::new(7)),
-            CommitteeCache::new(),
-        );
-        let (tx_consensus_events, _) = broadcast::channel(1);
-        let consensus_handle = ConsensusHandle::for_test(&tx_consensus_events);
-        assert!(!consensus_handle.is_running());
-
-        let template_prewarmer = crate::template_prewarm::spawn(
-            NoopTemplateProvider,
-            store.clone(),
-            #[cfg(feature = "metrics")]
-            &mut prometheus_client::registry::Registry::default(),
-        );
-        let mut service = MempoolService {
-            transactions: SeenTransactions::new(MEM_MAX_TRANSACTIONS_DEDUP),
-            mempool_requests: rx_req,
-            epoch_manager,
-            before_execute_validator: RecordingValidator::default(),
-            state_store: store,
-            gossip: RecordingGossip::default(),
-            consensus_handle,
-            template_prewarmer,
-            prewarm_waits: Arc::new(Semaphore::new(MAX_CONCURRENT_PREWARM_WAITS)),
-            #[cfg(feature = "metrics")]
-            metrics: PrometheusMempoolMetrics::new(&mut prometheus_client::registry::Registry::default()),
-        };
-
-        let secret = RistrettoSecretKey::random(&mut rand::rng());
-        let transaction = Transaction::builder_localnet(Epoch(7)).build_and_seal(&secret);
-        let tx_id = transaction.calculate_id();
-
-        service.handle_new_transaction_from_local(transaction).await.unwrap();
-
-        assert_eq!(
-            *service.before_execute_validator.validated_epochs.lock().unwrap(),
-            vec![Epoch(7)],
-            "validation must use the epoch manager's current epoch while consensus is not running",
-        );
-        assert_eq!(service.gossip.forwarded, vec![tx_id]);
-        assert!(
-            !service.transactions.contains(&tx_id),
-            "a non-running validator must not admit the transaction into SeenTransactions",
-        );
-    }
-
     fn build_test_service(
         gossip: RecordingGossip,
         consensus_handle: ConsensusHandle,
@@ -827,6 +770,8 @@ mod tests {
         let store = RocksDbStateStore::<PeerAddress>::open(dir.path(), DatabaseOptions::default()).unwrap();
         let (tx_req, rx_req) = mpsc::channel(1);
         let (tx_epoch_request, rx_epoch_request) = mpsc::channel(1);
+        // Drop the epoch-manager request receiver so any regression that calls `get_local_committee_info`
+        // while consensus is not running fails immediately with `SendError` instead of hanging.
         drop(rx_epoch_request);
         let (tx_epoch_events, _) = broadcast::channel(1);
         let epoch_manager = EpochManagerHandle::new(
@@ -858,17 +803,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_local_submission_while_consensus_is_not_running_is_propagated_without_admission() {
+        let (tx_consensus_events, _) = broadcast::channel(1);
+        let consensus_handle = ConsensusHandle::for_test(&tx_consensus_events);
+        assert!(!consensus_handle.is_running());
+
+        let (_dir, _tx_req, _tx_epoch_events, mut service) =
+            build_test_service(RecordingGossip::default(), consensus_handle);
+
+        let secret = RistrettoSecretKey::random(&mut rand::rng());
+        let transaction = Transaction::builder_localnet(Epoch(7)).build_and_seal(&secret);
+        let tx_id = transaction.calculate_id();
+
+        service.handle_new_transaction_from_local(transaction).await.unwrap();
+
+        assert_eq!(
+            *service.before_execute_validator.validated_epochs.lock().unwrap(),
+            vec![Epoch(7)],
+            "validation must use the epoch manager's current epoch while consensus is not running",
+        );
+        assert_eq!(service.gossip.forwarded, vec![tx_id]);
+        assert!(
+            !service.transactions.contains(&tx_id),
+            "a non-running validator must not admit the transaction into SeenTransactions",
+        );
+    }
+
+    #[tokio::test]
     async fn subscribes_on_startup_when_consensus_is_already_running() {
-        let (_tx_consensus_events, _) = broadcast::channel(1);
+        let (tx_consensus_events, _) = broadcast::channel(1);
         let (_tx_state, rx_state) = watch::channel(ConsensusCurrentState::Running);
-        let consensus_handle = ConsensusHandle::for_test_with_state(&_tx_consensus_events, rx_state);
+        let consensus_handle = ConsensusHandle::for_test_with_state(&tx_consensus_events, rx_state);
         let (tx_subscribed, mut rx_subscribed) = watch::channel(false);
         let (_dir, tx_req, _tx_epoch_events, service) =
             build_test_service(RecordingGossip::with_subscription_watch(tx_subscribed), consensus_handle);
 
         let join_handle = tokio::spawn(service.run());
 
-        rx_subscribed.changed().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx_subscribed.changed())
+            .await
+            .expect("timed out waiting for startup gossip subscription")
+            .unwrap();
         assert!(*rx_subscribed.borrow(), "must subscribe when consensus is already running");
 
         drop(tx_req);

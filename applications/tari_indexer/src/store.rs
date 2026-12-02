@@ -815,10 +815,10 @@ impl<T: IndexerStoreReader> ReadOnlyStore<T> {
             .await
     }
 
-    /// The latest checkpoint of the shard group holding each shard, each once and in shard order. When a shard's
-    /// latest checkpoint is already at the store's highest epoch, the walk jumps to the shard after that group's end;
-    /// when older, it advances one shard at a time so newer checkpoints of narrower child shard groups after a split
-    /// are not skipped.
+    /// The latest checkpoint of the shard group holding each shard, each once, in the order of the first shard it
+    /// holds, until a shard that no stored checkpoint covers. A checkpoint at the store's latest epoch is the latest
+    /// of every shard its group holds, so the walk moves past the group's end; below that epoch a newer checkpoint of
+    /// a narrower group may hold the next shard, so the walk moves to the next shard.
     pub async fn epoch_checkpoint_get_latest_of_each_shard_group(&self) -> Result<Vec<EpochCheckpoint>, StorageError> {
         self.inner
             .with_read_tx(|tx| {
@@ -882,48 +882,39 @@ mod tests {
     use super::*;
     use crate::storage_sqlite::{epoch_checkpoint, temp_store};
 
-    #[tokio::test]
-    async fn latest_of_each_shard_group_includes_newer_higher_and_middle_groups_after_split() {
-        let all = ShardGroup::new(1u32, 255u32);
-        let high = ShardGroup::new(128u32, 255u32);
-        let mid = ShardGroup::new(65u32, 128u32);
-
-        // Right-first split: epoch 2 committed for `high` before `low`.
+    async fn latest_groups_after_inserting(checkpoints: Vec<EpochCheckpoint>) -> Vec<(Epoch, ShardGroup)> {
         let (_dir, store) = temp_store().await;
         store
             .with_write_tx(move |tx| {
-                tx.insert_or_ignore_epoch_checkpoint(&epoch_checkpoint(1, all))?;
-                tx.insert_or_ignore_epoch_checkpoint(&epoch_checkpoint(2, high))?;
+                for checkpoint in &checkpoints {
+                    tx.insert_or_ignore_epoch_checkpoint(checkpoint)?;
+                }
                 Ok::<_, StorageError>(())
             })
             .await
             .unwrap();
-        let got: Vec<_> = ReadOnlyStore::new(store)
+        ReadOnlyStore::new(store)
             .epoch_checkpoint_get_latest_of_each_shard_group()
             .await
             .unwrap()
             .into_iter()
             .map(|cp| (cp.epoch(), cp.checked_shard_group().unwrap()))
-            .collect();
-        assert_eq!(got, vec![(Epoch(1), all), (Epoch(2), high)]);
+            .collect()
+    }
 
-        // Middle-first 4-way split: `all` must not be duplicated when scanning past `mid`.
-        let (_dir2, store2) = temp_store().await;
-        store2
-            .with_write_tx(move |tx| {
-                tx.insert_or_ignore_epoch_checkpoint(&epoch_checkpoint(1, all))?;
-                tx.insert_or_ignore_epoch_checkpoint(&epoch_checkpoint(2, mid))?;
-                Ok::<_, StorageError>(())
-            })
-            .await
-            .unwrap();
-        let got2: Vec<_> = ReadOnlyStore::new(store2)
-            .epoch_checkpoint_get_latest_of_each_shard_group()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|cp| (cp.epoch(), cp.checked_shard_group().unwrap()))
-            .collect();
-        assert_eq!(got2, vec![(Epoch(1), all), (Epoch(2), mid)]);
+    #[tokio::test]
+    async fn latest_of_each_shard_group_includes_newer_higher_group_after_split() {
+        let all = ShardGroup::new(1u32, 255u32);
+        let high = ShardGroup::new(128u32, 255u32);
+        let got = latest_groups_after_inserting(vec![epoch_checkpoint(1, all), epoch_checkpoint(2, high)]).await;
+        assert_eq!(got, vec![(Epoch(1), all), (Epoch(2), high)]);
+    }
+
+    #[tokio::test]
+    async fn latest_of_each_shard_group_does_not_duplicate_parent_around_middle_child() {
+        let all = ShardGroup::new(1u32, 255u32);
+        let mid = ShardGroup::new(65u32, 128u32);
+        let got = latest_groups_after_inserting(vec![epoch_checkpoint(1, all), epoch_checkpoint(2, mid)]).await;
+        assert_eq!(got, vec![(Epoch(1), all), (Epoch(2), mid)]);
     }
 }

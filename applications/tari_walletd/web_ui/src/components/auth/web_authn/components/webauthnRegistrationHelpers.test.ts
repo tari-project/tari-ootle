@@ -6,6 +6,7 @@ import {
   assertWebauthnCreateSupported,
   formatWebauthnRegistrationError,
   resolveBackupPasskeyLabel,
+  resolveWebauthnRpOptions,
 } from "./webauthnRegistrationHelpers";
 
 describe("webauthnRegistrationHelpers", () => {
@@ -27,5 +28,25 @@ describe("webauthnRegistrationHelpers", () => {
     expect(formatWebauthnRegistrationError("Registration rejected")).toBe("Registration rejected");
     expect(formatWebauthnRegistrationError({ code: -32000 })).toBe("Passkey registration failed.");
     expect(formatWebauthnRegistrationError(null)).toBe("Passkey registration failed.");
+  });
+
+  it("uses server-provided rp.id and rp.name and falls back when absent or blank", () => {
+    expect(
+      resolveWebauthnRpOptions(
+        { rp: { id: " example.com ", name: " Tari Ootle Wallet " } },
+        "wallet.example.com",
+        "Fallback",
+      ),
+    ).toEqual({ rpId: "example.com", rpName: "Tari Ootle Wallet" });
+
+    expect(resolveWebauthnRpOptions({ rp: { id: "   ", name: "" } }, "wallet.example.com", "Fallback")).toEqual({
+      rpId: "wallet.example.com",
+      rpName: "Fallback",
+    });
+
+    expect(resolveWebauthnRpOptions(undefined, "localhost", "Fallback")).toEqual({
+      rpId: "localhost",
+      rpName: "Fallback",
+    });
   });
 });

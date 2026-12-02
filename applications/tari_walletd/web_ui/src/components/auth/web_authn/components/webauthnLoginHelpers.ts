@@ -13,12 +13,14 @@ interface RawChallengeResponse {
   publicKey?: {
     challenge?: unknown;
     allowCredentials?: unknown;
+    rpId?: unknown;
   };
 }
 
 export function parseWebauthnRequestOptions(challengeResponse: unknown): {
   challenge: Buffer;
   allowCredentials: PublicKeyCredentialDescriptor[];
+  rpId?: string;
 } {
   const publicKey = (challengeResponse as RawChallengeResponse | null | undefined)?.publicKey;
   if (!publicKey || typeof publicKey.challenge !== "string" || publicKey.challenge.length === 0) {
@@ -26,6 +28,7 @@ export function parseWebauthnRequestOptions(challengeResponse: unknown): {
   }
 
   const challenge = Buffer.from(publicKey.challenge, "base64");
+  const rpId = typeof publicKey.rpId === "string" && publicKey.rpId.trim() ? publicKey.rpId.trim() : undefined;
   const rawCredentials = Array.isArray(publicKey.allowCredentials) ? publicKey.allowCredentials : [];
   const allowCredentials: PublicKeyCredentialDescriptor[] = [];
 
@@ -44,7 +47,7 @@ export function parseWebauthnRequestOptions(challengeResponse: unknown): {
     allowCredentials.push(descriptor);
   }
 
-  return { challenge, allowCredentials };
+  return { challenge, allowCredentials, rpId };
 }
 
 export function assertWebauthnGetSupported(credentials?: CredentialsContainer): CredentialsContainer {

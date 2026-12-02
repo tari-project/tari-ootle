@@ -61,11 +61,7 @@ pub async fn list_epoch_checkpoints(
     let (from_epoch, limit) = page_bounds(&req);
     let committee_shard = committee_shard(req.include_committees, req.shard)?;
 
-    let stored = context
-        .read_only_store()
-        .epoch_checkpoint_get_all(from_epoch, req.shard, u64::from(limit))
-        .await
-        .map_err(ErrorResponse::anyhow)?;
+    let stored = fetch_stored_checkpoints(context.read_only_store(), from_epoch, req.shard, limit).await?;
 
     let mut checkpoints = Vec::with_capacity(stored.len());
     for checkpoint in &stored {
@@ -186,6 +182,23 @@ async fn checkpoint_entry(
     to_checkpoint_entry(checkpoint, next_epoch_committee)
 }
 
+/// Reads up to `limit` checkpoints from `from_epoch` onward, returning empty without querying SQLite when `limit` is
+/// zero or `from_epoch` exceeds SQLite's signed 64-bit integer range (avoiding negative wrap on `as i64`).
+async fn fetch_stored_checkpoints(
+    store: &ReadOnlyStore<SqliteIndexerStore>,
+    from_epoch: Epoch,
+    shard: Option<Shard>,
+    limit: u32,
+) -> Result<Vec<EpochCheckpoint>, ErrorResponse> {
+    if limit == 0 || i64::try_from(from_epoch.as_u64()).is_err() {
+        return Ok(Vec::new());
+    }
+    store
+        .epoch_checkpoint_get_all(from_epoch, shard, u64::from(limit))
+        .await
+        .map_err(ErrorResponse::anyhow)
+}
+
 /// The first epoch and the clamped page size that `req` lists.
 fn page_bounds(req: &ListEpochCheckpointsRequest) -> (Epoch, u32) {
     (
@@ -205,7 +218,7 @@ fn is_settled_page(req: &ListEpochCheckpointsRequest, checkpoints: &[EpochCheckp
     let is_consecutive = checkpoints
         .iter()
         .enumerate()
-        .all(|(i, entry)| entry.epoch.as_u64() == from_epoch.as_u64() + i as u64);
+        .all(|(i, entry)| from_epoch.as_u64().checked_add(i as u64) == Some(entry.epoch.as_u64()));
     let has_committees = !req.include_committees ||
         checkpoints.iter().all(
             |entry| match (&entry.next_epoch_validator_set_hash, &entry.next_epoch_committee) {
@@ -311,6 +324,42 @@ mod tests {
             entry(6, Some(2), Some(2)),
         ];
         assert!(is_settled_page(&req(4, Some(3), Some(0), true), &page));
+    }
+
+    #[tokio::test]
+    async fn from_epoch_past_i64_max_returns_empty_instead_of_wrapping_to_negative() {
+        use crate::{
+            storage_sqlite::{epoch_checkpoint, temp_store},
+            store::{IndexerStore, IndexerStoreWriteTransaction},
+        };
+
+        let (_dir, store) = temp_store().await;
+        let all = ShardGroup::new(1u32, 255u32);
+        store
+            .with_write_tx(move |tx| tx.insert_or_ignore_epoch_checkpoint(&epoch_checkpoint(0, all)))
+            .await
+            .unwrap();
+
+        let ro = ReadOnlyStore::new(store);
+        assert!(
+            fetch_stored_checkpoints(&ro, Epoch(u64::MAX), None, 20)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            fetch_stored_checkpoints(&ro, Epoch(i64::MAX as u64 + 1), None, 20)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fetch_stored_checkpoints(&ro, Epoch(0), None, 20).await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn is_settled_page_does_not_overflow_at_max_from_epoch() {
+        let page = [entry(u64::MAX, None, None), entry(0, None, None)];
+        assert!(!is_settled_page(&req(u64::MAX, Some(2), Some(1), false), &page));
     }
 
     #[test]

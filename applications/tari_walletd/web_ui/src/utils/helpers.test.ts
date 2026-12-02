@@ -1,8 +1,17 @@
 //  Copyright 2026 The Tari Project
 //  SPDX-License-Identifier: BSD-3-Clause
 
+import { type ReactElement } from "react";
 import { describe, expect, it } from "vitest";
-import { formatTimestamp, isSubstateIdString, parseTimestamp, shortenString, shortenSubstateId } from "./helpers";
+import {
+  bigintToDecimalString,
+  formatTimestamp,
+  isSubstateIdString,
+  parseTimestamp,
+  renderJson,
+  shortenString,
+  shortenSubstateId,
+} from "./helpers";
 
 describe("parseTimestamp", () => {
   it("parses ISO-8601 UTC timestamps ending with Z", () => {
@@ -82,5 +91,44 @@ describe("walletd web_ui substate helpers", () => {
     }
     expect(isSubstateIdString("account_plain_text")).toBe(false);
     expect(isSubstateIdString(null)).toBe(false);
+  });
+});
+
+describe("bigintToDecimalString", () => {
+  it("formats positive, zero, and whole-unit values", () => {
+    expect(bigintToDecimalString(0n, 6)).toBe("0");
+    expect(bigintToDecimalString(1_000_000n, 6)).toBe("1");
+    expect(bigintToDecimalString(1_500_000n, 6)).toBe("1.500000");
+    expect(bigintToDecimalString(5n, 6)).toBe("0.000005");
+    expect(bigintToDecimalString(-42n, 0)).toBe("-42");
+  });
+
+  it("preserves the negative sign for sub-unit negative values without corrupting padding", () => {
+    expect(bigintToDecimalString(-1_000_000n, 6)).toBe("-1");
+    expect(bigintToDecimalString(-1_500_000n, 6)).toBe("-1.500000");
+    expect(bigintToDecimalString(-500_000n, 6)).toBe("-0.500000");
+    expect(bigintToDecimalString(-5n, 6)).toBe("-0.000005");
+  });
+
+  it("uses exact BigInt powers of ten for high divisibility", () => {
+    expect(bigintToDecimalString(123_456_789_012_345_678_901n, 18)).toBe("123.456789012345678901");
+    expect(bigintToDecimalString(-1n, 18)).toBe("-0.000000000000000001");
+  });
+});
+
+describe("renderJson", () => {
+  it("renders 32-byte arrays as hex strings but keeps non-byte 32-element arrays as lists", () => {
+    const byteArray = Array.from({ length: 32 }, (_, i) => i);
+    const byteEl = renderJson(byteArray) as ReactElement<{ className?: string }>;
+    expect(byteEl.type).toBe("span");
+    expect(byteEl.props.className).toBe("string");
+
+    const stringArray = Array.from({ length: 32 }, (_, i) => `item-${i}`);
+    const stringEl = renderJson(stringArray) as ReactElement;
+    expect(stringEl.type).not.toBe("span");
+
+    const outOfRangeBytes = Array.from({ length: 32 }, () => 256);
+    const outOfRangeEl = renderJson(outOfRangeBytes) as ReactElement;
+    expect(outOfRangeEl.type).not.toBe("span");
   });
 });

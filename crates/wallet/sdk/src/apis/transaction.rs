@@ -1,10 +1,7 @@
 //   Copyright 2023 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashSet, time::Duration};
 
 use log::*;
 use tari_engine_types::{
@@ -567,21 +564,21 @@ where
         tx: &mut TStore::WriteTransaction<'_>,
         diff: &SubstateDiff,
     ) -> Result<(), TransactionApiError> {
-        let mut downed_substates_with_parents = HashMap::with_capacity(diff.down_len());
+        let upped_ids = diff.up_iter().map(|(id, _)| id).collect::<HashSet<_>>();
         for (id, _) in diff.down_iter() {
             if id.is_claimed_output_tombstone() {
                 // Should never happen
                 warn!(target: LOG_TARGET, "❓️ Claimed tombstone {} downed", id);
                 continue;
             }
-
-            let Some(downed) = tx.substates_remove(id).optional()? else {
-                debug!(target: LOG_TARGET, "Downed substate {} not found", id);
+            // Keep rows that are re-upped in the same diff so the upserts below update them in place
+            // without wiping their existing parent linkage or metadata.
+            if upped_ids.contains(id) {
                 continue;
-            };
+            }
 
-            if let Some(parent) = downed.parent_address {
-                downed_substates_with_parents.insert(downed.substate_id.into_substate_id(), parent);
+            if tx.substates_remove(id).optional()?.is_none() {
+                debug!(target: LOG_TARGET, "Downed substate {} not found", id);
             }
         }
 
@@ -608,9 +605,11 @@ where
             for owned_id in indexed.referenced_substates() {
                 if let Some(pos) = other_substates.iter().position(|(addr, _)| *addr == owned_id) {
                     let (_, child) = other_substates.swap_remove(pos);
+                    let existing = tx.substates_get(&owned_id).optional()?;
                     // If there was a previous parent for this substate, we keep it as is.
-                    let parent = downed_substates_with_parents
-                        .get(&owned_id)
+                    let parent = existing
+                        .as_ref()
+                        .and_then(|s| s.parent_address.as_ref())
                         .cloned()
                         .unwrap_or_else(|| component_addr.clone());
 
@@ -647,11 +646,10 @@ where
                         continue;
                     }
 
-                    let maybe_substate = tx.substates_get(&owned_id).optional()?;
                     tx.substates_upsert_child(
                         &parent,
                         VersionedSubstateIdRef::new(&owned_id, child.version()),
-                        maybe_substate
+                        existing
                             .map(|s| s.referenced_substates.into_iter().collect())
                             .unwrap_or_default(),
                     )?;
@@ -699,21 +697,21 @@ where
                             }
                         },
                         None => {
-                            // We don't know the parent account of this vault.
-                            debug!(target: LOG_TARGET, "Vault {} does not have a parent", vault_id);
-                            // tx.substates_upsert_root(
-                            //     VersionedSubstateIdRef::new(id, substate.version()),
-                            //     [(*substate
-                            //         .substate_value()
-                            //         .vault()
-                            //         .expect("should be vault")
-                            //         .resource_address())
-                            //     .into()]
-                            //     .into_iter()
-                            //     .collect(),
-                            //     None,
-                            //     None,
-                            // )?;
+                            if let Some(parent) = tx.substates_get(id).optional()?.and_then(|s| s.parent_address) {
+                                let vault = substate.substate_value().vault().ok_or_else(|| {
+                                    TransactionApiError::InvalidTransactionQueryResponse {
+                                        details: format!("Substate {id} in the transaction diff is not a vault"),
+                                    }
+                                })?;
+                                tx.substates_upsert_child(
+                                    &parent,
+                                    VersionedSubstateIdRef::new(id, substate.version()),
+                                    [(*vault.resource_address()).into()].into_iter().collect(),
+                                )?;
+                            } else {
+                                let _ignore = tx.substates_remove(id).optional()?;
+                                debug!(target: LOG_TARGET, "Vault {} does not have a parent", vault_id);
+                            }
                         },
                     }
                     continue;

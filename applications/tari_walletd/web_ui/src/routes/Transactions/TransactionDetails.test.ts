@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 import { describe, expect, it } from "vitest";
-import { getTransactionFilename, serializeTransactionJson } from "./TransactionDetails";
+import { formatTransactionTimestamp, getTransactionFilename, serializeTransactionJson } from "./TransactionDetails";
 
 describe("serializeTransactionJson", () => {
   it("serializes BigInt values above Number.MAX_SAFE_INTEGER as decimal strings", () => {
@@ -40,5 +40,22 @@ describe("getTransactionFilename", () => {
     expect(getTransactionFilename(undefined)).toBe("tx-unknown_id.json");
     expect(getTransactionFilename("")).toBe("tx-unknown_id.json");
     expect(getTransactionFilename("   ")).toBe("tx-unknown_id.json");
+  });
+});
+
+describe("formatTransactionTimestamp", () => {
+  it("parses timezone-less backend timestamps as UTC", () => {
+    const expectedUtc = formatTransactionTimestamp("2026-04-15T12:30:00Z");
+    expect(expectedUtc).not.toBe("Unknown");
+    expect(formatTransactionTimestamp("2026-04-15T12:30:00")).toBe(expectedUtc);
+    expect(formatTransactionTimestamp("2026-04-15 12:30:00")).toBe(expectedUtc);
+  });
+
+  it("returns Unknown for empty or unparseable timestamps", () => {
+    expect(formatTransactionTimestamp(undefined)).toBe("Unknown");
+    expect(formatTransactionTimestamp(null)).toBe("Unknown");
+    expect(formatTransactionTimestamp("")).toBe("Unknown");
+    expect(formatTransactionTimestamp("   ")).toBe("Unknown");
+    expect(formatTransactionTimestamp("not-a-timestamp")).toBe("Unknown");
   });
 });

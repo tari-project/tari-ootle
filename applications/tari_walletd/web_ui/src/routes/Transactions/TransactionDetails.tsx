@@ -20,7 +20,7 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-import { formatCurrency } from "@/utils/helpers";
+import { formatCurrency, formatTimestamp } from "@/utils/helpers";
 import { useTransactionDetails } from "@api/hooks/useTransactions";
 import { Accordion, AccordionDetails, AccordionSummary } from "@components/Accordion";
 import Error from "@components/Error";
@@ -71,6 +71,10 @@ export function serializeTransactionJson(data: unknown): string {
 export function getTransactionFilename(transactionId: string | undefined): string {
   const trimmed = transactionId?.trim();
   return trimmed ? `tx-${trimmed}.json` : "tx-unknown_id.json";
+}
+
+export function formatTransactionTimestamp(rawTimestamp: string | null | undefined): string {
+  return formatTimestamp(rawTimestamp) || "Unknown";
 }
 
 function Empty({ message }: { message: string }) {
@@ -131,7 +135,6 @@ export default function TransactionDetails() {
       return null;
     }
 
-    const last_update_time = new Date(data.last_update_time);
     const handleDownload = () => {
       const json = serializeTransactionJson(data);
       const blob = new Blob([json], { type: "application/json" });
@@ -170,7 +173,7 @@ export default function TransactionDetails() {
                   </TableRow>
                   <TableRow>
                     <TableCell>Timestamp</TableCell>
-                    <DataTableCell>{last_update_time.toLocaleString()}</DataTableCell>
+                    <DataTableCell>{formatTransactionTimestamp(data.last_update_time)}</DataTableCell>
                   </TableRow>
                   <TableRow>
                     <TableCell>Total Fees</TableCell>

@@ -543,13 +543,7 @@ where
             return Ok(true);
         };
         let out_of_sync = Duration::from_secs(unix_now().saturating_sub(synced_at.value));
-        let gap = latest_checkpoint
-            .epoch
-            .as_u64()
-            .saturating_sub(trusted.epoch().as_u64()) +
-            1;
-        let gap_takes_at_least = MIN_EPOCH_DURATION.saturating_mul(u32::try_from(gap).unwrap_or(u32::MAX));
-        Ok(out_of_sync >= gap_takes_at_least)
+        Ok(out_of_sync >= gap_takes_at_least(trusted.epoch(), latest_checkpoint.epoch))
     }
 
     /// Walks the handovers from `trusted` to the validator set of the epoch after `to_epoch`.
@@ -713,8 +707,30 @@ impl ValidatorSetApiError {
     }
 }
 
+fn gap_takes_at_least(trusted_epoch: Epoch, latest_checkpoint_epoch: Epoch) -> Duration {
+    let gap = latest_checkpoint_epoch
+        .as_u64()
+        .saturating_sub(trusted_epoch.as_u64())
+        .saturating_add(1);
+    MIN_EPOCH_DURATION.saturating_mul(u32::try_from(gap).unwrap_or(u32::MAX))
+}
+
 impl IsNotFoundError for ValidatorSetApiError {
     fn is_not_found_error(&self) -> bool {
         matches!(self, Self::StoreError(e) if e.is_not_found_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gap_takes_at_least_saturates_at_max_epoch() {
+        assert_eq!(
+            gap_takes_at_least(Epoch(0), Epoch(u64::MAX)),
+            MIN_EPOCH_DURATION.saturating_mul(u32::MAX)
+        );
+        assert_eq!(gap_takes_at_least(Epoch(5), Epoch(5)), MIN_EPOCH_DURATION);
     }
 }

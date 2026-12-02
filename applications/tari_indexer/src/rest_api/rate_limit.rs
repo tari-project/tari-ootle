@@ -226,6 +226,10 @@ impl SseConnectionLimiter {
     /// atomic with respect to the cleanup performed in `SseConnectionGuard`'s
     /// `Drop` — neither side can observe a half-applied state.
     pub fn try_acquire(&self, ip: IpAddr) -> Option<SseConnectionGuard> {
+        if self.max_per_ip == 0 {
+            return None;
+        }
+
         let entry = self.connections.entry(ip).or_insert_with(|| AtomicUsize::new(0));
         let counter = entry.value();
 
@@ -867,6 +871,14 @@ mod tests {
         // b has its own counter.
         let _gb = limiter.try_acquire(b).unwrap();
         assert!(limiter.try_acquire(b).is_none());
+    }
+
+    #[test]
+    fn sse_zero_limit_rejects_without_leaking_entries() {
+        let limiter = SseConnectionLimiter::new(0);
+        assert!(limiter.try_acquire(ip(10, 0, 0, 1)).is_none());
+        assert!(limiter.try_acquire(ip(10, 0, 0, 2)).is_none());
+        assert_eq!(limiter.connections.len(), 0);
     }
 
     #[test]

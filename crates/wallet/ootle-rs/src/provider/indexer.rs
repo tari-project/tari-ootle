@@ -265,14 +265,22 @@ impl<Wallet> IndexerProvider<Wallet> {
                         cursor,
                     })
                     .await?;
+                let page_is_empty = resp.utxos.is_empty();
                 for (id, utxo) in resp.utxos {
                     let utxo = utxo.decode().map_err(|e| IndexerRestClientError::InvalidResponse {
                         message: format!("The indexer served UTXO {id} that does not decode: {e}"),
                     })?;
                     utxos.push((id, utxo));
                 }
-                cursor = resp.next_cursor;
-                if cursor.is_none() {
+                if let Some(next) = resp.next_cursor {
+                    if page_is_empty || cursor.is_some_and(|prev| next <= prev) {
+                        return Err(IndexerRestClientError::InvalidResponse {
+                            message: format!("The indexer returned a UTXO page cursor ({next}) that did not advance"),
+                        }
+                        .into());
+                    }
+                    cursor = Some(next);
+                } else {
                     break;
                 }
             }
@@ -449,5 +457,79 @@ mod tests {
             Some(UtxoId::from_array([2; 32])),
             Some(UtxoId::from_array([4; 32]))
         ]);
+    }
+
+    async fn spawn_fixed_utxo_server(resp: tari_indexer_client::types::GetUtxosResponse) -> IndexerProvider<NoWallet> {
+        use axum::{Json, Router, routing::post};
+        use tari_ootle_light_client::test_fixtures::NETWORK;
+        use tokio::net::TcpListener;
+
+        let router = Router::new().route(
+            "/utxos/fetch",
+            post(move || {
+                let resp = resp.clone();
+                async move { Json(resp) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let client = tari_indexer_client::connect_rest(&format!("http://{addr}")).unwrap();
+        IndexerProvider::new(client, NoWallet, NETWORK)
+    }
+
+    #[tokio::test]
+    async fn fetching_unspent_utxos_rejects_empty_page_with_cursor_and_stalled_cursor() {
+        use std::time::Duration;
+
+        use tari_indexer_client::types::GetUtxosResponse;
+        use tari_ootle_common_types::engine_types::encoded::Encoded;
+
+        let pair = (UtxoTag::new(0), RistrettoPublicKeyBytes::from_bytes(&[1; 32]).unwrap());
+
+        let empty_cursor_provider = spawn_fixed_utxo_server(GetUtxosResponse {
+            utxos: Vec::new(),
+            spent: Vec::new(),
+            next_cursor: Some(UtxoId::from_array([1; 32])),
+        })
+        .await;
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            empty_cursor_provider.fetch_unspent_utxos(STEALTH_TARI_RESOURCE_ADDRESS, &[pair]),
+        )
+        .await
+        .expect("fetch_unspent_utxos looped on empty page with cursor")
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProviderError::IndexerClientError(IndexerRestClientError::InvalidResponse { .. })
+            ),
+            "{err}"
+        );
+
+        let (id, item) = utxo(2);
+        let stalled_provider = spawn_fixed_utxo_server(GetUtxosResponse {
+            utxos: vec![(id, Encoded::encode(&item).unwrap())],
+            spent: Vec::new(),
+            next_cursor: Some(id),
+        })
+        .await;
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            stalled_provider.fetch_unspent_utxos(STEALTH_TARI_RESOURCE_ADDRESS, &[pair]),
+        )
+        .await
+        .expect("fetch_unspent_utxos looped on non-advancing cursor")
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProviderError::IndexerClientError(IndexerRestClientError::InvalidResponse { .. })
+            ),
+            "{err}"
+        );
     }
 }

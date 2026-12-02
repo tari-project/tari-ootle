@@ -3,7 +3,7 @@
 
 import type { AuthGetMethodResponse } from "@tari-project/ootle-ts-bindings";
 import { describe, expect, it } from "vitest";
-import { resolveGuardedRouteView } from "./guardedRouteHelpers";
+import { resolveAuthRefreshState, resolveGuardedRouteView } from "./guardedRouteHelpers";
 
 const SAMPLE_AUTH_METHOD: AuthGetMethodResponse = { method: "webauthn" };
 
@@ -62,5 +62,17 @@ describe("resolveGuardedRouteView", () => {
         loggedIn: true,
       }),
     ).toEqual({ view: "render", authMethod: SAMPLE_AUTH_METHOD });
+  });
+});
+
+describe("resolveAuthRefreshState", () => {
+  it("sets both hasToken and loggedIn to true when a token is returned", () => {
+    expect(resolveAuthRefreshState("jwt-token")).toEqual({ hasToken: true, loggedIn: true });
+  });
+
+  it("clears both hasToken and loggedIn when refresh yields no token or fails", () => {
+    expect(resolveAuthRefreshState(undefined)).toEqual({ hasToken: false, loggedIn: false });
+    expect(resolveAuthRefreshState(null)).toEqual({ hasToken: false, loggedIn: false });
+    expect(resolveAuthRefreshState("")).toEqual({ hasToken: false, loggedIn: false });
   });
 });

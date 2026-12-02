@@ -31,7 +31,7 @@ use tari_ootle_transaction::{
     ComponentReference,
     Instruction,
     TransactionBuilder,
-    args::InstructionArg,
+    args::{InstructionArg, WorkspaceId},
     builder::named_args::parse_workspace_key,
 };
 use tari_template_lib_types::{OwnerRule, TemplateAddress, TemplateMetadataHash, crypto::RistrettoPublicKeyBytes};
@@ -109,11 +109,11 @@ pub(crate) fn build_unsigned_instructions_with_extra_wants(
     Ok((partial, wants))
 }
 
-/// Builds a [`TransactionBuilder`] for `network`: lowers the fee phase (fee instructions + the fee
-/// payment) and the main phase, and threads the epoch window + dry-run flag.
-/// `WorkspaceId` is `u16`, so `TransactionBuilder`'s `WorkspaceIds` holds at most `u16::MAX + 1` slots per phase.
-const MAX_WORKSPACE_SLOTS_PER_PHASE: usize = usize::from(u16::MAX) + 1;
+/// `TransactionBuilder` allocates `WorkspaceId`s from zero per phase, so a phase holds at most
+/// `WorkspaceId::MAX + 1` slots.
+const MAX_WORKSPACE_SLOTS_PER_PHASE: usize = WorkspaceId::MAX as usize + 1;
 
+/// Validates that `instructions` do not allocate more workspace slots than `WorkspaceId` can address.
 fn validate_workspace_capacity(instructions: &[InstructionSpec], phase: &str) -> Result<(), OotleSdkError> {
     let count = instructions
         .iter()
@@ -127,6 +127,8 @@ fn validate_workspace_capacity(instructions: &[InstructionSpec], phase: &str) ->
     Ok(())
 }
 
+/// Builds a [`TransactionBuilder`] for `network`: lowers the fee phase (fee instructions + the fee
+/// payment) and the main phase, and threads the epoch window + dry-run flag.
 fn lower_intent(network: Network, intent: &GenericTransactionIntent) -> Result<TransactionBuilder, OotleSdkError> {
     validate_workspace_capacity(&intent.fee_instructions, "fee")?;
     validate_workspace_capacity(&intent.instructions, "main")?;
@@ -1379,7 +1381,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_exceeding_workspace_slot_capacity_without_panicking() {
+    fn enforces_workspace_slot_capacity_boundary_without_panicking() {
+        let at_limit = vec![
+            InstructionSpec::PutLastInstructionOutputOnWorkspace { key: "k".to_string() };
+            MAX_WORKSPACE_SLOTS_PER_PHASE
+        ];
+        let mut main_at_limit = transfer_intent(vec![InputRef::versioned(from_component().to_string(), 0)]);
+        main_at_limit.instructions = at_limit;
+        assert!(build_unsigned_instructions_with_wants(Network::Esmeralda, &main_at_limit).is_ok());
+
         let too_many = vec![
             InstructionSpec::PutLastInstructionOutputOnWorkspace { key: "k".to_string() };
             MAX_WORKSPACE_SLOTS_PER_PHASE + 1

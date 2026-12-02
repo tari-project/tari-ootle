@@ -1929,18 +1929,9 @@ impl NetworkWideStateSync {
                     let (level_at, burst) = order
                         .accept_marker(shard, synced_to)
                         .map_err(|details| NetworkStateSyncError::InvalidStateUpdate { details })?;
-                    if let Some(verified) = self.verified_stage().verified_version(shard) &&
-                        synced_to < verified
-                    {
-                        return Err(NetworkStateSyncError::InvalidStateUpdate {
-                            details: format!(
-                                "Peer {peer} reported shard {shard} synced to v{synced_to}, behind verified v{verified}"
-                            ),
-                        });
-                    }
                     // The completion marker confirms the shard level with the committee only when the
-                    // peer's tip matches the last version delivered: a lagging peer or a shard with
-                    // unverified staged versions ahead of the peer's tip must not open the cache.
+                    // peer's tip reaches the last version delivered: a lagging peer must not stamp a
+                    // stale watermark or open the substate cache.
                     if let Some(level_at) = level_at {
                         level.insert(shard, level_at);
                         self.confirm_level(shard, level_at);
@@ -2798,7 +2789,16 @@ async fn verified_snapshot_checkpoint<TEpochManager: EpochManagerReader>(
     let Some(prev_epoch) = current_epoch.checked_sub(Epoch(1)) else {
         return Ok(None);
     };
-    match verify_checkpoint(network, epoch_manager, &checkpoint, shard_group, prev_epoch).await {
+    let verification = verify_checkpoint(network, epoch_manager, &checkpoint, shard_group, prev_epoch).await;
+    accept_verified_snapshot_checkpoint(checkpoint, shard_group, verification)
+}
+
+fn accept_verified_snapshot_checkpoint(
+    checkpoint: EpochCheckpoint,
+    shard_group: ShardGroup,
+    verification: Result<CheckpointCheck, NetworkStateSyncError>,
+) -> Result<Option<EpochCheckpoint>, NetworkStateSyncError> {
+    match verification {
         Ok(CheckpointCheck::QuorumSigned) => Ok(Some(checkpoint)),
         Ok(CheckpointCheck::FormOnly) => Ok(None),
         Err(err) if err.is_peer_fault() => {
@@ -5036,6 +5036,39 @@ mod tests {
                     .await
                     .unwrap();
             assert!(anchor.is_none());
+        }
+
+        #[test]
+        fn a_quorum_signed_checkpoint_anchors_a_snapshot_and_non_quorum_outcomes_fall_back() {
+            // Both current_epoch - 1 and current_epoch - 2 are eligible snapshot checkpoints when quorum-signed.
+            assert!(is_snapshot_checkpoint(&checkpoint(9, low()), low(), Epoch(10)));
+            assert!(is_snapshot_checkpoint(&checkpoint(8, low()), low(), Epoch(10)));
+
+            let anchored_prev =
+                accept_verified_snapshot_checkpoint(checkpoint(9, low()), low(), Ok(CheckpointCheck::QuorumSigned))
+                    .unwrap()
+                    .expect("quorum-signed prev epoch checkpoint must anchor snapshot");
+            assert_eq!(anchored_prev.epoch(), Epoch(9));
+
+            let anchored_older =
+                accept_verified_snapshot_checkpoint(checkpoint(8, low()), low(), Ok(CheckpointCheck::QuorumSigned))
+                    .unwrap()
+                    .expect("quorum-signed current_epoch - 2 checkpoint must anchor snapshot");
+            assert_eq!(anchored_older.epoch(), Epoch(8));
+
+            assert!(
+                accept_verified_snapshot_checkpoint(checkpoint(8, low()), low(), Ok(CheckpointCheck::FormOnly))
+                    .unwrap()
+                    .is_none()
+            );
+            let peer_fault = NetworkStateSyncError::InvalidStateUpdate {
+                details: "bad signature".to_string(),
+            };
+            assert!(
+                accept_verified_snapshot_checkpoint(checkpoint(8, low()), low(), Err(peer_fault))
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 

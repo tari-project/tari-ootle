@@ -24,7 +24,7 @@ use crate::{
         error::{InvalidStealthInputError, StealthProviderError},
         spec::Output,
     },
-    wallet::{OotleWallet, WalletResult},
+    wallet::{NetworkWallet, OotleWallet, WalletResult},
 };
 
 /// Builder for constructing confidential stealth transfers.
@@ -59,6 +59,26 @@ impl<'a, P: WalletProvider<Wallet = OotleWallet>> StealthTransfer<'a, P> {
         let total_output_amount = self.spec.total_output_amount();
         let total_revealed_input = self.spec.revealed_input_amount;
 
+        let mut input_owners = self.spec.inputs_to_spend.iter().map(|(addr, _)| addr);
+        let statement_signer = match input_owners.next() {
+            None => self.provider.wallet().default_address().clone(),
+            Some(first) => {
+                if input_owners.any(|addr| addr != first) {
+                    return Err(StealthProviderError::UnexpectedError {
+                        details: "A single stealth transfer cannot spend inputs owned by different key providers"
+                            .to_string(),
+                    }
+                    .into());
+                }
+                first.clone()
+            },
+        };
+        let resource_view_key = self
+            .spec
+            .outputs
+            .iter()
+            .find_map(|output| output.resource_view_key.clone());
+
         let (resolved_inputs, signatures) = self.resolve_inputs().await?;
 
         let revealed_output = self.revealed_output(&signatures).await?;
@@ -70,9 +90,13 @@ impl<'a, P: WalletProvider<Wallet = OotleWallet>> StealthTransfer<'a, P> {
             revealed_output,
         };
 
-        let transfer = self.provider.wallet().create_transfer_statement(spec).await?;
+        let transfer = self
+            .provider
+            .wallet()
+            .create_transfer_statement_for(&statement_signer, spec)
+            .await?;
 
-        if let Err(err) = validate_transfer(&transfer, None) {
+        if let Err(err) = validate_transfer(&transfer, resource_view_key.as_ref()) {
             tracing::warn!("The constructed stealth transfer is unbalanced: {}", err);
             return Err(StealthProviderError::UnbalancedTransfer {
                 total_revealed_input,
@@ -574,5 +598,98 @@ mod tests {
             .expect_err("the same UTXO cannot be spent twice");
 
         assert!(err.to_string().contains("more than once"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn prepare_accepts_viewable_balance_outputs() {
+        use tari_crypto::{
+            keys::{PublicKey, SecretKey},
+            ristretto::RistrettoSecretKey,
+        };
+
+        let (provider, address, minted) = provider_owning(1).await;
+        let view_pk = RistrettoPublicKey::from_secret_key(&RistrettoSecretKey::random(&mut rand::rng()));
+        let output = Output::new(
+            address.clone(),
+            TARI_TOKEN,
+            NonZeroU64::new(1_000_000).expect("non-zero"),
+        )
+        .with_resource_view_key(view_pk.clone());
+
+        let (statement, _) = StealthTransfer::new(TARI_TOKEN, &provider)
+            .spend_stealth_input(address, minted[0].output.commitment)
+            .to_stealth_output(output)
+            .prepare()
+            .await
+            .expect("viewable-balance transfer must prepare cleanly");
+
+        assert!(statement.outputs_statement.outputs[0].output.viewable_balance_proof.is_some());
+        validate_transfer(&statement, Some(&view_pk)).expect("statement must validate against resource view key");
+    }
+
+    #[tokio::test]
+    async fn prepare_uses_registered_non_default_key_provider_for_stealth_inputs() {
+        let default_signer = PrivateKeyProvider::random(Network::LocalNet);
+        let default_addr = default_signer.address().clone();
+        let second_signer = PrivateKeyProvider::random(Network::LocalNet);
+        let second_addr = second_signer.address().clone();
+
+        let (statement, _) = second_signer
+            .generate_outputs_statement(
+                vec![Output::new(
+                    second_addr.clone(),
+                    TARI_TOKEN,
+                    NonZeroU64::new(1_000_000).expect("non-zero"),
+                )],
+                None,
+            )
+            .await
+            .expect("minting stealth output for second signer must succeed");
+        let minted = &statement.outputs[0];
+        let utxo_id = SubstateId::from(UtxoAddress::new(TARI_TOKEN, minted.output.commitment.into()));
+        let utxo = Utxo::new(UtxoOutput {
+            output: OutputBody {
+                public_nonce: minted.output.sender_public_nonce,
+                encrypted_data: minted.output.encrypted_data.clone(),
+                minimum_value_promise: minted.output.minimum_value_promise,
+                viewable_balance: None,
+            },
+            auth: SpendAuthorization::Key(*second_addr.account_public_key()),
+            tag: UtxoTag::new(0),
+        });
+
+        let mut wallet = OotleWallet::from(default_signer);
+        wallet.register_key_provider(second_signer);
+        let provider = FixedSubstateProvider {
+            wallet,
+            address: default_addr.clone(),
+            substates: HashMap::from([(utxo_id, Substate::new(SubstateVersion::ZERO, utxo))]),
+        };
+
+        let (prepared, requirements) = StealthTransfer::new(TARI_TOKEN, &provider)
+            .spend_stealth_input(second_addr.clone(), minted.output.commitment)
+            .to_stealth_output(Output::new(
+                second_addr.clone(),
+                TARI_TOKEN,
+                NonZeroU64::new(1_000_000).expect("non-zero"),
+            ))
+            .prepare()
+            .await
+            .expect("spending input owned by registered non-default signer must succeed");
+
+        validate_transfer(&prepared, None).expect("statement must be valid");
+        let SealSource::StealthInput(seal_signer) = requirements.seal() else {
+            panic!("stealth input transfer must seal with stealth key");
+        };
+        assert_eq!(seal_signer.signer(), &second_addr);
+
+        // Mixing inputs from two different key providers in one transfer is rejected cleanly.
+        let err = StealthTransfer::new(TARI_TOKEN, &provider)
+            .spend_stealth_input(default_addr, minted.output.commitment)
+            .spend_stealth_input(second_addr, minted.output.commitment)
+            .prepare()
+            .await
+            .expect_err("mixed key-provider owners must be rejected");
+        assert!(err.to_string().contains("different key providers"), "unexpected error: {err}");
     }
 }

@@ -8,6 +8,8 @@ use tari_consensus_types::{HighPc, LeafBlock, ProposalCertificate, SignedMessage
 use tari_ootle_common_types::{Epoch, NodeHeight, committee::Committee, optional::Optional};
 use tari_ootle_storage::{
     StateStore,
+    StateStoreReadTransaction,
+    StorageError,
     consensus_models::{Block, BookkeepingModel},
 };
 use tari_template_lib_types::crypto::RistrettoPublicKeyBytes;
@@ -157,16 +159,38 @@ where TConsensusSpec: ConsensusSpec
             warn!(target: LOG_TARGET, "❌ NEWVIEW failed, leader is {} at {}. Our address is {}", leader, timeout_height, self.local_validator_addr);
             // The sender anchored its leader choice on a certificate we do not share. Its vote still counts towards
             // the quorum that ends the view.
-            return self
-                .count_timeout_vote(
-                    pacemaker_actions,
-                    epoch_state,
-                    current_height,
-                    timeout_floor,
-                    from,
-                    timeout,
-                )
-                .await;
+            self.count_timeout_vote(
+                pacemaker_actions,
+                epoch_state,
+                current_height,
+                timeout_floor,
+                from,
+                timeout,
+            )
+            .await?;
+
+            // If our store is missing `high_pc`'s block, our local liveness log at `high_pc.height() - 3` may be
+            // stale and the sender may have legitimately selected us as the effective leader. Verify `high_pc` and
+            // trigger catch-up so we sync to it instead of staying behind.
+            if let LocalHighPcStatus::MissingBlock { local_height } = self
+                .store
+                .with_read_tx(|tx| check_local_high_pc(tx, epoch_state.epoch(), &high_pc))?
+            {
+                if let Err(err) =
+                    self.validate_qc(&high_pc, epoch_state, self.proposal_vote_collector.signing_service())
+                {
+                    warn!(target: LOG_TARGET, "❌ NEWVIEW: Invalid QC: {}", err);
+                    return Ok(());
+                }
+                return Err(HotStuffError::FallenBehind {
+                    local_epoch: epoch_state.epoch(),
+                    local_height,
+                    qc_epoch: high_pc.epoch(),
+                    qc_height: high_pc.height(),
+                });
+            }
+
+            return Ok(());
         }
 
         if let Err(err) = self.validate_qc(&high_pc, epoch_state, self.proposal_vote_collector.signing_service()) {
@@ -179,32 +203,21 @@ where TConsensusSpec: ConsensusSpec
         // vote goes into binds its leader to a certificate at least that high. One level with or behind ours is
         // worth no write - every sender of a view reports the same certificate in the common case - but its
         // timeout vote still counts towards the quorum that ends the view, so the message carries on either way.
-        let is_ahead_of_ours = self.store.with_read_tx(|tx| {
-            let local_high_pc = HighPc::get(tx, epoch_state.epoch())?;
-            // A report level with ours leaves nothing to catch up to: `update_highest` sets the leaf block, which
-            // fails when the block is missing, so the certificate we hold at that height always has its block. A
-            // different certificate at the same height is equivocation, and the branch it names is one the lock
-            // rule keeps from committing rather than one to sync onto.
-            if local_high_pc.block_height >= high_pc.height() {
-                return Ok(false);
-            }
-
-            if !Block::record_exists(tx, &high_pc.calculate_block_id())? {
-                // Sync if we do not have the block for this valid QC
-                let local_height = LeafBlock::get(tx, epoch_state.epoch())
-                    .optional()?
-                    .map(|leaf| leaf.height())
-                    .unwrap_or_default();
+        let is_ahead_of_ours = match self
+            .store
+            .with_read_tx(|tx| check_local_high_pc(tx, epoch_state.epoch(), &high_pc))?
+        {
+            LocalHighPcStatus::UpToDate => false,
+            LocalHighPcStatus::BehindWithBlock => true,
+            LocalHighPcStatus::MissingBlock { local_height } => {
                 return Err(HotStuffError::FallenBehind {
                     local_epoch: epoch_state.epoch(),
                     local_height,
                     qc_epoch: high_pc.epoch(),
                     qc_height: high_pc.height(),
                 });
-            }
-
-            Ok(true)
-        })?;
+            },
+        };
 
         if is_ahead_of_ours {
             self.store.with_write_tx(|tx| high_pc.update_highest(tx))?;
@@ -572,6 +585,38 @@ fn apply_pacing<TAddr>(
 }
 
 /// Whether `public_key` is the key of the local committee member at address `from`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalHighPcStatus {
+    UpToDate,
+    BehindWithBlock,
+    MissingBlock { local_height: NodeHeight },
+}
+
+fn check_local_high_pc<TTx: StateStoreReadTransaction>(
+    tx: &TTx,
+    epoch: Epoch,
+    high_pc: &ProposalCertificate,
+) -> Result<LocalHighPcStatus, StorageError> {
+    let local_high_pc = HighPc::get(tx, epoch)?;
+    // A report level with ours leaves nothing to catch up to: `update_highest` sets the leaf block, which
+    // fails when the block is missing, so the certificate we hold at that height always has its block. A
+    // different certificate at the same height is equivocation, and the branch it names is one the lock
+    // rule keeps from committing rather than one to sync onto.
+    if local_high_pc.block_height >= high_pc.height() {
+        return Ok(LocalHighPcStatus::UpToDate);
+    }
+
+    if !Block::record_exists(tx, &high_pc.calculate_block_id())? {
+        let local_height = LeafBlock::get(tx, epoch)
+            .optional()?
+            .map(|leaf| leaf.height())
+            .unwrap_or_default();
+        return Ok(LocalHighPcStatus::MissingBlock { local_height });
+    }
+
+    Ok(LocalHighPcStatus::BehindWithBlock)
+}
+
 fn is_signed_by_sender<TAddr: PartialEq>(
     committee: &Committee<TAddr>,
     from: &TAddr,
@@ -585,7 +630,19 @@ fn is_signed_by_sender<TAddr: PartialEq>(
 
 #[cfg(test)]
 mod tests {
-    use tari_ootle_common_types::{VotePower, committee::CommitteeMember};
+    use tari_consensus_types::{BlockId, PcId, ShardGroupAccumulatedData};
+    use tari_ootle_common_types::{
+        ExtraData,
+        NumPreshards,
+        ProtocolVersion,
+        ShardGroup,
+        VotePower,
+        committee::CommitteeMember,
+    };
+    use tari_ootle_transaction::Network;
+    use tari_sidechain::{FixedHash, QuorumDecision};
+    use tari_state_store_rocksdb::{DatabaseOptions, RocksDbStateStore};
+    use tari_template_lib_types::crypto::SchnorrSignatureBytes;
 
     use super::*;
 
@@ -746,5 +803,94 @@ mod tests {
         );
         assert_eq!(limiter.quotas.len(), 1);
         assert!(!limiter.quotas.contains_key(&departing_member));
+    }
+
+    fn open_test_store(path: &std::path::Path) -> RocksDbStateStore<String> {
+        RocksDbStateStore::open(path.join("db"), DatabaseOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn check_local_high_pc_reports_up_to_date_missing_block_and_behind_with_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_test_store(dir.path());
+        let epoch = Epoch(1);
+        let shard_group = ShardGroup::all_shards(NumPreshards::P256);
+
+        let block_h10 = Block::create(
+            Network::LocalNet,
+            ProtocolVersion::V0,
+            BlockId::zero(),
+            ProposalCertificate::genesis(epoch, shard_group),
+            None,
+            NodeHeight(10),
+            epoch,
+            shard_group,
+            Default::default(),
+            Default::default(),
+            FixedHash::zero(),
+            0,
+            SchnorrSignatureBytes::zero(),
+            0,
+            FixedHash::zero(),
+            ShardGroupAccumulatedData::default(),
+            ExtraData::new(),
+        )
+        .unwrap();
+        let qc_h10 = ProposalCertificate::new(
+            block_h10.header().calculate_hash(),
+            *block_h10.parent(),
+            block_h10.height(),
+            epoch,
+            shard_group,
+            ProposalCertificate::genesis_signatures(),
+            QuorumDecision::Accept,
+        );
+        let qc_h5 = ProposalCertificate::new(
+            FixedHash::zero(),
+            BlockId::zero(),
+            NodeHeight(5),
+            epoch,
+            shard_group,
+            ProposalCertificate::genesis_signatures(),
+            QuorumDecision::Accept,
+        );
+
+        store
+            .with_write_tx(|tx| {
+                HighPc {
+                    block_id: BlockId::zero(),
+                    block_height: NodeHeight(5),
+                    epoch,
+                    qc_id: PcId::zero(),
+                }
+                .set(tx)?;
+                LeafBlock {
+                    block_id: BlockId::zero(),
+                    height: NodeHeight(5),
+                    epoch,
+                    shard_group,
+                }
+                .set(tx)
+            })
+            .unwrap();
+
+        let status_at_level = store
+            .with_read_tx(|tx| check_local_high_pc(tx, epoch, &qc_h5))
+            .unwrap();
+        assert_eq!(status_at_level, LocalHighPcStatus::UpToDate);
+
+        let status_missing = store
+            .with_read_tx(|tx| check_local_high_pc(tx, epoch, &qc_h10))
+            .unwrap();
+        assert_eq!(status_missing, LocalHighPcStatus::MissingBlock {
+            local_height: NodeHeight(5),
+        });
+
+        store.with_write_tx(|tx| block_h10.insert(tx)).unwrap();
+
+        let status_stored = store
+            .with_read_tx(|tx| check_local_high_pc(tx, epoch, &qc_h10))
+            .unwrap();
+        assert_eq!(status_stored, LocalHighPcStatus::BehindWithBlock);
     }
 }

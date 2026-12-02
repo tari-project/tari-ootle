@@ -34,11 +34,12 @@ import TableBody from "@mui/material/TableBody";
 import TableCell from "@mui/material/TableCell";
 import TableContainer from "@mui/material/TableContainer";
 import TableHead from "@mui/material/TableHead";
+import TablePagination from "@mui/material/TablePagination";
 import TableRow from "@mui/material/TableRow";
 import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import { AccountInfo, shortenSubstateId, substateIdToString } from "@tari-project/ootle-ts-bindings";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { Form, Link } from "react-router-dom";
 import { useErrorNotification } from "../../../contexts/ErrorNotificationContext";
 
@@ -109,6 +110,8 @@ function Account({
 }
 
 function Accounts() {
+  const [page, setPage] = useState(0);
+  const [rowsPerPage, setRowsPerPage] = useState(10);
   const [showAccountDialog, setShowAddAccountDialog] = useState(false);
   const [accountFormState, setAccountFormState] = useState({
     accountName: "",
@@ -116,11 +119,30 @@ function Accounts() {
     fee: "",
   });
   const {
-    data: dataAccountsList,
+    data: fetchedAccountsList,
     isLoading: isLoadingAccountsList,
     isError: isErrorAccountsList,
     error: errorAccountsList,
-  } = useAccountsList(0, 10);
+  } = useAccountsList(page * rowsPerPage, rowsPerPage);
+
+  const [lastAccountsList, setLastAccountsList] = useState(fetchedAccountsList);
+  useEffect(() => {
+    if (fetchedAccountsList) {
+      setLastAccountsList(fetchedAccountsList);
+    }
+  }, [fetchedAccountsList]);
+  const dataAccountsList = fetchedAccountsList ?? lastAccountsList;
+  const totalAccounts = Number(dataAccountsList?.total ?? 0n);
+  const isInitialLoading = isLoadingAccountsList && !dataAccountsList;
+
+  const handleChangePage = (_event: unknown, newPage: number) => {
+    setPage(newPage);
+  };
+
+  const handleChangeRowsPerPage = (event: React.ChangeEvent<HTMLInputElement>) => {
+    setRowsPerPage(parseInt(event.target.value, 10));
+    setPage(0);
+  };
 
   const { mutateAsync: mutateAddAccount, isPending: isCreatingAccount } = useAccountsCreate();
   const { showError, showSuccess } = useErrorNotification();
@@ -218,11 +240,11 @@ function Accounts() {
         )}
       </BoxHeading2>
       <FetchStatusCheck
-        isLoading={isLoadingAccountsList}
+        isLoading={isInitialLoading}
         isError={isErrorAccountsList}
         errorMessage={errorAccountsList?.message || "Error fetching data"}
       >
-        <Fade in={!isLoadingAccountsList && !isErrorAccountsList}>
+        <Fade in={!isInitialLoading && !isErrorAccountsList}>
           <TableContainer>
             <Table>
               <TableHead>
@@ -237,16 +259,27 @@ function Accounts() {
               </TableHead>
               <TableBody>
                 {dataAccountsList &&
-                  dataAccountsList.accounts.map((account: AccountInfo, index) => (
+                  dataAccountsList.accounts.map((account: AccountInfo) => (
                     <Account
                       account={account}
-                      key={index}
+                      key={substateIdToString(account.account.component_address)}
                       onSetDefault={onSetDefault}
                       isSettingDefault={isSettingDefault}
                     />
                   ))}
               </TableBody>
             </Table>
+            {dataAccountsList && (
+              <TablePagination
+                rowsPerPageOptions={[10, 25, 50]}
+                component="div"
+                count={totalAccounts}
+                rowsPerPage={rowsPerPage}
+                page={page}
+                onPageChange={handleChangePage}
+                onRowsPerPageChange={handleChangeRowsPerPage}
+              />
+            )}
           </TableContainer>
         </Fade>
       </FetchStatusCheck>

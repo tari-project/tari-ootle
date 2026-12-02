@@ -51,4 +51,10 @@ mod ConfidentialUtilities {
     ) {
         bucket.burn_with_value_proofs(value_proofs);
     }
+
+    /// Asserts that `bucket` reports non-empty via `Bucket::is_empty`, returning it unchanged.
+    pub fn assert_bucket_not_empty(bucket: Bucket) -> Bucket {
+        assert!(!bucket.is_empty(), "expected bucket to be non-empty");
+        bucket
+    }
 }

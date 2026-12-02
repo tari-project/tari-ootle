@@ -1,10 +1,7 @@
 //   Copyright 2023 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use std::{
-    collections::{HashSet},
-    time::Duration,
-};
+use std::{collections::HashSet, time::Duration};
 
 use log::*;
 use tari_engine_types::{

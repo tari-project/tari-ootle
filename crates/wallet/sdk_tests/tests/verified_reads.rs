@@ -202,6 +202,24 @@ async fn a_substate_proven_past_the_served_checkpoints_is_refused_until_they_are
 }
 
 #[tokio::test]
+async fn a_substate_proof_at_max_epoch_does_not_overflow() {
+    let (sets, network, test) = walked_wallet(IndexerTrust::Verify).await;
+    let (id, value) = substate(1);
+    let mut proof = substate_proof(&sets[4], &id, VERSION, &value);
+    proof.anchor.epoch = Epoch(u64::MAX);
+    network.serve_substate(id.clone(), VERSION, value, Some(proof));
+
+    let err = read_error(&test, &id).await;
+    assert!(
+        matches!(
+            err,
+            SubstateApiError::SubstateProvenPastServedCheckpoints { epoch, .. } if epoch == Epoch(u64::MAX)
+        ),
+        "{err}"
+    );
+}
+
+#[tokio::test]
 async fn a_fetch_with_any_unproven_substate_is_refused() {
     let (sets, network, test) = walked_wallet(IndexerTrust::Verify).await;
     let (proven_id, proven_value) = substate(1);

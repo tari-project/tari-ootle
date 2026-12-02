@@ -26,6 +26,7 @@ use tari_ootle_light_client::{
     TrustedValidatorSetHash,
     VerifiedCommittee,
     WalkPlan,
+    gap_takes_at_least,
     plan_walk,
 };
 
@@ -49,12 +50,6 @@ const LOG_TARGET: &str = "tari::ootle::wallet_sdk::apis::validator_set";
 /// The shard whose shard group the wallet walks the validator set handover through. Every shard is in some shard group
 /// in every epoch.
 pub const WALK_SHARD: Shard = Shard::first();
-
-/// The shortest the wallet allows that an epoch lasted on average when it judges whether it could have fallen behind by
-/// a claimed gap of more than [`DEFAULT_MAX_WALK_EPOCHS`]: three quarters of the 20 minute epoch of ten base layer
-/// blocks at the two minute target. Difficulty adjustment keeps the average over hundreds of epochs near the target.
-/// Epochs that run faster only delay a re-anchor to [`REANCHOR_AFTER_FAILING_FOR`].
-const MIN_EPOCH_DURATION: Duration = Duration::from_secs(15 * 60);
 
 /// How long the walk must fail on every sync before the wallet re-anchors in its place, whatever the gap.
 const REANCHOR_AFTER_FAILING_FOR: Duration = Duration::from_secs(24 * 60 * 60);
@@ -529,7 +524,8 @@ where
     }
 
     /// Whether the wallet's clock allows that it fell from `trusted` to `latest_checkpoint` behind: every epoch of the
-    /// gap takes at least [`MIN_EPOCH_DURATION`], and the wallet last synced long enough ago for all of them.
+    /// gap takes at least [`tari_ootle_light_client::MIN_EPOCH_DURATION`], and the wallet last synced long enough ago
+    /// for all of them.
     fn out_of_sync_long_enough(
         &self,
         trusted: &TrustedValidatorSet,
@@ -543,13 +539,7 @@ where
             return Ok(true);
         };
         let out_of_sync = Duration::from_secs(unix_now().saturating_sub(synced_at.value));
-        let gap = latest_checkpoint
-            .epoch
-            .as_u64()
-            .saturating_sub(trusted.epoch().as_u64()) +
-            1;
-        let gap_takes_at_least = MIN_EPOCH_DURATION.saturating_mul(u32::try_from(gap).unwrap_or(u32::MAX));
-        Ok(out_of_sync >= gap_takes_at_least)
+        Ok(out_of_sync >= gap_takes_at_least(trusted.epoch(), latest_checkpoint.epoch))
     }
 
     /// Walks the handovers from `trusted` to the validator set of the epoch after `to_epoch`.

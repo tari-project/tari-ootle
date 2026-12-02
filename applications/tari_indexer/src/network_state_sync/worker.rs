@@ -2793,6 +2793,8 @@ async fn verified_snapshot_checkpoint<TEpochManager: EpochManagerReader>(
     accept_verified_snapshot_checkpoint(checkpoint, shard_group, verification)
 }
 
+/// Accepts `checkpoint` as a snapshot anchor only when `verify_checkpoint` proved a quorum signature; falls back to
+/// `None` on form-only or peer-fault outcomes and propagates local errors.
 fn accept_verified_snapshot_checkpoint(
     checkpoint: EpochCheckpoint,
     shard_group: ShardGroup,
@@ -5061,7 +5063,7 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            let peer_fault = NetworkStateSyncError::InvalidStateUpdate {
+            let peer_fault = NetworkStateSyncError::InvalidCheckpoint {
                 details: "bad signature".to_string(),
             };
             assert!(
@@ -5069,6 +5071,15 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+
+            let local_err = NetworkStateSyncError::StorageError(tari_ootle_storage::StorageError::NotFound {
+                item: "checkpoint",
+                key: String::new(),
+            });
+            assert!(matches!(
+                accept_verified_snapshot_checkpoint(checkpoint(8, low()), low(), Err(local_err)),
+                Err(NetworkStateSyncError::StorageError(_))
+            ));
         }
     }
 

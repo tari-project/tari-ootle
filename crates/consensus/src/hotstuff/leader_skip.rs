@@ -41,6 +41,12 @@ impl LeaderSkipSet {
         Self { skipped: Vec::new() }
     }
 
+    /// The committed height at which the liveness state for a block justified at `justify_height`
+    /// is read.
+    pub fn liveness_anchor(justify_height: NodeHeight) -> NodeHeight {
+        justify_height.saturating_sub(LIVENESS_ANCHOR_LAG)
+    }
+
     /// Loads the set that decides the leaders of the views a block justified at `justify_height`
     /// covers.
     pub fn load_for_justify<TTx: StateStoreReadTransaction, TAddr: PartialEq>(
@@ -50,7 +56,7 @@ impl LeaderSkipSet {
         committee: &Committee<TAddr>,
         thresholds: &LivenessThresholds,
     ) -> Result<Self, StorageError> {
-        let anchor = justify_height.saturating_sub(LIVENESS_ANCHOR_LAG);
+        let anchor = Self::liveness_anchor(justify_height);
         let mut skipped = Vec::new();
         for public_key in committee.public_keys() {
             let counters = ValidatorConsensusStats::liveness_counters_as_of(tx, epoch, public_key, anchor)?;

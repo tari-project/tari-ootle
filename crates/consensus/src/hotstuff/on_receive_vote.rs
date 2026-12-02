@@ -4,7 +4,10 @@
 use log::*;
 use tari_consensus_types::{LastExecuted, ProposalVote};
 use tari_ootle_common_types::{Epoch, NodeHeight, optional::Optional};
-use tari_ootle_storage::{StateStore, consensus_models::BookkeepingModel};
+use tari_ootle_storage::{
+    StateStore,
+    consensus_models::{Block, BookkeepingModel},
+};
 
 use super::vote_collector::{ProposalVoteCollector, exceeds_vote_lookahead, is_before_vote_window};
 use crate::{
@@ -120,12 +123,32 @@ where TConsensusSpec: ConsensusSpec
         let (addr, _) = cached
             .skip_set
             .effective_leader(&self.leader_strategy, committee, vote.block_height);
-        if *addr != self.local_addr {
-            warn!(target: LOG_TARGET, "❌ Discarding {vote}: We are not the leader for this vote (expected leader {addr})");
-            return Ok(false);
+        if *addr == self.local_addr {
+            return Ok(true);
         }
 
-        Ok(true)
+        // Before this node processes the voted block, its liveness log cannot yet reflect a
+        // suspension or probation change committed at the view's anchor by that block. Keep the
+        // vote so a quorum is not lost if this node becomes the effective leader once the block is
+        // processed; the collector does not form a certificate until the block is stored locally.
+        if cached.committed < LeaderSkipSet::liveness_anchor(vote.block_height) {
+            let block_exists = self
+                .store
+                .with_read_tx(|tx| Block::record_exists(tx, &vote.block_id))?;
+            if should_keep_early_vote(cached.committed, vote.block_height, block_exists) {
+                debug!(
+                    target: LOG_TARGET,
+                    "⏳ Accepting early {vote} before block is processed (committed {} < liveness anchor {}; \
+                     provisional leader {addr})",
+                    cached.committed,
+                    LeaderSkipSet::liveness_anchor(vote.block_height),
+                );
+                return Ok(true);
+            }
+        }
+
+        warn!(target: LOG_TARGET, "❌ Discarding {vote}: We are not the leader for this vote (expected leader {addr})");
+        Ok(false)
     }
 
     fn load_skip_set_for_view(
@@ -174,6 +197,10 @@ struct CachedSkipSet {
     /// What this node had committed when the set was loaded.
     committed: NodeHeight,
     skip_set: LeaderSkipSet,
+}
+
+fn should_keep_early_vote(committed: NodeHeight, vote_height: NodeHeight, block_exists: bool) -> bool {
+    !block_exists && committed < LeaderSkipSet::liveness_anchor(vote_height)
 }
 
 fn is_collectible_proposal_vote(current_epoch: Epoch, current_height: NodeHeight, vote: &ProposalVote) -> bool {
@@ -230,5 +257,22 @@ mod tests {
             current_height,
             &proposal_vote(epoch, NodeHeight(31))
         ));
+    }
+
+    #[test]
+    fn early_vote_before_block_and_anchor_is_kept_but_discarded_once_processed_or_committed() {
+        // Anchor for vote height 10 is 7; while committed is 6 and block 10 is not yet stored,
+        // processing block 10 may commit height 7 and change the effective leader.
+        assert!(should_keep_early_vote(NodeHeight(6), NodeHeight(10), false));
+
+        // Once the voted block is stored locally, the skip set for this vote will not change from it.
+        assert!(!should_keep_early_vote(NodeHeight(6), NodeHeight(10), true));
+
+        // Once the anchor itself is committed, the local liveness log is authoritative.
+        assert!(!should_keep_early_vote(NodeHeight(7), NodeHeight(10), false));
+        assert!(!should_keep_early_vote(NodeHeight(8), NodeHeight(10), false));
+
+        // At vote height <= 3, anchor is 0 which is already <= committed 0.
+        assert!(!should_keep_early_vote(NodeHeight(0), NodeHeight(3), false));
     }
 }

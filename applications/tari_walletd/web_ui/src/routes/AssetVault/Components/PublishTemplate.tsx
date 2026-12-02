@@ -48,6 +48,7 @@ import {
 import { base64FromArrayBuffer, parseFeeInput } from "@utils/helpers";
 import { DragEvent, FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { Form } from "react-router-dom";
+import { isCborMetadataFile, isWasmFile, resolveInitialPublishAccount } from "./publishTemplateHelpers";
 
 const MAX_WASM_SIZE = 3 * 1024 * 1024; // 3 MiB
 
@@ -157,9 +158,10 @@ function PublishTemplateDialog(props: DialogProps) {
   // Reset state when dialog opens
   useEffect(() => {
     if (props.open) {
+      const storeAccountAddress = account ? substateIdToString(account.component_address) : null;
       setFormState({
         ...INITIAL_VALUES,
-        account: account ? substateIdToString(account.component_address) : null,
+        account: resolveInitialPublishAccount(storeAccountAddress, accounts),
       });
       setEstimatedFee(null);
       setFileError(null);
@@ -170,7 +172,7 @@ function PublishTemplateDialog(props: DialogProps) {
   const processFile = useCallback((file: File) => {
     setFileError(null);
 
-    if (!file.name.endsWith(".wasm")) {
+    if (!isWasmFile(file.name)) {
       setFileError("Only .wasm files are accepted");
       return;
     }
@@ -231,6 +233,10 @@ function PublishTemplateDialog(props: DialogProps) {
     e.stopPropagation();
     setIsDragging(false);
     dragCounterRef.current = 0;
+
+    if (disabled || isEstimating) {
+      return;
+    }
 
     const files = e.dataTransfer.files;
     if (files.length > 0) {
@@ -296,7 +302,7 @@ function PublishTemplateDialog(props: DialogProps) {
 
   const buildMetadataPayload = () => {
     if (!formState.metadata) return null;
-    if (formState.metadataFileName?.endsWith(".cbor")) {
+    if (isCborMetadataFile(formState.metadataFileName)) {
       return { type: "RawCbor" as const, data: base64FromArrayBuffer(formState.metadata) };
     }
     // JSON file: parse and send as Literal
@@ -317,7 +323,10 @@ function PublishTemplateDialog(props: DialogProps) {
         dry_run: true,
         metadata: buildMetadataPayload(),
       });
-      const fee = resp.dry_run_fee!;
+      if (resp.dry_run_fee === null) {
+        throw new Error("Fee estimation did not return a fee");
+      }
+      const fee = resp.dry_run_fee;
       setEstimatedFee(fee);
       setFormState((prev) => ({ ...prev, maxFee: String(fee) }));
     } catch (e: unknown) {

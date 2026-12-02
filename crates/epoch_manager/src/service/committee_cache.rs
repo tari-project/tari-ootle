@@ -16,12 +16,13 @@ type CacheMap<TAddr> = Arc<RwLock<HashMap<(Epoch, ShardGroup), Arc<OnceCell<Arc<
 ///
 /// Concurrent first-fetches for the same key are coalesced via [`OnceCell`]:
 /// only one initializer runs; the rest await the same future and all receive
-/// the same `Arc`. After successful initialization, subsequent lookups are an
-/// atomic load on the cell — no lock acquisition.
+/// the same `Arc`. Subsequent hits take the map read lock and perform an
+/// atomic load on the cell.
 ///
-/// On error (or panic / cancellation of the initializer) the cell stays
-/// uninitialized so the next caller retries — the right behaviour for
-/// transient channel/RPC failures.
+/// On error the entry is removed unless another caller still holds the cell
+/// (preserving coalescing for concurrent waiters). A cancelled or panicked
+/// initializer leaves its uninitialized cell in the map until
+/// [`CommitteeCache::clear`].
 ///
 /// `Clone` is cheap: it clones the inner `Arc`. Hand a clone to the
 /// [`EpochManagerHandle`] and keep one in the [`EpochManagerService`].
@@ -60,9 +61,11 @@ impl<TAddr: NodeAddressable> CommitteeCache<TAddr> {
             Ok(committee) => Ok(committee.clone()),
             Err(err) => {
                 let mut map = self.inner.write().await;
-                if map.get(&key).is_some_and(|cur| {
-                    Arc::ptr_eq(cur, &cell) && !cur.initialized() && Arc::strong_count(cur) == 2
-                }) {
+                let evict = map
+                    .get(&key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &cell) && !cur.initialized() && Arc::strong_count(cur) == 2);
+                drop(cell);
+                if evict {
                     map.remove(&key);
                 }
                 Err(err)

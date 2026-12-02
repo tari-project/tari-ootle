@@ -42,10 +42,12 @@ use tari_ootle_common_types::{
 use tari_ootle_light_client::{
     DEFAULT_MAX_WALK_EPOCHS,
     LightClientError,
+    MIN_EPOCH_DURATION,
     TrustedValidatorSet,
     TrustedValidatorSetHash,
     VerifiedCommittee,
     WalkPlan,
+    gap_takes_at_least,
     plan_walk,
 };
 use tari_ootle_transaction::TransactionId;
@@ -65,10 +67,6 @@ const CHECKPOINTS_PER_REQUEST: u32 = 100;
 /// How long the latest trusted validator set judges the freshness of reads before the provider brings it up to date.
 const SYNC_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
-/// The shortest the provider allows that an epoch lasted on average when it judges whether it could have fallen behind
-/// by a claimed gap of more than [`DEFAULT_MAX_WALK_EPOCHS`]: three quarters of the 20 minute epoch of ten base layer
-/// blocks at the two minute target.
-const MIN_EPOCH_DURATION: Duration = Duration::from_secs(15 * 60);
 
 /// How long the walk must fail on every sync before the provider re-anchors in its place, whatever the gap.
 const REANCHOR_AFTER_FAILING_FOR: Duration = Duration::from_secs(24 * 60 * 60);
@@ -705,16 +703,8 @@ impl fmt::Debug for IndexerVerifier {
     }
 }
 
-fn gap_takes_at_least(trusted_epoch: Epoch, latest_checkpoint_epoch: Epoch) -> Duration {
-    let gap = latest_checkpoint_epoch
-        .as_u64()
-        .saturating_sub(trusted_epoch.as_u64())
-        .saturating_add(1);
-    MIN_EPOCH_DURATION.saturating_mul(u32::try_from(gap).unwrap_or(u32::MAX))
-}
-
-/// Merges verified shard state versions from a checkpoint without regressing any shard already
-/// recorded at a newer epoch (e.g. when shard groups overlap across a committee count change).
+/// Merges verified shard state versions from a checkpoint without regressing any shard already recorded at a newer
+/// epoch (e.g. when shard groups overlap across a committee count change).
 fn merge_checkpoint_versions(
     versions: &mut BTreeMap<Shard, CheckpointStateVersion>,
     checkpoint_epoch: Epoch,
@@ -728,9 +718,7 @@ fn merge_checkpoint_versions(
         versions
             .entry(shard)
             .and_modify(|existing| {
-                if candidate.epoch > existing.epoch ||
-                    (candidate.epoch == existing.epoch && candidate.state_version > existing.state_version)
-                {
+                if candidate.epoch > existing.epoch {
                     *existing = candidate;
                 }
             })
@@ -1719,15 +1707,6 @@ mod tests {
     }
 
     #[test]
-    fn gap_takes_at_least_saturates_at_max_epoch() {
-        assert_eq!(
-            gap_takes_at_least(Epoch(0), Epoch(u64::MAX)),
-            MIN_EPOCH_DURATION.saturating_mul(u32::MAX)
-        );
-        assert_eq!(gap_takes_at_least(Epoch(5), Epoch(5)), MIN_EPOCH_DURATION);
-    }
-
-    #[test]
     fn merge_checkpoint_versions_preserves_newer_epoch_across_overlapping_shard_groups() {
         let s1 = Shard::from_u32(1);
         let s2 = Shard::from_u32(2);
@@ -1763,7 +1742,6 @@ mod tests {
             state_version: StateVersion::new(30),
         });
 
-        // Reverse order upgrades the overlapping shards to the newer epoch.
         let mut reverse = BTreeMap::new();
         merge_checkpoint_versions(&mut reverse, Epoch(2), [
             (s1, StateVersion::new(10)),

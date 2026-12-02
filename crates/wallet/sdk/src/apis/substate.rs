@@ -627,7 +627,7 @@ where
         let Some(latest) = self.validator_set_api.latest()? else {
             return Ok(());
         };
-        if anchor_epoch.as_u64() + MAX_PROOF_AGE_EPOCHS < latest.epoch().as_u64() {
+        if anchor_epoch.as_u64().saturating_add(MAX_PROOF_AGE_EPOCHS) < latest.epoch().as_u64() {
             return Err(SubstateApiError::SubstateProofStale {
                 substate_id: substate_id.clone(),
                 anchor_epoch,

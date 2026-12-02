@@ -437,6 +437,14 @@ impl<'a, TSpec: WalletSdkSpec> StealthTransferApi<'a, TSpec> {
                 resource_address,
                 required: spend_amount,
             }),
+            (Err(StealthTransferApiError::InsufficientFunds { .. }), Candidates::Only(_))
+                if matches!(input_selection, UtxoInputSelection::PreferConfidential) =>
+            {
+                Err(StealthTransferApiError::NamedInputsShort {
+                    resource_address,
+                    required: spend_amount,
+                })
+            },
             (inputs, _) => inputs,
         }
     }
@@ -885,10 +893,12 @@ impl<'a, TSpec: WalletSdkSpec> StealthTransferApi<'a, TSpec> {
 
             // A transfer statement whose revealed remainder covers the fee replaces the separate fee
             // statement, doing in one statement what otherwise takes two. It requires the fee and the
-            // transfer resource to coincide, and the merged statement's whole verification then runs in
-            // the fee intent ahead of `pay_fee`, funded by FREE_COMPUTE_GRACE_POINTS alone.
+            // transfer resource and input selection to coincide, and the merged statement's whole
+            // verification then runs in the fee intent ahead of `pay_fee`, funded by
+            // FREE_COMPUTE_GRACE_POINTS alone.
             let merge_candidate = params.fee_params.pay_fee_with_swap.is_none() &&
                 params.resource_address == TARI_TOKEN &&
+                params.fee_params.input_selection == params.input_selection &&
                 merged_statement_fits_credit(0, num_blinded_outputs, resource_has_view_key);
 
             // On the separate-statement path the fee half must run before transfer input selection, so

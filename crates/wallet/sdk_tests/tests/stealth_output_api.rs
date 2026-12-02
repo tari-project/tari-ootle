@@ -1360,13 +1360,14 @@ async fn merged_fallback_with_prefer_revealed_locks_only_recipient_amount_for_tr
     };
 
     // Pre-fallback `PreferRevealed` for `300 + 50` locks all 300 revealed plus the 100 UTXO (`total = 400 > 350`),
-    // adding a change output (`num_outputs = 4`) and triggering the fallback. On fallback, the fee statement
-    // spends the 100 UTXO and the transfer re-selects for `300` alone from revealed vault funds.
+    // adding a change output (`num_outputs = 4`) and triggering the fallback. On fallback, the pre-fallback lock is
+    // released, the `PreferRevealed` fee statement locks `50` revealed, and the transfer re-selects for `300` using
+    // the remaining `250` revealed plus the `100` UTXO.
     let (_lock, output) = test
         .sdk()
         .stealth_transfer_api()
         .transfer(account.clone(), StealthTransferParams {
-            fee_params: TransferFeeParams::new(UtxoInputSelection::ConfidentialOnly),
+            fee_params: TransferFeeParams::new(UtxoInputSelection::PreferRevealed),
             input_selection: UtxoInputSelection::PreferRevealed,
             inputs: None,
             outputs: vec![blinded_output(), blinded_output(), blinded_output()],
@@ -1379,8 +1380,10 @@ async fn merged_fallback_with_prefer_revealed_locks_only_recipient_amount_for_tr
         .await
         .unwrap();
 
-    assert_eq!(output.transfer_inputs.revealed, Amount::from(300u64));
-    assert!(output.transfer_inputs.inputs.is_empty());
+    assert_eq!(output.fee_inputs.revealed, Amount::from(50u64));
+    assert!(output.fee_inputs.inputs.is_empty());
+    assert_eq!(output.transfer_inputs.revealed, Amount::from(250u64));
+    assert_eq!(output.transfer_inputs.inputs.len(), 1);
     let vault = test
         .sdk()
         .accounts_api()
@@ -1731,4 +1734,107 @@ async fn create_transfer_statements_selection_rejects_excess_outputs_with_change
         "expected InvalidParameter for outputs exceeding MAX_STEALTH_OUTPUTS with change, got: {err}"
     );
     lock.release();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tari_transfer_does_not_merge_when_fee_input_selection_differs() {
+    let test = Test::new();
+    let account = test
+        .sdk()
+        .accounts_api()
+        .get_account_by_address(&Test::test_account_address())
+        .unwrap();
+    test.sdk()
+        .accounts_api()
+        .update_vault_balance_and_record_change(
+            Test::test_vault_address(),
+            SubstateVersion::ZERO,
+            Amount::from(500u64),
+            Amount::zero(),
+            BalanceChangeSource::Scan,
+        )
+        .unwrap();
+    let utxo = add_owned_stealth_output(&test, &account, TARI_TOKEN, 1_000);
+
+    // Confidential transfer paid with revealed fee: must not merge into a 1,100 confidential selection.
+    let (lock, output) = test
+        .sdk()
+        .stealth_transfer_api()
+        .transfer(account.clone(), StealthTransferParams {
+            fee_params: TransferFeeParams::new(UtxoInputSelection::RevealedOnly),
+            input_selection: UtxoInputSelection::ConfidentialOnly,
+            inputs: None,
+            outputs: vec![blinded_output_to_self(&account, 1_000)],
+            badge_usage: BadgeUsage::None,
+            resource_address: TARI_TOKEN,
+            max_fee: 100,
+            max_epoch: Epoch(10),
+            is_dry_run: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(output.fee_inputs.revealed, Amount::from(100u64));
+    assert!(output.fee_inputs.inputs.is_empty());
+    assert_eq!(output.transfer_inputs.revealed, Amount::zero());
+    assert_eq!(output.transfer_inputs.inputs.len(), 1);
+    assert_eq!(output.transfer_inputs.inputs[0].commitment, utxo);
+    lock.release();
+
+    // Revealed transfer paid with confidential fee: must not merge into a 600 revealed selection.
+    let (lock, output) = test
+        .sdk()
+        .stealth_transfer_api()
+        .transfer(account.clone(), StealthTransferParams {
+            fee_params: TransferFeeParams::new(UtxoInputSelection::ConfidentialOnly),
+            input_selection: UtxoInputSelection::RevealedOnly,
+            inputs: None,
+            outputs: vec![blinded_output_to_self(&account, 500)],
+            badge_usage: BadgeUsage::None,
+            resource_address: TARI_TOKEN,
+            max_fee: 100,
+            max_epoch: Epoch(10),
+            is_dry_run: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(output.fee_inputs.revealed, Amount::zero());
+    assert_eq!(output.fee_inputs.inputs.len(), 1);
+    assert_eq!(output.fee_inputs.inputs[0].commitment, utxo);
+    assert_eq!(output.transfer_inputs.revealed, Amount::from(500u64));
+    assert!(output.transfer_inputs.inputs.is_empty());
+    lock.release();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prefer_confidential_named_inputs_short_returns_named_inputs_short() {
+    let test = Test::new();
+    let account = test
+        .sdk()
+        .accounts_api()
+        .get_account_by_address(&Test::test_account_address())
+        .unwrap();
+    let original = add_owned_stealth_output(&test, &account, TARI_TOKEN, 500);
+    add_owned_stealth_output(&test, &account, TARI_TOKEN, 1_000);
+
+    let err = test
+        .sdk()
+        .stealth_transfer_api()
+        .transfer(account.clone(), StealthTransferParams {
+            fee_params: TransferFeeParams::new(UtxoInputSelection::PreferConfidential),
+            input_selection: UtxoInputSelection::PreferConfidential,
+            inputs: Some(vec![tari_utxo(original)]),
+            outputs: vec![blinded_output_to_self(&account, 100)],
+            badge_usage: BadgeUsage::None,
+            resource_address: TARI_TOKEN,
+            max_fee: 450,
+            max_epoch: Epoch(10),
+            is_dry_run: false,
+        })
+        .await
+        .err()
+        .expect("named inputs worth less than amount + max_fee must fail");
+    assert!(
+        matches!(err, StealthTransferApiError::NamedInputsShort { required, .. } if required == Amount::from(550u64)),
+        "expected NamedInputsShort, got: {err}"
+    );
 }

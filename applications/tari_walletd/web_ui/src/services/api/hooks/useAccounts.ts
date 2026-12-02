@@ -169,13 +169,14 @@ export const useAccountsTransfer = () => {
     mutationFn: (params: TransferParams) => {
       const account = { ComponentAddress: params.account };
       const max_fee = BigInt(params.max_fee || 1);
-      const parsedAddress = decodeOotleAddress(params.destination_address);
+      const destinationAddress = params.destination_address.trim();
+      const parsedAddress = decodeOotleAddress(destinationAddress);
       if (params.resourceType === "Confidential") {
         const transferRequest: ConfidentialTransferRequest = {
           account,
           amount: params.amount,
           resource_address: params.resource_address,
-          destination_address: params.destination_address,
+          destination_address: destinationAddress,
           max_fee,
           // TODO: we only support Resource badge usage for confidential transfers for now
           proof_from_badge_resource:
@@ -215,7 +216,7 @@ export const useAccountsTransfer = () => {
           badge_usage: params.badge_usage,
           transfers: [
             {
-              destination_address: params.destination_address,
+              destination_address: destinationAddress,
               blinded_output_amount: params.output_to_revealed ? 0n : params.amount,
               revealed_output_amount: params.output_to_revealed ? params.amount : 0,
               output_memo: params.output_memo || null,

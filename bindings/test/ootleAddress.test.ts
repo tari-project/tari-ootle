@@ -3,7 +3,13 @@
 
 import { bech32m } from "bech32";
 import { describe, expect, it } from "vitest";
-import { DecodedOotleAddress, decodeOotleAddress, encodeOotleAddress, validateOotleAddress } from "../src";
+import {
+  DecodedOotleAddress,
+  decodeOotleAddress,
+  decodeOotleAddressOrNull,
+  encodeOotleAddress,
+  validateOotleAddress,
+} from "../src";
 
 describe("OotleAddress de/encoding", () => {
   function makeDecodedAddress() {
@@ -159,5 +165,20 @@ describe("OotleAddress de/encoding", () => {
       expect(() => decodeOotleAddress(oversizedAddress)).toThrow(/maximum is 128/);
       expect(validateOotleAddress(oversizedAddress)).toBe(false);
     }
+  });
+
+  it("trims leading and trailing whitespace when decoding and validating addresses", () => {
+    const sample = makeDecodedAddress();
+    sample.destinationTag = "order-42";
+    const address = encodeOotleAddress(sample);
+    const padded = `  \t${address}\n  `;
+
+    expect(validateOotleAddress(padded)).toBe(true);
+    const parsed = decodeOotleAddress(padded);
+    expect(parsed.network).toEqual(sample.network);
+    expect(parsed.accountPublicKey).toEqual(sample.accountPublicKey);
+    expect(parsed.viewOnlyKey).toEqual(sample.viewOnlyKey);
+    expect(parsed.destinationTag).toEqual(sample.destinationTag);
+    expect(decodeOotleAddressOrNull(padded)).toEqual(parsed);
   });
 });

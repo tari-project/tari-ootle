@@ -136,7 +136,7 @@ export function TransferNftDialog(props: TransferNftDialogProps) {
       max_fee: 1n,
       nfts: transferFormState.nfts,
       source_account: sourceAccount!,
-      target_account_address: transferFormState.targetAccountAddress,
+      target_account_address: transferFormState.targetAccountAddress.trim(),
       fee_payer_account: feePayerAccount!,
       resource_address: transferFormState.resourceAddress,
     };
@@ -152,7 +152,7 @@ export function TransferNftDialog(props: TransferNftDialogProps) {
     return {
       nfts: transferFormState.nfts,
       source_account: sourceAccount!,
-      target_account_address: transferFormState.targetAccountAddress,
+      target_account_address: transferFormState.targetAccountAddress.trim(),
       dry_run: false,
       max_fee: transferFormState.maxFee ? BigInt(transferFormState.maxFee) : 0n,
       fee_payer_account: feePayerAccount!,

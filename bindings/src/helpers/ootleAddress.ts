@@ -39,7 +39,7 @@ export function decodeOotleAddressOrNull(address: OotleAddress): DecodedOotleAdd
 }
 
 export function decodeOotleAddress(address: OotleAddress): DecodedOotleAddress {
-  const { prefix, words }: Decoded = bech32m.decode(address, MAX_LENGTH_LIMIT);
+  const { prefix, words }: Decoded = bech32m.decode(address.trim(), MAX_LENGTH_LIMIT);
   const data = bech32m.fromWords(words);
 
   if (data.length < KEYS_PAYLOAD_LENGTH) {

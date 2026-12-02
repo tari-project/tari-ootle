@@ -41,6 +41,7 @@ import HeadingMenu from "../../../Components/HeadingMenu";
 import StatusChip from "../../../Components/StatusChip";
 import { BoxHeading2, DataTableCell } from "../../../Components/StyledComponents";
 import { getBlocks, getFilteredBlocksCount, getIdentity } from "../../../utils/json_rpc";
+import { filterColumnNameToId, orderingColumnNameToId } from "./blockColumns";
 
 function Blocks() {
   const [blocks, setBlocks] = useState<Block[]>([]);
@@ -111,30 +112,8 @@ function Blocks() {
     };
   }, [page, rowsPerPage, ordering, orderingIndex, filter, filterIndex]);
 
-  const columnNameToId = (column: string) => {
-    switch (column) {
-      case "id":
-        return 0;
-      case "epoch":
-        return 1;
-      case "height":
-        return 2;
-      case "transactions_cnt":
-        return 4;
-      case "total_leader_fee":
-        return 5;
-      case "block_time":
-        return 6;
-      case "stored_at":
-        return 7;
-      case "proposed_by":
-        return 8;
-    }
-    return 0;
-  };
-
   const sort = (column: string, order: number) => {
-    setOrderingIndex(columnNameToId(column));
+    setOrderingIndex(orderingColumnNameToId(column));
     setOrdering(order == 1 ? "Ascending" : "Descending");
     setLastSort({ column, order });
   };
@@ -176,7 +155,7 @@ function Blocks() {
             setPage(0);
           }}
           setSearchColumn={(name) => {
-            setFilterIndex(columnNameToId(name));
+            setFilterIndex(filterColumnNameToId(name));
             setPage(0);
           }}
         />

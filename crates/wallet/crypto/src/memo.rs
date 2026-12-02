@@ -103,9 +103,18 @@ impl Memo {
     }
 
     /// Create a new `Memo::DestinationTagAndBytes` from a destination tag and message. If the combined length exceeds
-    /// the maximum allowed length, the message is truncated to fit.
+    /// the maximum allowed length, the message is truncated at a UTF-8 character boundary to fit.
+    ///
+    /// Returns `None` if the destination tag alone exceeds the maximum allowed length (i.e. it cannot fit even with
+    /// an empty message).
     pub fn new_destination_tag_and_message_truncate<P: AsRef<[u8]>>(destination_tag: P, msg: &str) -> Option<Self> {
-        Self::new_destination_tag_and_bytes_truncate(destination_tag, msg.as_bytes())
+        let tag = destination_tag.as_ref();
+        let available_len = (Self::MAX_BYTES_LENGTH - 1).checked_sub(tag.len())?; // -1 for length prefix byte
+        let mut end = msg.len().min(available_len);
+        while !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self::new_destination_tag_and_bytes(destination_tag, &msg[..end])
     }
 
     /// Create a new `Memo::DestinationTagAndBytes` from a destination tag and bytes. If the combined length exceeds
@@ -633,5 +642,19 @@ mod tests {
         // DestinationTag length (10) exceeds actual data length (5)
         let encoded = [vec![MemoTag::DestinationTagAndBytes as u8, 10u8], vec![1u8; 5]].concat();
         let _err = Memo::decode_from(&mut encoded.as_slice()).unwrap_err();
+    }
+
+    #[test]
+    fn it_truncates_destination_tag_and_message_on_utf8_char_boundary() {
+        let tag = [1u8, 2u8];
+        // MAX_BYTES_LENGTH (253) - 1 (tag len prefix) - 2 (tag) = 250 bytes available for message.
+        let available = Memo::MAX_BYTES_LENGTH - 1 - tag.len();
+        for ch in ['é', '€', '🦀'] {
+            let prefix = "a".repeat(available - 1);
+            let msg = format!("{prefix}{ch}tail");
+            let memo = Memo::new_destination_tag_and_message_truncate(tag, &msg).unwrap();
+            assert_eq!(memo.as_utf8_str(), Some(prefix.as_str()));
+            assert_eq!(memo.as_destination_tag_and_message(), Some((tag.as_slice(), prefix.as_str())));
+        }
     }
 }

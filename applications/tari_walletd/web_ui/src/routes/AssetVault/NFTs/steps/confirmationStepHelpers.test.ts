@@ -1,13 +1,19 @@
 //  Copyright 2026 The Tari Project
 //  SPDX-License-Identifier: BSD-3-Clause
 
-import type { NonFungibleToken } from "@tari-project/ootle-ts-bindings";
+import type { NonFungibleToken, ResourceAddress } from "@tari-project/ootle-ts-bindings";
 import { describe, expect, it } from "vitest";
 import { findSelectedNft, parseMaxFeeAmount } from "./confirmationStepHelpers";
 
-function makeNft(nft_id: NonFungibleToken["nft_id"]): NonFungibleToken {
+const RESOURCE_A = "resource_0000000000000000000000000000000000000000000000000000000000000001" as ResourceAddress;
+const RESOURCE_B = "resource_0000000000000000000000000000000000000000000000000000000000000002" as ResourceAddress;
+
+function makeNft(
+  nft_id: NonFungibleToken["nft_id"],
+  resourceAddress: ResourceAddress = RESOURCE_A,
+): NonFungibleToken {
   return {
-    resource_address: "resource_0000000000000000000000000000000000000000000000000000000000000000",
+    resource_address: resourceAddress,
     vault_id: "vault_0000000000000000000000000000000000000000000000000000000000000000",
     nft_id,
     data: { Null: null },
@@ -50,6 +56,13 @@ describe("confirmationStepHelpers", () => {
     it("returns undefined when preSelectedNftId or availableNfts is missing", () => {
       expect(findSelectedNft(undefined, { Uint32: 1 })).toBeUndefined();
       expect(findSelectedNft([makeNft({ Uint32: 1 })], undefined)).toBeUndefined();
+    });
+
+    it("scopes lookup by resourceAddress when multiple collections share an NFT ID", () => {
+      const nftA = makeNft({ Uint32: 1 }, RESOURCE_A);
+      const nftB = makeNft({ Uint32: 1 }, RESOURCE_B);
+      expect(findSelectedNft([nftA, nftB], { Uint32: 1 }, RESOURCE_B)).toBe(nftB);
+      expect(findSelectedNft([nftA, nftB], { Uint32: 1 }, RESOURCE_A)).toBe(nftA);
     });
   });
 });

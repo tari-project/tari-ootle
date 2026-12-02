@@ -69,12 +69,26 @@ async fn handler(uri: Uri) -> impl IntoResponse {
 const HASHED_ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const REVALIDATE_CACHE_CONTROL: &str = "no-cache";
 
-/// The file at `path` in `dir`, or `dir`'s index.html for any other path so the SPA router can resolve it.
+/// The file at `path` in `dir`, `dir`'s index.html for any other path so the SPA router can resolve it, or `503` when
+/// `dir` holds no index.html (a build without the Web UI).
 fn serve_file(dir: &'static Dir<'static>, path: &str) -> Response<Body> {
     let path = path.strip_prefix('/').unwrap_or(path);
     let (file, path) = match dir.get_file(path) {
         Some(file) => (file, path),
-        None => (dir.get_file("index.html").unwrap(), "index.html"),
+        None => match dir.get_file("index.html") {
+            Some(file) => (file, "index.html"),
+            None => {
+                return Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .header(CACHE_CONTROL, REVALIDATE_CACHE_CONTROL)
+                    .body(Body::from(
+                        "The Web UI was not built into this binary. The REST API is still available. \
+                         To include the Web UI, install pnpm and run a release build.",
+                    ))
+                    .unwrap();
+            },
+        },
     };
     let content_type = mime_guess::from_path(path).first_raw().unwrap_or("text/html");
     let cache_control = if path.starts_with("assets/") {
@@ -136,5 +150,16 @@ mod tests {
         let response = serve_file(&DIR, "/index.html");
 
         assert_eq!(response.headers()[CACHE_CONTROL], REVALIDATE_CACHE_CONTROL);
+    }
+
+    #[tokio::test]
+    async fn missing_index_returns_service_unavailable_without_panicking() {
+        static EMPTY_DIR: Dir<'static> = Dir::new("", &[]);
+
+        for path in ["/", "/substates/component_00"] {
+            let response = serve_file(&EMPTY_DIR, path);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[CACHE_CONTROL], REVALIDATE_CACHE_CONTROL);
+        }
     }
 }

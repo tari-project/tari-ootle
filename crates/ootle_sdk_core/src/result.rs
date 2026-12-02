@@ -3,8 +3,9 @@
 
 //! Full finalized-result parsing (the inverse of the build path).
 //!
-//! A host hands the core the raw **indexer** finalized-result JSON — exactly what
-//! `GET /transactions/{id}/result` returns (`IndexerTransactionFinalizedResult`) — and the core parses
+//! A host hands the core the raw **indexer** finalized-result JSON — either the
+//! `GetTransactionResultResponse { result, receipt }` envelope returned by `GET /transactions/{id}/result`
+//! or the bare `IndexerTransactionFinalizedResult` enum — and the core parses
 //! it into the typed, u64-safe boundary records in [`crate::types::result`]: a [`SubmitResult`]
 //! outcome with the canonical [`RejectReason`] (incl. the canonical [`AbortReason`] sub-code), plus the
 //! fee receipt, diff summary, events, and logs. The accept/reject mapping is
@@ -30,9 +31,11 @@
 //! A **dry run** (the indexer `POST /transactions/dry-run`, response
 //! `SubmitTransactionDryRunResponse { transaction_id, result }`, `result` the base64 CBOR `ExecuteResult`) executes
 //! the transaction without committing and meters the fee. Its wire shape is a different object — an
-//! unwrapped `ExecuteResult` under a `result` key rather than the `Finalized`/`Rejected`/`Pending`
-//! enum envelope — so [`parse_finalized_result`] shape-dispatches: a top-level `result` key routes to
-//! [`parse_dry_run_result`], which fills the additive `estimated_fee` (the engine's
+//! unwrapped base64 CBOR `ExecuteResult` string under a `result` key rather than `"Pending"` or an
+//! object (`Finalized`/`Rejected`) — so [`parse_finalized_result`] shape-dispatches on the top-level
+//! `result` value: an object or `"Pending"` unwraps a `GetTransactionResultResponse` envelope (ignoring
+//! `receipt`), while any other `result` value routes to [`parse_dry_run_result`], which fills the
+//! additive `estimated_fee` (the engine's
 //! [`tari_engine_types::fees::FeeReceipt::required_fees`]). A committed result never sets
 //! `estimated_fee`; it exposes the realized `fee_receipt` instead.
 
@@ -91,6 +94,13 @@ enum WireFinalizedResult {
 
 /// Parses a raw **indexer** finalized-result JSON into the typed boundary [`FinalizedResult`].
 ///
+/// Accepts three wire shapes:
+/// - The bare `IndexerTransactionFinalizedResult` enum (`"Pending"`, `{"Finalized": ...}`, `{"Rejected": ...}`).
+/// - The `GetTransactionResultResponse { result, receipt }` envelope from `GET /transactions/{id}/result`; any
+///   `receipt` field is ignored.
+/// - The `SubmitTransactionDryRunResponse { transaction_id, result }` envelope from `POST /transactions/dry-run`,
+///   routed to [`parse_dry_run_result`] when `result` is neither an object nor `"Pending"`.
+///
 /// - `Pending` ⇒ a clean pending result: `submit.outcome == None`, nested fields empty.
 /// - `Finalized` ⇒ maps `finalize.result` via the `tx_watcher` arms and fills fee/diff/events/logs/epoch. If
 ///   `execution_result` is absent on an abort, the outcome is a `Reject` built from `final_decision` and
@@ -99,21 +109,16 @@ enum WireFinalizedResult {
 ///
 /// A deserialize failure is an [`OotleSdkError::Parse`].
 pub fn parse_finalized_result(raw: &str) -> Result<FinalizedResult, OotleSdkError> {
-    // Both `GET /transactions/{id}/result` (`GetTransactionResultResponse { result, receipt }`) and
-    // `POST /transactions/dry-run` (`SubmitTransactionDryRunResponse { transaction_id, result }`) carry a
-    // top-level `result` key: dry-run holds a base64 CBOR `Encoded<ExecuteResult>` string, whereas the
-    // finalized-result envelope holds `"Pending"`, `{"Finalized": ...}`, or `{"Rejected": ...}`.
+    // Both `GetTransactionResultResponse { result, receipt }` and `SubmitTransactionDryRunResponse {
+    // transaction_id, result }` carry a top-level `result` key: dry-run holds a base64 CBOR string,
+    // whereas the finalized-result envelope holds `"Pending"`, `{"Finalized": ...}`, or `{"Rejected": ...}`.
     let mut value: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| OotleSdkError::Parse(format!("indexer finalized-result JSON: {e}")))?;
-    if let Some(inner) = value.get("result") {
-        if inner.is_object() || inner.as_str() == Some("Pending") {
-            value = value
-                .as_object_mut()
-                .and_then(|map| map.remove("result"))
-                .expect("result key present");
-        } else {
+    if let Some(inner) = value.get_mut("result") {
+        if !(inner.is_object() || inner.as_str() == Some("Pending")) {
             return parse_dry_run_result_value(value);
         }
+        value = inner.take();
     }
 
     let wire: WireFinalizedResult = serde_json::from_value(value)

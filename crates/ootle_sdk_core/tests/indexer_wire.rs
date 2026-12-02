@@ -15,7 +15,12 @@ use tari_engine_types::{
     substate::{SubstateDiff, SubstateValue},
     vault::Vault,
 };
-use tari_indexer_client::types::{GetSubstateResponse, IndexerTransactionFinalizedResult, SubstateState};
+use tari_indexer_client::types::{
+    GetSubstateResponse,
+    GetTransactionResultResponse,
+    IndexerTransactionFinalizedResult,
+    SubstateState,
+};
 use tari_ootle_common_types::SubstateVersion;
 use tari_template_lib_types::{Hash32, constants::TARI_TOKEN};
 
@@ -46,6 +51,49 @@ fn a_finalized_result_as_the_indexer_serves_it_parses() {
     let parsed = parse_finalized_result(&served).unwrap();
 
     assert!(matches!(parsed.submit.outcome, Some(TransactionOutcome::Commit)));
+}
+
+#[test]
+fn a_get_transaction_result_response_as_the_indexer_serves_it_parses() {
+    let execute_result = ExecuteResult {
+        finalize: FinalizeResult::new(
+            Hash32::from_array([9; 32]),
+            vec![],
+            vec![],
+            TransactionResult::Accept(SubstateDiff::new()),
+            FeeReceipt::default(),
+        ),
+        execution_time: Duration::from_secs(1),
+        execute_epoch: None,
+        wasm_execution_points: 0,
+        native_execution_points: 0,
+    };
+    let served = serde_json::to_string(&GetTransactionResultResponse {
+        result: IndexerTransactionFinalizedResult::Finalized {
+            final_decision: Decision::Commit,
+            execution_result: Some(Encoded::encode(&execute_result).unwrap()),
+            execution_time: Duration::from_secs(1),
+            finalized_time: time::PrimitiveDateTime::MIN,
+            abort_details: None,
+        },
+        receipt: None,
+    })
+    .unwrap();
+
+    let parsed = parse_finalized_result(&served).unwrap();
+
+    assert!(matches!(parsed.submit.outcome, Some(TransactionOutcome::Commit)));
+    assert_eq!(parsed.estimated_fee, None);
+
+    let pending = serde_json::to_string(&GetTransactionResultResponse {
+        result: IndexerTransactionFinalizedResult::Pending,
+        receipt: None,
+    })
+    .unwrap();
+
+    let parsed_pending = parse_finalized_result(&pending).unwrap();
+    assert_eq!(parsed_pending.submit.outcome, None);
+    assert_eq!(parsed_pending.estimated_fee, None);
 }
 
 #[test]

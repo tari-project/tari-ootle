@@ -129,12 +129,7 @@ impl AutoClaimBurnService {
             self.burn_proof_dir.display()
         );
 
-        if let Err(e) = tokio::fs::create_dir_all(&self.burn_proof_dir).await {
-            warn!(target: LOG_TARGET, "Failed to create burn proof directory: {}", e);
-        }
-        if let Ok(canonical) = tokio::fs::canonicalize(&self.burn_proof_dir).await {
-            self.burn_proof_dir = canonical;
-        }
+        self.prepare_burn_proof_dir().await;
 
         // Start the watcher BEFORE scanning so files that arrive during the scan are not missed.
         let (event_tx, mut event_rx) = mpsc::channel::<notify::Result<notify::Event>>(100);
@@ -234,6 +229,27 @@ impl AutoClaimBurnService {
         }
     }
 
+    async fn prepare_burn_proof_dir(&mut self) {
+        if let Err(e) = tokio::fs::create_dir_all(&self.burn_proof_dir).await {
+            warn!(target: LOG_TARGET, "Failed to create burn proof directory: {}", e);
+        }
+        // Event paths from notify are absolute and, on macOS, symlink-resolved; the filter in
+        // on_fs_event compares against this canonical form.
+        match tokio::fs::canonicalize(&self.burn_proof_dir).await {
+            Ok(canonical) => {
+                self.burn_proof_dir = canonical;
+            },
+            Err(e) => {
+                warn!(
+                    target: LOG_TARGET,
+                    "Failed to canonicalize burn proof directory {}: {}",
+                    self.burn_proof_dir.display(),
+                    e
+                );
+            },
+        }
+    }
+
     async fn on_fs_event(&mut self, res: notify::Result<notify::Event>) {
         let event = match res {
             Ok(e) => e,
@@ -259,7 +275,7 @@ impl AutoClaimBurnService {
 
         for path in &event.paths {
             // Ignore anything outside the root of the burn_proof_dir (e.g. claimed/ or pending/)
-            if !is_direct_child_of(path, &self.burn_proof_dir) {
+            if path.parent() != Some(self.burn_proof_dir.as_path()) {
                 continue;
             }
             if path.extension().is_none_or(|ext| ext != "json") {
@@ -829,19 +845,6 @@ impl From<ClaimBurnError> for ClaimError {
     }
 }
 
-fn is_direct_child_of(path: &std::path::Path, dir: &std::path::Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    if parent == dir {
-        return true;
-    }
-    match (std::fs::canonicalize(parent), std::fs::canonicalize(dir)) {
-        (Ok(canonical_parent), Ok(canonical_dir)) => canonical_parent == canonical_dir,
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use tari_ootle_light_client::test_fixtures::ValidatorSetFixture;
@@ -1033,7 +1036,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_fs_event_matches_canonicalized_event_paths_against_non_canonical_dir() {
+    async fn on_fs_event_matches_canonicalized_event_paths_after_preparing_non_canonical_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let proofs_dir = tmp.path().join("proofs");
         let claimed_dir = proofs_dir.join("claimed");
@@ -1045,8 +1048,6 @@ mod tests {
         let claimed_path = canonical_dir.join("claimed").join("other.json");
 
         assert_ne!(proof_path.parent(), Some(non_canonical_dir.as_path()));
-        assert!(is_direct_child_of(&proof_path, &non_canonical_dir));
-        assert!(!is_direct_child_of(&claimed_path, &non_canonical_dir));
 
         let indexer = FakeIndexer::spawn().await;
         let daemon = TestDaemon::start_with_indexer(&indexer, IndexerTrust::Trust).await;
@@ -1059,6 +1060,7 @@ mod tests {
             context.notifier(),
             context.shutdown_signal().clone(),
         );
+        service.prepare_burn_proof_dir().await;
 
         service
             .on_fs_event(Ok(notify::Event {

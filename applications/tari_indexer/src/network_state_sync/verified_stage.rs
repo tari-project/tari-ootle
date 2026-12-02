@@ -215,6 +215,20 @@ impl<P: Clone> VerifiedStage<P> {
     pub fn highest_leaf(&self, shard: Shard) -> Option<StateVersion> {
         self.shards.get(&shard)?.highest_leaf
     }
+
+    /// The head version of `shard` if versions are staged above its last verified version and above every verified leaf
+    /// seen for it.
+    pub fn uncovered_head(&self, shard: Shard) -> Option<StateVersion> {
+        let stage = self.shards.get(&shard)?;
+        let head = version_of(stage.head)?;
+        (Some(head) > version_of(stage.verified) && stage.highest_leaf.is_none_or(|leaf| leaf < head)).then_some(head)
+    }
+
+    /// Checks waiting leaves of `shard` that the stream has already reached, stopping at the first promotion or
+    /// mismatch so each promotion can be persisted before later leaves are checked.
+    pub fn check_waiting(&mut self, shard: Shard) -> Option<Verdict<P>> {
+        self.shards.get_mut(&shard)?.check_waiting()
+    }
 }
 
 /// Whether `version` is the one after `head`, the last version staged or verified. A shard's history starts at v0, so
@@ -316,8 +330,9 @@ impl<P: Clone> ShardStage<P> {
         Verdict::Promote(leaf.state_version)
     }
 
-    /// Checks the leaves the stream has reached, lowest first, returning the verdict of the last one, or of the
-    /// first that mismatches. A mismatch rewinds the head, so the leaves above it wait again.
+    /// Checks the leaves the stream has reached, lowest first, stopping at the first promotion or mismatch so the
+    /// caller can persist each promotion before checking later leaves. A mismatch rewinds the head, so the leaves
+    /// above it wait again.
     fn check_waiting(&mut self) -> Option<Verdict<P>> {
         let mut verdict = None;
         while let Some(entry) = self.waiting.first_entry() &&
@@ -325,7 +340,7 @@ impl<P: Clone> ShardStage<P> {
         {
             let leaf = entry.remove();
             match self.check(leaf) {
-                mismatch @ Verdict::Mismatch { .. } => return Some(mismatch),
+                checked @ (Verdict::Promote(_) | Verdict::Mismatch { .. }) => return Some(checked),
                 Verdict::Stale => {},
                 checked => verdict = Some(checked),
             }
@@ -831,5 +846,62 @@ mod tests {
         });
         let change = streamed_tree_change(Network::LocalNet, EPOCH, &update).unwrap();
         assert!(matches!(change, SubstateTreeChange::Down { id: down } if down == id));
+    }
+
+    #[test]
+    fn uncovered_head_tracks_staged_versions_above_verified_and_leaves() {
+        let history = History::new(4);
+        let mut stage = VerifiedStage::default();
+        let verified = Some(AccumulatedVersion {
+            version: v(1),
+            acc: history.accs[1],
+        });
+
+        assert_eq!(stage.uncovered_head(shard()), None);
+        stage.restore(shard(), verified, staged(&history, 2..=3)).unwrap();
+        assert_eq!(stage.uncovered_head(shard()), Some(v(3)));
+
+        // A leaf below the staged head still leaves the head uncovered.
+        assert_eq!(stage.on_leaf(history.leaf(2)), Verdict::Promote(v(2)));
+        assert_eq!(stage.uncovered_head(shard()), Some(v(3)));
+
+        // A leaf reaching the staged head covers it.
+        assert_eq!(stage.on_leaf(history.leaf(3)), Verdict::Promote(v(3)));
+        assert_eq!(stage.uncovered_head(shard()), None);
+    }
+
+    #[test]
+    fn a_restored_shard_promotes_matching_waiting_leaf_before_reporting_a_later_mismatch() {
+        let history = History::new(5);
+        let mut stage = VerifiedStage::default();
+        assert_eq!(stage.on_leaf(history.leaf(2)), Verdict::Wait);
+        assert_eq!(stage.on_leaf(history.leaf(5)), Verdict::Wait);
+
+        let mut versions = staged(&history, 0..=2);
+        for item in &mut versions {
+            item.streamed_by = 1;
+        }
+        let mut tampered = staged(&history, 3..=5);
+        for item in &mut tampered {
+            item.streamed_by = 2;
+        }
+        tampered[1].acc = TransitionAccumulator::zero();
+        tampered[2].acc = TransitionAccumulator::zero();
+        versions.extend(tampered);
+
+        // First verdict is Promote(v2), not Mismatch(v5), leaving v5 waiting for the follow-up check.
+        assert_eq!(stage.restore(shard(), None, versions).unwrap(), Some(Verdict::Promote(v(2))));
+        assert_eq!(stage.verified_version(shard()), Some(v(2)));
+
+        // Checking waiting leaves after persisting v2 reports the mismatch at v5 attributed to peer 2.
+        assert!(matches!(
+            stage.check_waiting(shard()),
+            Some(Verdict::Mismatch {
+                version,
+                streamed_by: 2,
+                ..
+            }) if version == v(5)
+        ));
+        assert_eq!(stage.verified_version(shard()), Some(v(2)));
     }
 }

@@ -1130,16 +1130,28 @@ impl NetworkWideStateSync {
         progress: &SharedSyncProgress,
         cancel: &CancellationToken,
     ) -> Result<Option<RoundEnd>, NetworkStateSyncError> {
+        if new_shards.is_empty() {
+            return Ok(None);
+        }
         let checkpoint = self.pinned_checkpoint(shard_group, current_epoch).await?;
-        if !new_shards.is_empty() {
-            match &checkpoint {
-                Some(checkpoint) => {
-                    info!(target: LOG_TARGET, "🌍️ Taking snapshots of {} new shards of shard group {shard_group} at the checkpoint of {}", new_shards.len(), checkpoint.epoch());
-                },
-                None => {
-                    info!(target: LOG_TARGET, "🌍️ Taking snapshots of {} new shards of shard group {shard_group} at probed tip leaves: no checkpoint of the {SNAPSHOT_CHECKPOINT_EPOCHS} epochs before {current_epoch} is stored", new_shards.len());
-                },
-            }
+        match &checkpoint {
+            Some(checkpoint) => {
+                info!(
+                    target: LOG_TARGET,
+                    "🌍️ Taking snapshots of {} new shards of shard group {shard_group} at the checkpoint of {}",
+                    new_shards.len(),
+                    checkpoint.epoch()
+                );
+            },
+            None => {
+                info!(
+                    target: LOG_TARGET,
+                    "🌍️ Taking snapshots of {} new shards of shard group {shard_group} at probed tip leaves: \
+                     no verified checkpoint of the {SNAPSHOT_CHECKPOINT_EPOCHS} epochs before {current_epoch} \
+                     is stored",
+                    new_shards.len()
+                );
+            },
         }
         for shard in new_shards {
             if let Some((proved, epoch)) = checkpoint
@@ -1188,8 +1200,8 @@ impl NetworkWideStateSync {
         Ok(None)
     }
 
-    /// The latest checkpoint of `shard_group` stored, if it ends one of the last [`SNAPSHOT_CHECKPOINT_EPOCHS`] epochs
-    /// before `current_epoch`.
+    /// The latest quorum-signed checkpoint of `shard_group` stored, if it ends one of the last
+    /// [`SNAPSHOT_CHECKPOINT_EPOCHS`] epochs before `current_epoch`.
     async fn pinned_checkpoint(
         &self,
         shard_group: ShardGroup,
@@ -1202,7 +1214,7 @@ impl NetworkWideStateSync {
         else {
             return Ok(None);
         };
-        Ok(is_snapshot_checkpoint(&checkpoint, shard_group, current_epoch).then_some(checkpoint))
+        verified_snapshot_checkpoint(self.network, &self.epoch_manager, checkpoint, shard_group, current_epoch).await
     }
 
     /// Takes a snapshot of new shard `proved.leaf.shard` from `session` at `proved`, a leaf of `epoch`, and promotes
@@ -1547,6 +1559,11 @@ impl NetworkWideStateSync {
                     self.record_leaf_check("promote");
                     self.promote(shard, version, progress).await?;
                     promoted = Some(version);
+                    if let Some(next) = self.verified_stage().check_waiting(shard) {
+                        verdict = next;
+                        checked_on = "a waiting verified leaf".to_string();
+                        continue;
+                    }
                     match self.check_stored_leaves(shard, progress).await? {
                         Some(next) => {
                             verdict = next;
@@ -1611,7 +1628,7 @@ impl NetworkWideStateSync {
                 transition_acc: leaf.transition_acc,
             });
             match verdict {
-                mismatch @ Verdict::Mismatch { .. } => return Ok(Some(mismatch)),
+                verdict @ (Verdict::Promote(_) | Verdict::Mismatch { .. }) => return Ok(Some(verdict)),
                 Verdict::Wait | Verdict::Stale => {},
                 verdict => checked = Some(verdict),
             }
@@ -1792,6 +1809,7 @@ impl NetworkWideStateSync {
     ) -> Result<StreamEnd, NetworkStateSyncError> {
         let value_filters = stream_value_filters();
         let mut order = StreamOrder::new(&cursors);
+        let cursor_shards: Vec<Shard> = cursors.iter().map(|c| Shard::from(c.shard)).collect();
         let peer = *session.peer_address();
 
         info!(
@@ -1825,6 +1843,7 @@ impl NetworkWideStateSync {
         let mut keepalives_open = true;
         let mut level = HashMap::<Shard, StateVersion>::new();
         let mut checks = StreamChecks::default();
+        checks.seed_uncovered(&self.verified_stage(), cursor_shards, time::Instant::now());
         let mut check_interval = time::interval(VERIFICATION_CHECK_INTERVAL);
         check_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         check_interval.reset();
@@ -1910,13 +1929,22 @@ impl NetworkWideStateSync {
                     let (level_at, burst) = order
                         .accept_marker(shard, synced_to)
                         .map_err(|details| NetworkStateSyncError::InvalidStateUpdate { details })?;
-                    // The completion marker is the only point at which this shard is known to be
-                    // level with the committee, which is what the substate cache needs: mid-stream
-                    // the indexer holds every transition up to some version while the chain is
-                    // arbitrarily far ahead of it. Confirmed even when the watermark did not move -
-                    // a quiet shard is still one this indexer is keeping up with.
-                    level.insert(shard, level_at);
-                    self.confirm_level(shard, level_at);
+                    if let Some(verified) = self.verified_stage().verified_version(shard) &&
+                        synced_to < verified
+                    {
+                        return Err(NetworkStateSyncError::InvalidStateUpdate {
+                            details: format!(
+                                "Peer {peer} reported shard {shard} synced to v{synced_to}, behind verified v{verified}"
+                            ),
+                        });
+                    }
+                    // The completion marker confirms the shard level with the committee only when the
+                    // peer's tip matches the last version delivered: a lagging peer or a shard with
+                    // unverified staged versions ahead of the peer's tip must not open the cache.
+                    if let Some(level_at) = level_at {
+                        level.insert(shard, level_at);
+                        self.confirm_level(shard, level_at);
+                    }
                     if burst {
                         leaves.burst.notify_one();
                     }
@@ -2108,14 +2136,18 @@ impl NetworkWideStateSync {
         }
         if let Some((shard, version)) = checks.overdue(now) {
             self.record_leaf_check("unverified");
-            let (rewound_to, _) = self.discard_staged(shard, progress).await?;
+            let (rewound_to, mut blamed) = self.discard_staged(shard, progress).await?;
+            if blamed.is_empty() {
+                blamed.push(*peer);
+            }
             return Err(NetworkStateSyncError::UnverifiedHistory {
                 details: format!(
-                    "Peer {peer} staged v{version} of shard {shard}, which no verified leaf has reached in \
+                    "Peer(s) {} staged v{version} of shard {shard}, which no verified leaf has reached in \
                      {VERIFICATION_GRACE:?}. Discarded every version staged {}",
+                    display_peers(&blamed),
                     after(rewound_to)
                 ),
-                blamed: vec![*peer],
+                blamed,
                 diverged_from: None,
             });
         }
@@ -2429,9 +2461,10 @@ impl StreamOrder {
         Ok(())
     }
 
-    /// Accepts a completion marker, returning the version the shard is now level with the committee
-    /// at - the last version delivered for it - and whether any was delivered since its last marker.
-    fn accept_marker(&mut self, shard: Shard, synced_to: StateVersion) -> Result<(StateVersion, bool), String> {
+    /// Accepts a completion marker, returning `Some(delivered_version)` when the peer reached the
+    /// last version delivered for `shard` (or `None` when `synced_to < delivered_version`), and
+    /// whether any version was delivered since its last marker.
+    fn accept_marker(&mut self, shard: Shard, synced_to: StateVersion) -> Result<(Option<StateVersion>, bool), String> {
         let Some(delivered_version) = self.delivered_versions.get(&shard).copied() else {
             return Err(format!("Received completion marker for unrequested shard {shard}"));
         };
@@ -2452,7 +2485,8 @@ impl StreamOrder {
                  v{delivered_version}"
             ));
         }
-        Ok((delivered_version, self.bursting.remove(&shard)))
+        let level_at = (synced_to == delivered_version).then_some(delivered_version);
+        Ok((level_at, self.bursting.remove(&shard)))
     }
 }
 
@@ -2470,6 +2504,21 @@ struct StreamChecks {
 }
 
 impl StreamChecks {
+    /// Seeds `uncovered` for shards that already hold staged versions above both their verified version and every
+    /// verified leaf seen before this stream began.
+    fn seed_uncovered<P: Clone>(
+        &mut self,
+        stage: &VerifiedStage<P>,
+        shards: impl IntoIterator<Item = Shard>,
+        now: time::Instant,
+    ) {
+        for shard in shards {
+            if let Some(head) = stage.uncovered_head(shard) {
+                self.stage(shard, head, 0, now);
+            }
+        }
+    }
+
     /// Records `version` of `shard`, staged at `now` with `bytes` encoded and above every verified leaf of the shard.
     fn stage(&mut self, shard: Shard, version: StateVersion, bytes: usize, now: time::Instant) {
         self.uncovered
@@ -2731,6 +2780,37 @@ async fn verify_checkpoint<TEpochManager: EpochManagerReader>(
     let local = epoch_manager.get_validator_set_hash(next_epoch).await?;
     check_validator_set(next_epoch, local, committed)?;
     Ok(CheckpointCheck::QuorumSigned)
+}
+
+/// Returns `checkpoint` if it may anchor a snapshot of `shard_group` in `current_epoch` and a quorum of its
+/// committee signed it. A checkpoint checked for form only carries shard roots its sender chose and cannot anchor
+/// a snapshot.
+async fn verified_snapshot_checkpoint<TEpochManager: EpochManagerReader>(
+    network: Network,
+    epoch_manager: &TEpochManager,
+    checkpoint: EpochCheckpoint,
+    shard_group: ShardGroup,
+    current_epoch: Epoch,
+) -> Result<Option<EpochCheckpoint>, NetworkStateSyncError> {
+    if !is_snapshot_checkpoint(&checkpoint, shard_group, current_epoch) {
+        return Ok(None);
+    }
+    let Some(prev_epoch) = current_epoch.checked_sub(Epoch(1)) else {
+        return Ok(None);
+    };
+    match verify_checkpoint(network, epoch_manager, &checkpoint, shard_group, prev_epoch).await {
+        Ok(CheckpointCheck::QuorumSigned) => Ok(Some(checkpoint)),
+        Ok(CheckpointCheck::FormOnly) => Ok(None),
+        Err(err) if err.is_peer_fault() => {
+            warn!(
+                target: LOG_TARGET,
+                "⚠️ Ignoring stored checkpoint of {} as snapshot anchor for {shard_group}: {err}",
+                checkpoint.epoch()
+            );
+            Ok(None)
+        },
+        Err(err) => Err(err),
+    }
 }
 
 fn check_validator_set(
@@ -4308,10 +4388,10 @@ mod tests {
             o.accept_batch(S1, v(0), false, 0, 0).unwrap();
             assert!(o.accept_batch(S1, v(1), false, 0, 0).is_err());
             o.accept_batch(S1, v(1), false, 1, 0).unwrap();
-            assert_eq!(o.accept_marker(S1, v(1)).unwrap(), (v(1), true));
+            assert_eq!(o.accept_marker(S1, v(1)).unwrap(), (Some(v(1)), true));
 
             o.accept_batch(S2, v(0), false, 2, 0).unwrap();
-            assert_eq!(o.accept_marker(S2, v(0)).unwrap(), (v(0), true));
+            assert_eq!(o.accept_marker(S2, v(0)).unwrap(), (Some(v(0)), true));
             assert!(o.accept_batch(S2, v(0), false, 0, 0).is_err());
         }
 
@@ -4320,9 +4400,9 @@ mod tests {
             let mut o = order(&[(1, 1), (2, 5)]);
             o.accept_batch(S1, v(1), false, 1, 0).unwrap();
             o.accept_batch(S1, v(2), false, 1, 0).unwrap();
-            assert_eq!(o.accept_marker(S1, v(2)).unwrap(), (v(2), true));
+            assert_eq!(o.accept_marker(S1, v(2)).unwrap(), (Some(v(2)), true));
             o.accept_batch(S2, v(5), false, 1, 0).unwrap();
-            assert_eq!(o.accept_marker(S2, v(5)).unwrap(), (v(5), true));
+            assert_eq!(o.accept_marker(S2, v(5)).unwrap(), (Some(v(5)), true));
         }
 
         #[test]
@@ -4331,7 +4411,7 @@ mod tests {
             o.accept_batch(S1, v(3), true, 1, 0).unwrap();
             o.accept_batch(S1, v(3), true, 1, 0).unwrap();
             o.accept_batch(S1, v(3), false, 1, 0).unwrap();
-            assert_eq!(o.accept_marker(S1, v(3)).unwrap(), (v(3), true));
+            assert_eq!(o.accept_marker(S1, v(3)).unwrap(), (Some(v(3)), true));
         }
 
         #[test]
@@ -4367,19 +4447,27 @@ mod tests {
             assert!(o.accept_marker(S1, v(101)).is_err());
             o.accept_batch(S1, v(101), false, 1, 0).unwrap();
             assert!(o.accept_marker(S1, v(102)).is_err());
-            assert_eq!(o.accept_marker(S1, v(101)).unwrap(), (v(101), true));
+            assert_eq!(o.accept_marker(S1, v(101)).unwrap(), (Some(v(101)), true));
+        }
+
+        #[test]
+        fn it_does_not_claim_level_when_marker_is_behind_the_cursor() {
+            let mut o = order(&[(1, 101)]);
+            assert_eq!(o.accept_marker(S1, v(50)).unwrap(), (None, false));
+            assert_eq!(o.accept_marker(S1, v(100)).unwrap(), (Some(v(100)), false));
+            assert!(o.accept_marker(S1, v(101)).is_err());
         }
 
         #[test]
         fn it_accepts_a_shard_streamed_again_after_its_marker() {
             let mut o = order(&[(1, 2), (2, 1)]);
             o.accept_batch(S1, v(2), false, 1, 0).unwrap();
-            assert_eq!(o.accept_marker(S1, v(2)).unwrap(), (v(2), true));
-            assert_eq!(o.accept_marker(S2, v(0)).unwrap(), (v(0), false));
+            assert_eq!(o.accept_marker(S1, v(2)).unwrap(), (Some(v(2)), true));
+            assert_eq!(o.accept_marker(S2, v(0)).unwrap(), (Some(v(0)), false));
             o.accept_batch(S1, v(3), false, 1, 0).unwrap();
-            assert_eq!(o.accept_marker(S1, v(3)).unwrap(), (v(3), true));
+            assert_eq!(o.accept_marker(S1, v(3)).unwrap(), (Some(v(3)), true));
             // A forced marker on an epoch change closes off nothing new.
-            assert_eq!(o.accept_marker(S1, v(3)).unwrap(), (v(3), false));
+            assert_eq!(o.accept_marker(S1, v(3)).unwrap(), (Some(v(3)), false));
             assert!(o.accept_batch(S1, v(3), false, 1, 0).is_err());
         }
 
@@ -4411,7 +4499,7 @@ mod tests {
             let mut o = order(&[(1, 1)]);
             o.accept_batch(S1, v(1), false, 1, 0).unwrap();
             assert!(o.accept_batch(S1, v(2), false, 0, 0).is_err());
-            assert_eq!(o.accept_marker(S1, v(1)).unwrap(), (v(1), true));
+            assert_eq!(o.accept_marker(S1, v(1)).unwrap(), (Some(v(1)), true));
             assert!(o.accept_marker(S1, v(2)).is_err());
         }
 
@@ -4419,7 +4507,7 @@ mod tests {
         fn it_accepts_the_last_representable_version() {
             let mut o = order(&[(1, u64::MAX)]);
             o.accept_batch(S1, v(u64::MAX), false, 1, 0).unwrap();
-            assert_eq!(o.accept_marker(S1, v(u64::MAX)).unwrap(), (v(u64::MAX), true));
+            assert_eq!(o.accept_marker(S1, v(u64::MAX)).unwrap(), (Some(v(u64::MAX)), true));
             assert!(o.accept_batch(S1, v(u64::MAX), false, 1, 0).is_err());
         }
 
@@ -4533,6 +4621,39 @@ mod tests {
                 checks.withheld(&level, |_| None, time::Instant::now() + VERIFICATION_GRACE * 2),
                 None
             );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn pre_existing_uncovered_staged_versions_become_overdue_across_stream_rounds() {
+            use tari_state_tree::TransitionAccumulator;
+
+            let mut stage = VerifiedStage::<u8>::default();
+            let verified = Some(AccumulatedVersion {
+                version: v(1),
+                acc: TransitionAccumulator::zero(),
+            });
+            let restored = (2..=301)
+                .map(|n| Staged {
+                    version: v(n),
+                    epoch: Epoch(1),
+                    acc: TransitionAccumulator::zero(),
+                    streamed_by: 9,
+                })
+                .collect();
+            stage.restore(S1, verified, restored).unwrap();
+
+            let mut checks = StreamChecks::default();
+            checks.seed_uncovered(&stage, [S1, S2], time::Instant::now());
+
+            // A verified leaf below the staged head (which cannot verify the evicted v2 in history)
+            // does not cover v301.
+            checks.cover(S1, v(2));
+            time::advance(VERIFICATION_GRACE + Duration::from_secs(1)).await;
+            assert_eq!(checks.overdue(time::Instant::now()), Some((S1, v(301))));
+
+            // Once a verified leaf reaches the staged head, it is covered.
+            checks.cover(S1, v(301));
+            assert_eq!(checks.overdue(time::Instant::now()), None);
         }
     }
 
@@ -4895,6 +5016,26 @@ mod tests {
                 check_validator_set(Epoch(4), local, committed),
                 Err(NetworkStateSyncError::ValidatorSetDiverged { epoch, .. }) if epoch == Epoch(4)
             ));
+        }
+
+        #[tokio::test]
+        async fn a_form_only_or_unsigned_checkpoint_cannot_anchor_a_snapshot() {
+            // Indexer has records starting at prev_epoch = 9 (current_epoch = 10), so Epoch(8) is FormOnly.
+            let records = EpochRecords::default().with(9, &[low(), high()]);
+            assert!(is_snapshot_checkpoint(&checkpoint(8, low()), low(), Epoch(10)));
+            let anchor =
+                verified_snapshot_checkpoint(Network::MainNet, &records, checkpoint(8, low()), low(), Epoch(10))
+                    .await
+                    .unwrap();
+            assert!(anchor.is_none());
+
+            // Even when Epoch(8) is recorded, an unsigned checkpoint is rejected as a snapshot anchor.
+            let with_epoch_8 = records.with(8, &[low(), high()]);
+            let anchor =
+                verified_snapshot_checkpoint(Network::MainNet, &with_epoch_8, checkpoint(8, low()), low(), Epoch(10))
+                    .await
+                    .unwrap();
+            assert!(anchor.is_none());
         }
     }
 

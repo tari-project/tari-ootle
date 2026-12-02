@@ -767,8 +767,11 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                 visitor.visit_seq(Seq::new(self, Some(n)))
             },
             None => {
-                let mut break_consumed = false;
-                let val = visitor.visit_seq(Seq::new_indef_tracking(self, &mut break_consumed))?;
+                let (val, break_consumed) = {
+                    let mut seq = Seq::new(self, None);
+                    let val = visitor.visit_seq(&mut seq)?;
+                    (val, seq.eof)
+                };
                 if !break_consumed {
                     if BREAK != self.current()? {
                         return Err(decode::Error::message(format!(
@@ -859,7 +862,6 @@ struct Seq<'a, 'de> {
     deserializer: &'a mut Deserializer<'de>,
     len: Option<u64>,
     eof: bool,
-    break_consumed: Option<&'a mut bool>,
 }
 
 impl<'a, 'de> Seq<'a, 'de> {
@@ -868,23 +870,6 @@ impl<'a, 'de> Seq<'a, 'de> {
             deserializer: d,
             len,
             eof: false,
-            break_consumed: None,
-        }
-    }
-
-    fn new_indef_tracking(d: &'a mut Deserializer<'de>, break_consumed: &'a mut bool) -> Self {
-        Self {
-            deserializer: d,
-            len: None,
-            eof: false,
-            break_consumed: Some(break_consumed),
-        }
-    }
-
-    fn mark_eof(&mut self) {
-        self.eof = true;
-        if let Some(flag) = self.break_consumed.as_mut() {
-            **flag = true;
         }
     }
 }
@@ -904,7 +889,7 @@ impl<'de> SeqAccess<'de> for Seq<'_, 'de> {
             None => {
                 if BREAK == self.deserializer.current()? {
                     self.deserializer.read()?;
-                    self.mark_eof();
+                    self.eof = true;
                     Ok(None)
                 } else {
                     seed.deserialize(&mut *self.deserializer).map(Some)
@@ -935,7 +920,7 @@ impl<'de> MapAccess<'de> for Seq<'_, 'de> {
             None => {
                 if BREAK == self.deserializer.current()? {
                     self.deserializer.read()?;
-                    self.mark_eof();
+                    self.eof = true;
                     Ok(None)
                 } else {
                     seed.deserialize(&mut *self.deserializer).map(Some)

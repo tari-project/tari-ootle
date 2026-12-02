@@ -84,7 +84,9 @@ fn too_deep() -> decode::Error {
 pub(crate) fn skip_item(d: &mut Decoder<'_>) -> Result<(), decode::Error> {
     let mut items = 0u64;
     match walk(d, usize::MAX, u64::MAX, &mut items)? {
-        Walk::Items | Walk::TooDeep | Walk::TooMany => Ok(()),
+        Walk::Items => Ok(()),
+        Walk::TooDeep => Err(too_deep()),
+        Walk::TooMany => Err(decode::Error::message("maximum CBOR item count exceeded")),
     }
 }
 
@@ -112,6 +114,29 @@ enum Frame {
 /// once more than `max_items` items have been read. `items` counts the items read however the walk
 /// ends, an error included.
 fn walk(d: &mut Decoder<'_>, max_depth: usize, max_items: u64, items: &mut u64) -> Result<Walk, decode::Error> {
+    // Fast path for a top-level scalar or stray break so skipping or counting one never allocates a frame stack.
+    match d.datatype()? {
+        Type::Array | Type::ArrayIndef | Type::Map | Type::MapIndef => {},
+        Type::Tag | Type::BytesIndef | Type::StringIndef => {},
+        Type::Break => {
+            *items = items.saturating_add(1);
+            if *items > max_items {
+                return Ok(Walk::TooMany);
+            }
+            return Err(decode::Error::type_mismatch(Type::Break)
+                .with_message("unexpected break")
+                .at(d.position()));
+        },
+        _ => {
+            *items = items.saturating_add(1);
+            if *items > max_items {
+                return Ok(Walk::TooMany);
+            }
+            d.skip()?;
+            return Ok(Walk::Items);
+        },
+    }
+
     // Open containers, innermost last. The outermost frame is the single top-level item, so an
     // item's nesting depth is `stack.len() - 1`.
     let mut stack: Vec<Frame> = Vec::with_capacity(16);
@@ -161,30 +186,14 @@ fn walk(d: &mut Decoder<'_>, max_depth: usize, max_items: u64, items: &mut u64) 
         }
 
         let next = match d.datatype()? {
-            Type::Array => {
-                let n = d.array()?.ok_or_else(|| {
-                    decode::Error::type_mismatch(Type::ArrayIndef)
-                        .with_message("expected definite-length array")
-                        .at(d.position())
-                })?;
-                Frame::Remaining(n)
-            },
-            Type::ArrayIndef => {
-                d.array()?;
-                Frame::ArrayIndef
+            Type::Array | Type::ArrayIndef => match d.array()? {
+                Some(n) => Frame::Remaining(n),
+                None => Frame::ArrayIndef,
             },
             // A map's key and value each nest at the same depth, so one frame covers both.
-            Type::Map => {
-                let n = d.map()?.ok_or_else(|| {
-                    decode::Error::type_mismatch(Type::MapIndef)
-                        .with_message("expected definite-length map")
-                        .at(d.position())
-                })?;
-                Frame::Remaining(n.saturating_mul(2))
-            },
-            Type::MapIndef => {
-                d.map()?;
-                Frame::MapIndef { expecting_value: false }
+            Type::Map | Type::MapIndef => match d.map()? {
+                Some(n) => Frame::Remaining(n.saturating_mul(2)),
+                None => Frame::MapIndef { expecting_value: false },
             },
             Type::Tag => {
                 d.tag()?;

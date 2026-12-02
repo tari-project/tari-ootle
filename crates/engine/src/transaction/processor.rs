@@ -496,26 +496,14 @@ where
 
                 let bucket_ref = BucketRef::Ref(item.decode()?);
                 let bucket = runtime_mut.bucket_invoke(bucket_ref, BucketAction::Take, invoke_args![amount].into())?;
-                let prev_bucket_revealed_and_locked = runtime_mut
+                let prev_bucket_val = runtime_mut
                     .bucket_invoke(
                         bucket_ref,
                         BucketAction::GetAmount,
-                        invoke_args![BucketGetAmountArg::AmountAndLocked].into(),
+                        invoke_args![BucketGetAmountArg::Everything].into(),
                     )?
                     .decode::<Amount>()?;
-                let is_empty = if prev_bucket_revealed_and_locked.is_zero() {
-                    let num_commitments = runtime_mut
-                        .bucket_invoke(
-                            bucket_ref,
-                            BucketAction::CountConfidentialCommitments,
-                            invoke_args![].into(),
-                        )?
-                        .decode::<usize>()?;
-                    num_commitments == 0
-                } else {
-                    false
-                };
-                if is_empty {
+                if prev_bucket_val.is_zero() {
                     // Drop the bucket to prevent a dangling (empty) bucket
                     runtime_mut.bucket_invoke(bucket_ref, BucketAction::DropEmpty, invoke_args![].into())?;
                 }

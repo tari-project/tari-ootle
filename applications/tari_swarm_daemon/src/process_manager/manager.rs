@@ -264,9 +264,6 @@ impl ProcessManager {
         let mut instances_to_remove = vec![];
         for instance in self.instance_manager.instances_mut() {
             if !instance.is_running() {
-                if instance.instance_type().is_miner() {
-                    instances_to_remove.push(instance.id());
-                }
                 // Already been checked
                 continue;
             }
@@ -873,7 +870,7 @@ impl ProcessManager {
         info!("⛏️ Mining {blocks} block(s)");
         let executable = self
             .executable_manager
-            .compile_executable_if_required(InstanceType::MinoTariMiner)
+            .prepare_executable_if_changed(InstanceType::MinoTariMiner)
             .await?;
 
         let settings = HashMap::from([("max_blocks".to_string(), blocks.to_string())]);

@@ -673,9 +673,8 @@ impl InstanceManager {
 
 static NEXT_LOG_TMP_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Creates a fresh empty log file at `path` by creating a sibling temporary file and renaming it into place.
-/// Replacing via rename rather than truncating in place leaves any concurrent `logfile::map_window` mmap on
-/// the original unlinked inode instead of shrinking a mapped file.
+/// Readers may hold an mmap of the previous file (`logfile::map_window`); renaming a fresh file over `path` leaves
+/// that mapping on the original unlinked inode, whose length never changes.
 async fn replace_log_file(path: &Path) -> io::Result<File> {
     let parent = path
         .parent()

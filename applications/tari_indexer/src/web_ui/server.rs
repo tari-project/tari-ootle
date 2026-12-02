@@ -74,7 +74,19 @@ fn serve_file(dir: &'static Dir<'static>, path: &str) -> Response<Body> {
     let path = path.strip_prefix('/').unwrap_or(path);
     let (file, path) = match dir.get_file(path) {
         Some(file) => (file, path),
-        None => (dir.get_file("index.html").unwrap(), "index.html"),
+        None => match dir.get_file("index.html") {
+            Some(file) => (file, "index.html"),
+            None => {
+                return Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .header(CACHE_CONTROL, REVALIDATE_CACHE_CONTROL)
+                    .body(Body::from(
+                        "Web UI assets are not bundled in this build (index.html is missing).",
+                    ))
+                    .unwrap();
+            },
+        },
     };
     let content_type = mime_guess::from_path(path).first_raw().unwrap_or("text/html");
     let cache_control = if path.starts_with("assets/") {
@@ -136,5 +148,16 @@ mod tests {
         let response = serve_file(&DIR, "/index.html");
 
         assert_eq!(response.headers()[CACHE_CONTROL], REVALIDATE_CACHE_CONTROL);
+    }
+
+    #[tokio::test]
+    async fn missing_index_returns_service_unavailable_without_panicking() {
+        static EMPTY_DIR: Dir<'static> = Dir::new("", &[]);
+
+        for path in ["/", "/substates/component_00"] {
+            let response = serve_file(&EMPTY_DIR, path);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[CACHE_CONTROL], REVALIDATE_CACHE_CONTROL);
+        }
     }
 }

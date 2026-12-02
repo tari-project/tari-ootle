@@ -2048,7 +2048,10 @@ mod tests {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
             let _ignore = socket.read(&mut buf).await;
-            // Switch active endpoint before chunk 1 finishes so chunk 2 queries `silent`.
+            // Pin `silent` as active first so adding `fallback` preserves it instead of picking randomly.
+            network_for_server
+                .set_endpoints(vec![silent_for_server.clone()])
+                .unwrap();
             network_for_server
                 .set_endpoints(vec![silent_for_server, fallback_for_server])
                 .unwrap();

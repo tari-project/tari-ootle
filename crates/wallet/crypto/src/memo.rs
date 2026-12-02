@@ -110,10 +110,7 @@ impl Memo {
     pub fn new_destination_tag_and_message_truncate<P: AsRef<[u8]>>(destination_tag: P, msg: &str) -> Option<Self> {
         let tag = destination_tag.as_ref();
         let available_len = (Self::MAX_BYTES_LENGTH - 1).checked_sub(tag.len())?; // -1 for length prefix byte
-        let mut end = msg.len().min(available_len);
-        while !msg.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = msg.floor_char_boundary(available_len);
         Self::new_destination_tag_and_bytes(destination_tag, &msg[..end])
     }
 

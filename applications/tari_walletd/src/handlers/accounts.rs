@@ -1839,19 +1839,19 @@ fn prepare_stealth_transfer_params(
                         );
                     }
 
-                    let memo_bytes = memo
-                        .as_memo_message()
-                        .map(|s| s.as_bytes())
-                        .or_else(|| memo.as_memo_bytes())
-                        .ok_or_else(|| {
-                            invalid_params(
-                                "destination_tag",
-                                Some("can only include destination tag in message memo"),
-                            )
-                        })?;
-                    let memo = Memo::new_destination_tag_and_bytes_truncate(&destination_tag, memo_bytes).ok_or_else(
-                        || invalid_params("destination_tag", Some("destination tag too long (max 64 bytes)")),
-                    )?;
+                    let memo = if let Some(msg) = memo.as_memo_message() {
+                        Memo::new_destination_tag_and_message_truncate(&destination_tag, msg)
+                    } else if let Some(memo_bytes) = memo.as_memo_bytes() {
+                        Memo::new_destination_tag_and_bytes_truncate(&destination_tag, memo_bytes)
+                    } else {
+                        return Err(invalid_params(
+                            "destination_tag",
+                            Some("can only include destination tag in message memo"),
+                        ));
+                    }
+                    .ok_or_else(|| {
+                        invalid_params("destination_tag", Some("destination tag too long (max 64 bytes)"))
+                    })?;
 
                     Ok(TransferOutput {
                         address: transfer.destination_address,

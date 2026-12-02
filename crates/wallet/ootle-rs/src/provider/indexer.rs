@@ -272,17 +272,22 @@ impl<Wallet> IndexerProvider<Wallet> {
                     })?;
                     utxos.push((id, utxo));
                 }
-                if let Some(next) = resp.next_cursor {
-                    if page_is_empty || cursor.is_some_and(|prev| next <= prev) {
-                        return Err(IndexerRestClientError::InvalidResponse {
-                            message: format!("The indexer returned a UTXO page cursor ({next}) that did not advance"),
-                        }
-                        .into());
-                    }
-                    cursor = Some(next);
-                } else {
+                let Some(next) = resp.next_cursor else {
                     break;
+                };
+                if page_is_empty {
+                    return Err(IndexerRestClientError::InvalidResponse {
+                        message: format!("The indexer returned UTXO page cursor {next} with an empty page"),
+                    }
+                    .into());
                 }
+                if cursor.is_some_and(|prev| next <= prev) {
+                    return Err(IndexerRestClientError::InvalidResponse {
+                        message: format!("The indexer returned a UTXO page cursor that did not advance ({next})"),
+                    }
+                    .into());
+                }
+                cursor = Some(next);
             }
         }
         Ok(utxos)
@@ -459,75 +464,41 @@ mod tests {
         ]);
     }
 
-    async fn spawn_fixed_utxo_server(resp: tari_indexer_client::types::GetUtxosResponse) -> IndexerProvider<NoWallet> {
-        use axum::{Json, Router, routing::post};
-        use tari_ootle_light_client::test_fixtures::NETWORK;
-        use tokio::net::TcpListener;
-
-        let router = Router::new().route(
-            "/utxos/fetch",
-            post(move || {
-                let resp = resp.clone();
-                async move { Json(resp) }
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
-        let client = tari_indexer_client::connect_rest(&format!("http://{addr}")).unwrap();
-        IndexerProvider::new(client, NoWallet, NETWORK)
-    }
-
     #[tokio::test]
     async fn fetching_unspent_utxos_rejects_empty_page_with_cursor_and_stalled_cursor() {
-        use std::time::Duration;
-
-        use tari_indexer_client::types::GetUtxosResponse;
-        use tari_ootle_common_types::engine_types::encoded::Encoded;
-
+        let sets = (1..=2).map(ValidatorSetFixture::new).collect::<Vec<_>>();
+        let indexer = TestIndexer::spawn(&sets, 0).await;
+        let provider = indexer.provider(IndexerTrust::Trust);
         let pair = (UtxoTag::new(0), RistrettoPublicKeyBytes::from_bytes(&[1; 32]).unwrap());
 
-        let empty_cursor_provider = spawn_fixed_utxo_server(GetUtxosResponse {
-            utxos: Vec::new(),
-            spent: Vec::new(),
-            next_cursor: Some(UtxoId::from_array([1; 32])),
-        })
-        .await;
-        let err = tokio::time::timeout(
-            Duration::from_secs(2),
-            empty_cursor_provider.fetch_unspent_utxos(STEALTH_TARI_RESOURCE_ADDRESS, &[pair]),
-        )
-        .await
-        .expect("fetch_unspent_utxos looped on empty page with cursor")
-        .unwrap_err();
+        // Empty page with a non-null next_cursor must error instead of looping forever.
+        indexer.serve_utxos(Vec::new(), 2);
+        indexer.force_utxo_next_cursor(Some(UtxoId::from_array([1; 32])));
+        let err = provider
+            .fetch_unspent_utxos(STEALTH_TARI_RESOURCE_ADDRESS, &[pair])
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 err,
-                ProviderError::IndexerClientError(IndexerRestClientError::InvalidResponse { .. })
+                ProviderError::IndexerClientError(IndexerRestClientError::InvalidResponse { ref message })
+                    if message.contains("empty page")
             ),
             "{err}"
         );
 
-        let (id, item) = utxo(2);
-        let stalled_provider = spawn_fixed_utxo_server(GetUtxosResponse {
-            utxos: vec![(id, Encoded::encode(&item).unwrap())],
-            spent: Vec::new(),
-            next_cursor: Some(id),
-        })
-        .await;
-        let err = tokio::time::timeout(
-            Duration::from_secs(2),
-            stalled_provider.fetch_unspent_utxos(STEALTH_TARI_RESOURCE_ADDRESS, &[pair]),
-        )
-        .await
-        .expect("fetch_unspent_utxos looped on non-advancing cursor")
-        .unwrap_err();
+        // Non-empty page whose next_cursor repeats the previous cursor must error instead of looping.
+        indexer.serve_utxos(vec![utxo(1), utxo(2)], 1);
+        indexer.force_utxo_next_cursor(Some(UtxoId::from_array([1; 32])));
+        let err = provider
+            .fetch_unspent_utxos(STEALTH_TARI_RESOURCE_ADDRESS, &[pair])
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 err,
-                ProviderError::IndexerClientError(IndexerRestClientError::InvalidResponse { .. })
+                ProviderError::IndexerClientError(IndexerRestClientError::InvalidResponse { ref message })
+                    if message.contains("did not advance")
             ),
             "{err}"
         );

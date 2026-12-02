@@ -13,6 +13,22 @@ export function resolveBackupPasskeyLabel(label: string): string {
   return trimmed || "Backup Passkey";
 }
 
+export function resolveWebauthnRpOptions(
+  publicKeyOptions: { rp?: { id?: unknown; name?: unknown } } | null | undefined,
+  fallbackRpId: string,
+  fallbackRpName: string,
+): { rpId: string; rpName: string } {
+  const rpId =
+    typeof publicKeyOptions?.rp?.id === "string" && publicKeyOptions.rp.id.trim()
+      ? publicKeyOptions.rp.id.trim()
+      : fallbackRpId;
+  const rpName =
+    typeof publicKeyOptions?.rp?.name === "string" && publicKeyOptions.rp.name.trim()
+      ? publicKeyOptions.rp.name.trim()
+      : fallbackRpName;
+  return { rpId, rpName };
+}
+
 export function formatWebauthnRegistrationError(error: unknown): string {
   if (error instanceof Error) {
     return error.message || "Passkey registration failed.";

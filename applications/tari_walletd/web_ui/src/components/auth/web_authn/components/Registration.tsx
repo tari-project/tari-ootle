@@ -19,6 +19,7 @@ import {
   assertWebauthnCreateSupported,
   formatWebauthnRegistrationError,
   resolveBackupPasskeyLabel,
+  resolveWebauthnRpOptions,
 } from "./webauthnRegistrationHelpers";
 
 const WEBAUTHN_RP_ID = import.meta.env.VITE_DAEMON_WEBAUTHN_RP_ID || window.location.hostname;
@@ -101,16 +102,8 @@ export async function performPasskeyRegistration(options?: {
     : [];
   const regSessionId = startRegisterResponse.session_id;
 
-  const credential = await createCredential(
-    {
-      rpId: WEBAUTHN_RP_ID,
-      rpName: "Tari Ootle Wallet Web UI",
-    },
-    user,
-    challenge,
-    pubKeyCredParams,
-    excludeCredentials,
-  );
+  const rpOptions = resolveWebauthnRpOptions(publicKeyOptions, WEBAUTHN_RP_ID, "Tari Ootle Wallet Web UI");
+  const credential = await createCredential(rpOptions, user, challenge, pubKeyCredParams, excludeCredentials);
 
   if (!credential) {
     throw new Error("Failed to create credential");

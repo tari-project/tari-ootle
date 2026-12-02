@@ -25,12 +25,27 @@ describe("webauthnLoginHelpers", () => {
     expect(result.allowCredentials[0].transports).toEqual(["usb", "internal"]);
   });
 
-  it("handles omitted allowCredentials without throwing", () => {
+  it("handles omitted allowCredentials and rpId without throwing", () => {
     const result = parseWebauthnRequestOptions({
       publicKey: { challenge: "AAECAw" },
     });
 
     expect(result.allowCredentials).toEqual([]);
+    expect(result.rpId).toBeUndefined();
+  });
+
+  it("extracts trimmed rpId from publicKey when provided", () => {
+    const result = parseWebauthnRequestOptions({
+      publicKey: { challenge: "AAECAw", rpId: " example.com " },
+    });
+
+    expect(result.rpId).toBe("example.com");
+
+    const blank = parseWebauthnRequestOptions({
+      publicKey: { challenge: "AAECAw", rpId: "   " },
+    });
+
+    expect(blank.rpId).toBeUndefined();
   });
 
   it("throws when publicKey or challenge is missing", () => {

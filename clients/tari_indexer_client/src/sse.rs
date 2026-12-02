@@ -32,7 +32,7 @@ impl SseEventStreamBuilder {
     pub fn into_stream(self) -> Result<SseEventStream, IndexerRestClientError> {
         let response = require_success_status(self.response)?;
         let content_type = response.headers().get(header::CONTENT_TYPE);
-        if content_type != Some(&MIME_EVENT_STREAM) {
+        if !is_event_stream_content_type(content_type) {
             return Err(IndexerRestClientError::InvalidResponse {
                 message: format!(
                     "Invalid Content-Type for SSE stream: expected '{:?}', got '{:?}'",
@@ -44,6 +44,14 @@ impl SseEventStreamBuilder {
         let stream = response.bytes_stream();
         Ok(SseEventStream::new(stream))
     }
+}
+
+fn is_event_stream_content_type(content_type: Option<&HeaderValue>) -> bool {
+    content_type
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .map(str::trim)
+        .is_some_and(|mt| mt.eq_ignore_ascii_case("text/event-stream"))
 }
 
 impl From<reqwest::Response> for SseEventStreamBuilder {
@@ -375,5 +383,22 @@ mod tests {
         assert_eq!(data_of(&items), ["1", "2"]);
         assert_eq!(items[0].as_ref().unwrap().event_type, "a");
         assert_eq!(items[1].as_ref().unwrap().last_event_id.as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn event_stream_content_type_allows_parameters_and_ascii_case() {
+        assert!(is_event_stream_content_type(Some(&HeaderValue::from_static(
+            "text/event-stream"
+        ))));
+        assert!(is_event_stream_content_type(Some(&HeaderValue::from_static(
+            "text/event-stream; charset=utf-8"
+        ))));
+        assert!(is_event_stream_content_type(Some(&HeaderValue::from_static(
+            "TEXT/EVENT-STREAM ; charset=UTF-8"
+        ))));
+        assert!(!is_event_stream_content_type(Some(&HeaderValue::from_static(
+            "application/json"
+        ))));
+        assert!(!is_event_stream_content_type(None));
     }
 }

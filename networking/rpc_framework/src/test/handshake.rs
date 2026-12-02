@@ -1,6 +1,8 @@
 //   Copyright 2023 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
+use std::time::Duration;
+
 use futures::SinkExt;
 use prost::Message;
 use tokio::task;
@@ -101,5 +103,42 @@ async fn a_rejection_is_reported_when_the_peer_has_already_closed() {
             RpcHandshakeError::Rejected(HandshakeRejectReason::NoSessionsAvailable)
         ),
         "unexpected error {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn client_handshake_times_out_when_peer_stalls_writes() {
+    // 1-byte duplex buffer is smaller than the length-delimited RpcSession frame, so writes stall
+    // while the peer stays open without reading.
+    let (client, _server) = tokio::io::duplex(1);
+    let mut client_framed = framing::canonical(client.compat(), FRAME_SIZE);
+    let mut handshake_client = Handshake::new(&mut client_framed).with_timeout(Duration::from_millis(50));
+
+    let err = tokio::time::timeout(Duration::from_secs(2), handshake_client.perform_client_handshake())
+        .await
+        .expect("perform_client_handshake hung past its configured timeout")
+        .unwrap_err();
+    assert!(
+        matches!(err, RpcHandshakeError::TimedOut),
+        "expected TimedOut, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn reject_with_reason_times_out_when_peer_stalls_writes() {
+    let (_client, server) = tokio::io::duplex(1);
+    let mut server_framed = framing::canonical(server.compat(), FRAME_SIZE);
+    let mut handshake_server = Handshake::new(&mut server_framed).with_timeout(Duration::from_millis(50));
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        handshake_server.reject_with_reason(HandshakeRejectReason::UnsupportedVersion),
+    )
+    .await
+    .expect("reject_with_reason hung past its configured timeout")
+    .unwrap_err();
+    assert!(
+        matches!(err, RpcHandshakeError::TimedOut),
+        "expected TimedOut, got {err:?}"
     );
 }

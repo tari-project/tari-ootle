@@ -82,6 +82,7 @@ export default function ClaimBurn() {
   const [proofDetails, setProofDetails] = useState<ClaimBurnProofContents | null>(null);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
   const proofDetailsRequestIdRef = useRef(0);
+  const estimateRequestIdRef = useRef(0);
 
   const { data: accountsList } = useAccountsList(0, 10);
   const { setPopup } = useAccountStore();
@@ -236,6 +237,7 @@ export default function ClaimBurn() {
     const proof = buildClaimProof();
     if (!proof) return;
 
+    const requestId = ++estimateRequestIdRef.current;
     setIsEstimating(true);
     setFormState((prev) => ({ ...prev, disabled: true }));
     try {
@@ -245,6 +247,9 @@ export default function ClaimBurn() {
         max_fee: 0n,
         is_dry_run: true,
       });
+      if (requestId !== estimateRequestIdRef.current) {
+        return;
+      }
 
       const dryRunResult = resp.dry_run_result;
       if (!dryRunResult) {
@@ -266,10 +271,15 @@ export default function ClaimBurn() {
       const fee = resp.required_fees;
       setFormState((prev) => ({ ...prev, fee: String(fee), disabled: false }));
     } catch (e: any) {
+      if (requestId !== estimateRequestIdRef.current) {
+        return;
+      }
       setFormState((prev) => ({ ...prev, disabled: false }));
       setPopup({ title: "Fee estimation failed", error: true, message: e.message });
     } finally {
-      setIsEstimating(false);
+      if (requestId === estimateRequestIdRef.current) {
+        setIsEstimating(false);
+      }
     }
   };
 
@@ -311,7 +321,9 @@ export default function ClaimBurn() {
 
   const handleClickOpen = () => {
     proofDetailsRequestIdRef.current += 1;
+    estimateRequestIdRef.current += 1;
     setIsLoadingDetails(false);
+    setIsEstimating(false);
     setFormState(INITIAL_FORM_STATE);
     setProofError(null);
     setProofDetails(null);
@@ -320,7 +332,9 @@ export default function ClaimBurn() {
 
   const handleClose = () => {
     proofDetailsRequestIdRef.current += 1;
+    estimateRequestIdRef.current += 1;
     setIsLoadingDetails(false);
+    setIsEstimating(false);
     setOpen(false);
   };
 

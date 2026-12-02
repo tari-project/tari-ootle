@@ -101,7 +101,6 @@ export default function ClaimFees() {
       return;
     }
     scanRequestIdRef.current += 1;
-    claimRequestIdRef.current += 1;
     setIsLoading(false);
     const account = findAccountAddressForClaimKey(claimKeys, keyIndex);
     setScannedFees(null);
@@ -175,9 +174,7 @@ export default function ClaimFees() {
         }
       })
       .finally(() => {
-        if (requestId === claimRequestIdRef.current) {
-          setDisabled(false);
-        }
+        setDisabled(false);
       });
   };
 
@@ -189,7 +186,6 @@ export default function ClaimFees() {
     scanRequestIdRef.current += 1;
     claimRequestIdRef.current += 1;
     setIsLoading(false);
-    setDisabled(false);
     setFormState(INITIAL_VALUES);
     setScannedFees(null);
     setOpen(false);

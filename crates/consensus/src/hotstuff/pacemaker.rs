@@ -168,11 +168,12 @@ impl PaceMaker {
         self.is_started = true;
     }
 
-    /// Stops the timers. Requested beats are kept.
+    /// Stops the timers and drops any pending forced height. Requested beats are kept.
     pub fn stop(&mut self) {
         info!(target: LOG_TARGET, "💤 Stopping pacemaker");
         self.is_started = false;
         self.num_timeouts = 0;
+        self.pending_forced_height = None;
         self.block_timer.as_mut().reset(far_future());
         self.leader_timeout.as_mut().reset(far_future());
     }
@@ -282,6 +283,12 @@ impl PaceMaker {
     }
 
     fn set_view(&mut self, view: View) {
+        if view.epoch != self.view.epoch ||
+            self.pending_forced_height
+                .is_some_and(|forced_height| view.height >= forced_height)
+        {
+            self.pending_forced_height = None;
+        }
         self.view = view;
         self.published_view.send_replace(view);
     }
@@ -567,5 +574,36 @@ mod tests {
 
         assert!(!pacemaker.enter(View::new(Epoch(1), NodeHeight(100))));
         assert_eq!(pacemaker.current_view(), View::new(Epoch(2), NodeHeight(5)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forced_height_does_not_carry_into_the_next_epoch() {
+        let mut pacemaker = started(Duration::from_secs(5)).await;
+        let mut actions = PacemakerActions::new();
+        actions.force_beat(NodeHeight(50));
+        actions.set_epoch(Epoch(2));
+        pacemaker.apply(&mut actions);
+
+        assert!(ready_event(&mut pacemaker).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn entering_the_forced_height_or_higher_clears_a_pending_forced_beat() {
+        let mut pacemaker = started(Duration::from_secs(5)).await;
+        pacemaker.force_beat(NodeHeight(10));
+        pacemaker.enter_view(Epoch(1), NodeHeight(9), NodeHeight(9));
+        assert_eq!(pacemaker.pending_forced_height, Some(NodeHeight(10)));
+
+        pacemaker.enter_view(Epoch(1), NodeHeight(10), NodeHeight(10));
+        assert!(ready_event(&mut pacemaker).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_the_pacemaker_clears_a_pending_forced_beat() {
+        let mut pacemaker = started(Duration::from_secs(5)).await;
+        pacemaker.force_beat(NodeHeight(10));
+        pacemaker.stop();
+
+        assert!(ready_event(&mut pacemaker).await.is_none());
     }
 }

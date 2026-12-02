@@ -2,7 +2,7 @@
 //   SPDX-License-Identifier: BSD-3-Clause
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::{Deref, DerefMut},
     sync::Arc,
     time::Duration,
@@ -815,13 +815,19 @@ impl<T: IndexerStoreReader> ReadOnlyStore<T> {
             .await
     }
 
-    /// The latest checkpoint of the shard group holding each shard, each once and in shard order: the latest of the
-    /// group holding the first shard, then of the group holding the shard after that group's last, until a shard that
-    /// no stored checkpoint covers. A checkpoint read for a shard holds it, so each one read moves the walk forward.
+    /// The latest checkpoint of the shard group holding each shard, each once and in shard order. When a shard's
+    /// latest checkpoint is already at the store's highest epoch, the walk jumps to the shard after that group's end;
+    /// when older, it advances one shard at a time so newer checkpoints of narrower child shard groups after a split
+    /// are not skipped.
     pub async fn epoch_checkpoint_get_latest_of_each_shard_group(&self) -> Result<Vec<EpochCheckpoint>, StorageError> {
         self.inner
             .with_read_tx(|tx| {
+                let Some(latest_overall) = tx.epoch_checkpoint_get_latest(None).optional()? else {
+                    return Ok(Vec::new());
+                };
+                let max_epoch = latest_overall.epoch();
                 let mut checkpoints = Vec::new();
+                let mut seen = HashSet::new();
                 let mut next_shard = Some(Shard::first());
                 while let Some(shard) = next_shard {
                     let Some(checkpoint) = tx.epoch_checkpoint_get_latest(Some(shard)).optional()? else {
@@ -836,8 +842,15 @@ impl<T: IndexerStoreReader> ReadOnlyStore<T> {
                                     checkpoint.epoch()
                                 ),
                             })?;
-                    next_shard = shard_group.end().as_u32().checked_add(1).map(Shard::from);
-                    checkpoints.push(checkpoint);
+                    let advance_from = if checkpoint.epoch() == max_epoch {
+                        shard_group.end()
+                    } else {
+                        shard
+                    };
+                    next_shard = advance_from.as_u32().checked_add(1).map(Shard::from);
+                    if seen.insert((checkpoint.epoch(), shard_group)) {
+                        checkpoints.push(checkpoint);
+                    }
                 }
                 Ok(checkpoints)
             })
@@ -862,4 +875,55 @@ fn events_pruned_through_id<TTx: IndexerStoreReadTransaction>(tx: &mut TTx) -> R
         .key_value_get_value::<_, i64>(Key::EventsPrunedThroughId)
         .optional()?
         .unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage_sqlite::{epoch_checkpoint, temp_store};
+
+    #[tokio::test]
+    async fn latest_of_each_shard_group_includes_newer_higher_and_middle_groups_after_split() {
+        let all = ShardGroup::new(1u32, 255u32);
+        let high = ShardGroup::new(128u32, 255u32);
+        let mid = ShardGroup::new(65u32, 128u32);
+
+        // Right-first split: epoch 2 committed for `high` before `low`.
+        let (_dir, store) = temp_store().await;
+        store
+            .with_write_tx(move |tx| {
+                tx.insert_or_ignore_epoch_checkpoint(&epoch_checkpoint(1, all))?;
+                tx.insert_or_ignore_epoch_checkpoint(&epoch_checkpoint(2, high))?;
+                Ok::<_, StorageError>(())
+            })
+            .await
+            .unwrap();
+        let got: Vec<_> = ReadOnlyStore::new(store)
+            .epoch_checkpoint_get_latest_of_each_shard_group()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|cp| (cp.epoch(), cp.checked_shard_group().unwrap()))
+            .collect();
+        assert_eq!(got, vec![(Epoch(1), all), (Epoch(2), high)]);
+
+        // Middle-first 4-way split: `all` must not be duplicated when scanning past `mid`.
+        let (_dir2, store2) = temp_store().await;
+        store2
+            .with_write_tx(move |tx| {
+                tx.insert_or_ignore_epoch_checkpoint(&epoch_checkpoint(1, all))?;
+                tx.insert_or_ignore_epoch_checkpoint(&epoch_checkpoint(2, mid))?;
+                Ok::<_, StorageError>(())
+            })
+            .await
+            .unwrap();
+        let got2: Vec<_> = ReadOnlyStore::new(store2)
+            .epoch_checkpoint_get_latest_of_each_shard_group()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|cp| (cp.epoch(), cp.checked_shard_group().unwrap()))
+            .collect();
+        assert_eq!(got2, vec![(Epoch(1), all), (Epoch(2), mid)]);
+    }
 }

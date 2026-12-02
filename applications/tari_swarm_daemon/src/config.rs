@@ -32,7 +32,7 @@ pub struct Config {
     pub processes: ProcessesConfig,
     #[serde(default)]
     pub skip_registration: bool,
-    #[serde(default, skip_serializing_if = "Clone::clone")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enable_manual_validator_connect: bool,
     pub public_ip: Option<IpAddr>,
     #[serde(default)]
@@ -384,5 +384,25 @@ mod tests {
         let mut config_default = sample_config();
         sample_overrides(true).apply(&mut config_default).unwrap();
         assert!(config_default.skip_registration);
+    }
+
+    #[tokio::test]
+    async fn enable_manual_validator_connect_roundtrips_through_toml() {
+        let mut enabled = sample_config();
+        enabled.enable_manual_validator_connect = true;
+        let mut buf = Vec::new();
+        enabled.write(&mut buf).await.unwrap();
+        let serialized = String::from_utf8(buf).unwrap();
+        assert!(serialized.contains("enable_manual_validator_connect = true"), "{serialized}");
+        let reloaded = Config::load_from_reader(&mut serialized.as_bytes()).await.unwrap();
+        assert!(reloaded.enable_manual_validator_connect);
+
+        let disabled = sample_config();
+        let mut buf = Vec::new();
+        disabled.write(&mut buf).await.unwrap();
+        let serialized = String::from_utf8(buf).unwrap();
+        assert!(!serialized.contains("enable_manual_validator_connect"), "{serialized}");
+        let reloaded = Config::load_from_reader(&mut serialized.as_bytes()).await.unwrap();
+        assert!(!reloaded.enable_manual_validator_connect);
     }
 }

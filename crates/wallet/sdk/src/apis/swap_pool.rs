@@ -7,7 +7,14 @@ use tari_engine_types::{
 };
 use tari_ootle_common_types::optional::IsNotFoundError;
 use tari_template_builtin::LIQUIDITY_POOL_TEMPLATE_ADDRESS;
-use tari_template_lib::types::{Amount, ComponentAddress, ResourceAddress, TemplateAddress, constants::TARI_TOKEN};
+use tari_template_lib::types::{
+    Amount,
+    ComponentAddress,
+    ResourceAddress,
+    TemplateAddress,
+    constants::TARI_TOKEN,
+    precision::PrecisionAmount,
+};
 
 use crate::{
     apis::substate::{SubstateApiError, SubstatesApi},
@@ -17,7 +24,7 @@ use crate::{
 
 /// Slippage margin (percent) applied when deriving a swap input amount, to account for the pool reserves moving
 /// between the time the input is computed and the time the swap executes on-chain.
-const SLIPPAGE_MARGIN_PERCENT: u128 = 5;
+const SLIPPAGE_MARGIN_PERCENT: u64 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SwapPoolApiError {
@@ -48,6 +55,11 @@ pub enum SwapPoolApiError {
         pool_address: ComponentAddress,
         input_resource: ResourceAddress,
         expected_resource: ResourceAddress,
+    },
+    #[error("Pool {pool_address} has no liquidity for input resource {input_resource}")]
+    EmptyInputReserve {
+        pool_address: ComponentAddress,
+        input_resource: ResourceAddress,
     },
     #[error("Pool {pool_address} does not have enough TARI liquidity for the desired output of {desired_output}")]
     InsufficientPoolLiquidity {
@@ -83,22 +95,27 @@ impl PoolReserves {
 }
 
 /// Calculate the input amount of a non-TARI token needed for a constant-product swap to yield at least
-/// `desired_output` of the output token. Returns `None` if the pool lacks enough output liquidity.
+/// `desired_output` of the output token. Returns `None` if `desired_output` or `reserve_in` is not positive,
+/// if `reserve_out <= desired_output`, or if the resulting input exceeds `Amount::MAX`.
 ///
 /// Includes a [`SLIPPAGE_MARGIN_PERCENT`] slippage margin and uses ceiling division to avoid integer truncation.
 pub fn calculate_swap_input(desired_output: Amount, reserve_in: Amount, reserve_out: Amount) -> Option<Amount> {
-    if reserve_out <= desired_output {
+    if !desired_output.is_positive() || !reserve_in.is_positive() || reserve_out <= desired_output {
         return None;
     }
     // ceil(desired_output * reserve_in * (100 + margin) / ((reserve_out - desired_output) * 100))
-    let numerator = desired_output
-        .to_u128()
-        .checked_mul(reserve_in.to_u128())?
-        .checked_mul(100 + SLIPPAGE_MARGIN_PERCENT)?;
-    let denominator = reserve_out.checked_sub(desired_output)?.to_u128().checked_mul(100)?;
-    // Ceiling division: (a + b - 1) / b
-    let result = numerator.checked_add(denominator - 1)? / denominator;
-    Some(Amount::new(result))
+    // Computed in 192-bit precision to match the on-chain liquidity pool and avoid u128 overflow on large reserves.
+    let desired = desired_output.into_precision_amount();
+    let res_in = reserve_in.into_precision_amount();
+    let res_out = reserve_out.into_precision_amount();
+    let numerator = desired
+        .checked_mul(res_in)?
+        .checked_mul(PrecisionAmount::from_u64(100 + SLIPPAGE_MARGIN_PERCENT))?;
+    let denominator = res_out
+        .checked_sub(desired)?
+        .checked_mul(PrecisionAmount::ONE_HUNDRED)?;
+    let result = numerator.checked_div_ceil(denominator)?;
+    Amount::try_from(result).ok()
 }
 
 /// Fetches and resolves the vault reserves of a liquidity pool component from the network.
@@ -188,6 +205,13 @@ where
         });
     }
 
+    if !reserve_in.is_positive() {
+        return Err(SwapPoolApiError::EmptyInputReserve {
+            pool_address,
+            input_resource,
+        });
+    }
+
     calculate_swap_input(desired_tari_output, reserve_in, reserve_out).ok_or(
         SwapPoolApiError::InsufficientPoolLiquidity {
             pool_address,
@@ -221,6 +245,31 @@ mod tests {
         // reserve_out equal to or below the desired output can never yield it
         assert!(calculate_swap_input(amt(1000), amt(1000), amt(1000)).is_none());
         assert!(calculate_swap_input(amt(1500), amt(1000), amt(1000)).is_none());
+        // Empty input reserve or zero desired output cannot produce a valid positive swap input.
+        assert!(calculate_swap_input(amt(100), amt(0), amt(1000)).is_none());
+        assert!(calculate_swap_input(amt(0), amt(1000), amt(1000)).is_none());
+    }
+
+    #[test]
+    fn handles_large_reserves_without_u128_intermediate_overflow() {
+        // desired * reserve_in * 105 = 1.05e39 exceeds u128::MAX (~3.4e38), while the final input fits in Amount.
+        let desired = amt(10_000_000);
+        let reserve_in = amt(10u128.pow(30));
+        let reserve_out = amt(1_000_000_000);
+
+        let input = calculate_swap_input(desired, reserve_in, reserve_out).expect("large-reserve swap should succeed");
+        assert!(input.is_positive());
+
+        let dx = input.into_precision_amount();
+        let output = dx
+            .checked_mul(reserve_out.into_precision_amount())
+            .unwrap()
+            .checked_div(reserve_in.into_precision_amount().checked_add(dx).unwrap())
+            .unwrap();
+        assert!(
+            output >= desired.into_precision_amount(),
+            "swap of {input} should yield >= {desired}, got {output}"
+        );
     }
 
     #[test]

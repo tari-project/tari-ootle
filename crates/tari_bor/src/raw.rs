@@ -67,9 +67,9 @@ impl<C> minicbor::Encode<C> for RawCbor {
 impl<'b, C> minicbor::Decode<'b, C> for RawCbor {
     fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, decode::Error> {
         let start = d.position();
-        // Iterative in minicbor, with its own heap stack, so nesting depth in untrusted input
-        // cannot drive this into a stack overflow the way a recursive walk would.
-        d.skip()?;
+        // Iterative heap-backed walk that rejects stray break bytes and odd indefinite maps
+        // without recursing on the native stack.
+        crate::depth::skip_item(d)?;
         let end = d.position();
         let bytes = d
             .input()
@@ -121,7 +121,9 @@ impl borsh::BorshSerialize for RawCbor {
 #[cfg(test)]
 mod tests {
     #[cfg(not(feature = "std"))]
-    use alloc::string::ToString;
+    use alloc::{collections::BTreeMap, string::ToString};
+    #[cfg(feature = "std")]
+    use std::collections::BTreeMap;
 
     use super::*;
     use crate::{encode, to_value};
@@ -229,5 +231,24 @@ mod tests {
     fn cbor_len_matches_the_encoding() {
         let raw = RawCbor::from_encodable(&vec![0u8; 300]).unwrap();
         assert_eq!(crate::encoded_len(&raw), raw.as_bytes().len());
+    }
+
+    #[test]
+    fn decode_rejects_stray_break_and_odd_indef_maps() {
+        for input in [
+            &[0xff][..],
+            &[0x81, 0xff][..],
+            &[0xbf, 0x01, 0xff][..],
+            &[0xc0, 0xff][..],
+        ] {
+            assert!(
+                decode_exact::<RawCbor>(input).is_err(),
+                "RawCbor accepted malformed input {input:x?}"
+            );
+        }
+
+        // Indefinite map {"k": <break>, "b": 1} must not let RawCbor swallow the break as "k"'s value.
+        let smuggled = [0xbf, 0x61, b'k', 0xff, 0x61, b'b', 0x01, 0xff];
+        assert!(decode_exact::<BTreeMap<String, RawCbor>>(&smuggled).is_err());
     }
 }

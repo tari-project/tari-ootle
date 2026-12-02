@@ -78,6 +78,18 @@ fn too_deep() -> decode::Error {
     decode::Error::message("maximum CBOR nesting depth exceeded")
 }
 
+/// Skips one well-formed CBOR data item in `d` iteratively.
+///
+/// Rejects stray break bytes (`0xff`) and indefinite-length maps with an odd number of items.
+pub(crate) fn skip_item(d: &mut Decoder<'_>) -> Result<(), decode::Error> {
+    let mut items = 0u64;
+    match walk(d, usize::MAX, u64::MAX, &mut items)? {
+        Walk::Items => Ok(()),
+        Walk::TooDeep => Err(too_deep()),
+        Walk::TooMany => Err(decode::Error::message("maximum CBOR item count exceeded")),
+    }
+}
+
 /// How a [`walk`] ended.
 enum Walk {
     /// The first item was read in full, holding the items counted.
@@ -88,28 +100,67 @@ enum Walk {
     TooMany,
 }
 
+#[derive(Clone, Copy)]
+enum Frame {
+    /// A definite-length container or tag with `n` items still to read.
+    Remaining(u64),
+    /// An indefinite-length array, closed by a break byte before any element.
+    ArrayIndef,
+    /// An indefinite-length map, closed by a break byte only between key-value pairs.
+    MapIndef { expecting_value: bool },
+}
+
 /// Walks the heads of the first item in `d`, stopping once an item nests deeper than `max_depth` or
 /// once more than `max_items` items have been read. `items` counts the items read however the walk
 /// ends, an error included.
 fn walk(d: &mut Decoder<'_>, max_depth: usize, max_items: u64, items: &mut u64) -> Result<Walk, decode::Error> {
-    // Items still to read per open container, innermost last: `Some(n)` for a definite-length
-    // container, `None` for an indefinite-length one that ends at a break byte. The outermost frame
-    // is the single top-level item, so an item's nesting depth is `stack.len() - 1`.
-    let mut stack: Vec<Option<u64>> = Vec::with_capacity(16);
-    stack.push(Some(1));
+    // Fast path for a top-level scalar or stray break so skipping or counting one never allocates a frame stack.
+    match d.datatype()? {
+        Type::Array | Type::ArrayIndef | Type::Map | Type::MapIndef => {},
+        Type::Tag | Type::BytesIndef | Type::StringIndef => {},
+        Type::Break => {
+            *items = items.saturating_add(1);
+            if *items > max_items {
+                return Ok(Walk::TooMany);
+            }
+            return Err(decode::Error::type_mismatch(Type::Break)
+                .with_message("unexpected break")
+                .at(d.position()));
+        },
+        _ => {
+            *items = items.saturating_add(1);
+            if *items > max_items {
+                return Ok(Walk::TooMany);
+            }
+            d.skip()?;
+            return Ok(Walk::Items);
+        },
+    }
+
+    // Open containers, innermost last. The outermost frame is the single top-level item, so an
+    // item's nesting depth is `stack.len() - 1`.
+    let mut stack: Vec<Frame> = Vec::with_capacity(16);
+    stack.push(Frame::Remaining(1));
 
     loop {
         let Some(frame) = stack.last().copied() else {
             return Ok(Walk::Items);
         };
         match frame {
-            Some(0) => {
+            Frame::Remaining(0) => {
                 stack.pop();
                 continue;
             },
-            Some(_) => {},
-            None => {
+            Frame::Remaining(_) => {},
+            Frame::ArrayIndef => {
                 if matches!(d.datatype()?, Type::Break) {
+                    d.skip()?;
+                    stack.pop();
+                    continue;
+                }
+            },
+            Frame::MapIndef { expecting_value } => {
+                if !expecting_value && matches!(d.datatype()?, Type::Break) {
                     d.skip()?;
                     stack.pop();
                     continue;
@@ -124,21 +175,29 @@ fn walk(d: &mut Decoder<'_>, max_depth: usize, max_items: u64, items: &mut u64) 
             return Ok(Walk::TooDeep);
         }
 
-        if let Some(Some(n)) = stack.last_mut() {
-            *n -= 1;
+        match stack.last_mut() {
+            Some(Frame::Remaining(n)) => *n -= 1,
+            Some(Frame::MapIndef { expecting_value }) => *expecting_value = !*expecting_value,
+            Some(Frame::ArrayIndef) | None => {},
         }
         *items = items.saturating_add(1);
         if *items > max_items {
             return Ok(Walk::TooMany);
         }
 
-        let remaining = match d.datatype()? {
-            Type::Array | Type::ArrayIndef => d.array()?,
+        let next = match d.datatype()? {
+            Type::Array | Type::ArrayIndef => match d.array()? {
+                Some(n) => Frame::Remaining(n),
+                None => Frame::ArrayIndef,
+            },
             // A map's key and value each nest at the same depth, so one frame covers both.
-            Type::Map | Type::MapIndef => d.map()?.map(|n| n.saturating_mul(2)),
+            Type::Map | Type::MapIndef => match d.map()? {
+                Some(n) => Frame::Remaining(n.saturating_mul(2)),
+                None => Frame::MapIndef { expecting_value: false },
+            },
             Type::Tag => {
                 d.tag()?;
-                Some(1)
+                Frame::Remaining(1)
             },
             // An indefinite-length string's chunks do not nest, but each is decoded separately.
             Type::BytesIndef => {
@@ -161,13 +220,18 @@ fn walk(d: &mut Decoder<'_>, max_depth: usize, max_items: u64, items: &mut u64) 
                 }
                 continue;
             },
+            Type::Break => {
+                return Err(decode::Error::type_mismatch(Type::Break)
+                    .with_message("unexpected break")
+                    .at(d.position()));
+            },
             _ => {
                 d.skip()?;
                 continue;
             },
         };
 
-        stack.push(remaining);
+        stack.push(next);
     }
 }
 
@@ -348,5 +412,36 @@ mod tests {
         for input in [&[][..], &[0x81][..], &[0x1c][..]] {
             assert!(count_data_items(input).is_err(), "counted {input:x?}");
         }
+    }
+
+    #[test]
+    fn stray_breaks_and_odd_indef_maps_are_rejected() {
+        for input in [
+            &[0xff][..],                                     // bare break
+            &[0x81, 0xff][..],                               // definite array holding a break
+            &[0xa1, 0x01, 0xff][..],                         // definite map with break as value
+            &[0xc0, 0xff][..],                               // tag wrapping a break
+            &[0xbf, 0x01, 0xff][..],                         // indefinite map missing a value
+            &[0xbf, 0x01, 0x02, 0x03, 0xff][..],             // indefinite map with 3 items
+            &[0xbf, 0x01, 0x9f, 0x02, 0xff, 0x03, 0xff][..], // nested indef array then unpaired key
+            &[0xbf, 0x01, 0x81, 0xff, 0xff][..],             // break inside definite value container
+        ] {
+            assert!(count_data_items(input).is_err(), "count_data_items accepted {input:x?}");
+            assert!(
+                count_data_items_bounded(input, MAX, u64::MAX).is_err(),
+                "count_data_items_bounded accepted {input:x?}"
+            );
+            assert!(
+                skip_item(&mut Decoder::new(input)).is_err(),
+                "skip_item accepted {input:x?}"
+            );
+        }
+
+        // Valid nested indefinite map with an indefinite array value still succeeds.
+        let valid = [0xbf, 0x01, 0x9f, 0x02, 0xff, 0xff];
+        assert_eq!(count_data_items(&valid).unwrap(), 4);
+        let mut d = Decoder::new(&valid);
+        skip_item(&mut d).unwrap();
+        assert_eq!(d.position(), valid.len());
     }
 }

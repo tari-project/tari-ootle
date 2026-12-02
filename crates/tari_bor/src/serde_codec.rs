@@ -767,15 +767,21 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                 visitor.visit_seq(Seq::new(self, Some(n)))
             },
             None => {
-                let val = visitor.visit_seq(Seq::new(self, None))?;
-                if BREAK != self.current()? {
-                    return Err(decode::Error::message(format!(
-                        "invalid indefinite tuple length, was expecting: {len}"
-                    ))
-                    .at(p)
-                    .into());
+                let (val, break_consumed) = {
+                    let mut seq = Seq::new(self, None);
+                    let val = visitor.visit_seq(&mut seq)?;
+                    (val, seq.eof)
+                };
+                if !break_consumed {
+                    if BREAK != self.current()? {
+                        return Err(decode::Error::message(format!(
+                            "invalid indefinite tuple length, was expecting: {len}"
+                        ))
+                        .at(p)
+                        .into());
+                    }
+                    self.read()?;
                 }
-                self.read()?;
                 Ok(val)
             },
         }
@@ -843,7 +849,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        self.decoder.skip()?;
+        crate::depth::skip_item(&mut self.decoder)?;
         visitor.visit_unit()
     }
 
@@ -855,11 +861,16 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 struct Seq<'a, 'de> {
     deserializer: &'a mut Deserializer<'de>,
     len: Option<u64>,
+    eof: bool,
 }
 
 impl<'a, 'de> Seq<'a, 'de> {
     fn new(d: &'a mut Deserializer<'de>, len: Option<u64>) -> Self {
-        Self { deserializer: d, len }
+        Self {
+            deserializer: d,
+            len,
+            eof: false,
+        }
     }
 }
 
@@ -871,10 +882,14 @@ impl<'de> SeqAccess<'de> for Seq<'_, 'de> {
     }
 
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
+        if self.eof {
+            return Ok(None);
+        }
         match self.len {
             None => {
                 if BREAK == self.deserializer.current()? {
                     self.deserializer.read()?;
+                    self.eof = true;
                     Ok(None)
                 } else {
                     seed.deserialize(&mut *self.deserializer).map(Some)
@@ -898,10 +913,14 @@ impl<'de> MapAccess<'de> for Seq<'_, 'de> {
     }
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+        if self.eof {
+            return Ok(None);
+        }
         match self.len {
             None => {
                 if BREAK == self.deserializer.current()? {
                     self.deserializer.read()?;
+                    self.eof = true;
                     Ok(None)
                 } else {
                     seed.deserialize(&mut *self.deserializer).map(Some)
@@ -1305,5 +1324,71 @@ mod tests {
         // the sibling array element as its payload.
         let bare_newtype_steal = [0x9f, 0x67, b'N', b'e', b'w', b't', b'y', b'p', b'e', 0x07, 0xff];
         assert!(from_slice::<Vec<SampleEnum>>(&bare_newtype_steal).is_err());
+    }
+
+    #[test]
+    fn ignored_any_rejects_stray_break_and_odd_indef_maps() {
+        assert!(from_slice::<serde::de::IgnoredAny>(&[0xff]).is_err());
+        assert!(from_slice::<Vec<serde::de::IgnoredAny>>(&[0x81, 0xff]).is_err());
+        assert!(from_slice::<serde::de::IgnoredAny>(&[0xbf, 0x01, 0xff]).is_err());
+
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        struct OnlyB {
+            b: u8,
+        }
+        // Indefinite map {"a": <break>, "b": 1} must reject the stray break for unknown field "a".
+        let smuggled = [0xbf, 0x61, b'a', 0xff, 0x61, b'b', 0x01, 0xff];
+        assert!(from_slice::<OnlyB>(&smuggled).is_err());
+
+        // Indefinite @cbor:int map with a stray break as an unknown field's value must be rejected.
+        let cbor_int_smuggled = [
+            0xbf, 0x65, b'@', b'c', b'b', b'o', b'r', 0x63, b'i', b'n', b't', 0x61, b'x', 0xff, 0x65, b'v', b'a', b'l',
+            b'u', b'e', 0x61, b'7', 0xff,
+        ];
+        assert!(from_slice::<crate::Value>(&cbor_int_smuggled).is_err());
+    }
+
+    #[test]
+    fn indef_tuple_with_exhausting_visitor_does_not_double_read_break() {
+        use crate::Value;
+
+        // {"@cbor": "map", "entries": [[_ 1, 2]]} — MapEntryPairSeed calls deserialize_tuple(2)
+        // and probes once more for a trailing element, consuming the pair's break inside SeqAccess.
+        let def_entries = [
+            0xa2, 0x65, b'@', b'c', b'b', b'o', b'r', 0x63, b'm', b'a', b'p', 0x67, b'e', b'n', b't', b'r', b'i', b'e',
+            b's', 0x81, 0x9f, 0x01, 0x02, 0xff,
+        ];
+        assert_eq!(
+            from_slice::<Value>(&def_entries).unwrap(),
+            Value::Map(vec![(Value::Integer(1), Value::Integer(2))])
+        );
+
+        // {"@cbor": "map", "entries": [_ [_ 1, 2], [_ 3, 4]]} — outer indefinite array's break
+        // must not be stolen by the inner tuple's break check.
+        let indef_entries = [
+            0xa2, 0x65, b'@', b'c', b'b', b'o', b'r', 0x63, b'm', b'a', b'p', 0x67, b'e', b'n', b't', b'r', b'i', b'e',
+            b's', 0x9f, 0x9f, 0x01, 0x02, 0xff, 0x9f, 0x03, 0x04, 0xff, 0xff,
+        ];
+        assert_eq!(
+            from_slice::<Value>(&indef_entries).unwrap(),
+            Value::Map(vec![
+                (Value::Integer(1), Value::Integer(2)),
+                (Value::Integer(3), Value::Integer(4)),
+            ])
+        );
+
+        // Extra element in an indefinite pair still fails.
+        let extra_elem = [
+            0xa2, 0x65, b'@', b'c', b'b', b'o', b'r', 0x63, b'm', b'a', b'p', 0x67, b'e', b'n', b't', b'r', b'i', b'e',
+            b's', 0x81, 0x9f, 0x01, 0x02, 0x03, 0xff,
+        ];
+        assert!(from_slice::<Value>(&extra_elem).is_err());
+
+        // Missing break byte in an indefinite pair still fails.
+        let missing_break = [
+            0xa2, 0x65, b'@', b'c', b'b', b'o', b'r', 0x63, b'm', b'a', b'p', 0x67, b'e', b'n', b't', b'r', b'i', b'e',
+            b's', 0x81, 0x9f, 0x01, 0x02,
+        ];
+        assert!(from_slice::<Value>(&missing_break).is_err());
     }
 }

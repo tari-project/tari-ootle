@@ -109,18 +109,6 @@ function Account({
   );
 }
 
-export function clampAccountPage(page: number, total: bigint | number, rowsPerPage: number): number {
-  if (rowsPerPage <= 0) {
-    return 0;
-  }
-  const totalCount = typeof total === "bigint" ? Number(total) : total;
-  if (!Number.isFinite(totalCount) || totalCount <= 0) {
-    return 0;
-  }
-  const maxPage = Math.max(0, Math.ceil(totalCount / rowsPerPage) - 1);
-  return Math.min(Math.max(0, page), maxPage);
-}
-
 function Accounts() {
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(10);
@@ -131,20 +119,21 @@ function Accounts() {
     fee: "",
   });
   const {
-    data: dataAccountsList,
+    data: fetchedAccountsList,
     isLoading: isLoadingAccountsList,
     isError: isErrorAccountsList,
     error: errorAccountsList,
   } = useAccountsList(page * rowsPerPage, rowsPerPage);
 
-  const totalAccounts = Number(dataAccountsList?.total ?? 0n);
-  const effectivePage = dataAccountsList ? clampAccountPage(page, dataAccountsList.total, rowsPerPage) : page;
-
+  const [lastAccountsList, setLastAccountsList] = useState(fetchedAccountsList);
   useEffect(() => {
-    if (dataAccountsList && page !== effectivePage) {
-      setPage(effectivePage);
+    if (fetchedAccountsList) {
+      setLastAccountsList(fetchedAccountsList);
     }
-  }, [dataAccountsList, page, effectivePage]);
+  }, [fetchedAccountsList]);
+  const dataAccountsList = fetchedAccountsList ?? lastAccountsList;
+  const totalAccounts = Number(dataAccountsList?.total ?? 0n);
+  const isInitialLoading = isLoadingAccountsList && !dataAccountsList;
 
   const handleChangePage = (_event: unknown, newPage: number) => {
     setPage(newPage);
@@ -251,11 +240,11 @@ function Accounts() {
         )}
       </BoxHeading2>
       <FetchStatusCheck
-        isLoading={isLoadingAccountsList}
+        isLoading={isInitialLoading}
         isError={isErrorAccountsList}
         errorMessage={errorAccountsList?.message || "Error fetching data"}
       >
-        <Fade in={!isLoadingAccountsList && !isErrorAccountsList}>
+        <Fade in={!isInitialLoading && !isErrorAccountsList}>
           <TableContainer>
             <Table>
               <TableHead>
@@ -286,7 +275,7 @@ function Accounts() {
                 component="div"
                 count={totalAccounts}
                 rowsPerPage={rowsPerPage}
-                page={effectivePage}
+                page={page}
                 onPageChange={handleChangePage}
                 onRowsPerPageChange={handleChangeRowsPerPage}
               />

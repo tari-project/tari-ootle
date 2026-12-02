@@ -101,6 +101,10 @@ impl<TStore: StateReader> WorkingStateStore<TStore> {
         Ok(())
     }
 
+    /// Runs `callback` on the value behind `lock_id`. On `Ok(Some(_))`, the value is promoted to
+    /// `new_substates`; on `Ok(None)` or `Err(_)`, it is restored to `loaded_substates` so the lock
+    /// remains valid. On `Err(_)`, any partial writes made before the callback failed remain in the
+    /// restored value, so callers must treat callback errors as fatal to the working state.
     pub fn mutate_locked_substate_with<
         R,
         F: FnOnce(&SubstateId, &mut SubstateValue) -> Result<Option<R>, RuntimeError>,
@@ -124,17 +128,21 @@ impl<TStore: StateReader> WorkingStateStore<TStore> {
                     None => Ok(None),
                 };
             }
-            return match callback(lock.substate_id(), substate.substate_value_mut())? {
-                Some(ret) => {
+            return match callback(lock.substate_id(), substate.substate_value_mut()) {
+                Ok(Some(ret)) => {
                     self.new_substates
                         .insert(lock.substate_id().clone(), substate.into_substate_value());
                     Ok(Some(ret))
                 },
-                None => {
+                Ok(None) => {
                     // It is undefined (i.e. a bug) to mutate the state and return None from the callback.
                     // We do not explicitly assert this however for performance reasons.
                     self.loaded_substates.insert(lock.substate_id().clone(), substate);
                     Ok(None)
+                },
+                Err(err) => {
+                    self.loaded_substates.insert(lock.substate_id().clone(), substate);
+                    Err(err)
                 },
             };
         }
@@ -495,5 +503,28 @@ mod tests {
         let mut store = store_holding(slice::from_ref(&id), &[]);
 
         store.try_lock(id, LockFlag::Write).unwrap();
+    }
+
+    #[test]
+    fn failed_mutation_preserves_loaded_substate_under_write_lock() {
+        let id = tombstone_id(7);
+        let mut store = store_holding(slice::from_ref(&id), &[]);
+
+        let lock_id = store.try_lock(id.clone(), LockFlag::Write).unwrap();
+        let err = store
+            .mutate_locked_substate_with::<(), _>(lock_id, |_, _| {
+                Err(RuntimeError::LockSubstateMismatch {
+                    lock_id,
+                    id: id.clone(),
+                    expected_type: "Component",
+                })
+            })
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::LockSubstateMismatch { .. }), "{err}");
+        assert!(store.mutated_substates().is_empty());
+
+        let (locked_id, loaded) = store.get_locked_substate(lock_id).unwrap();
+        assert_eq!(locked_id, id);
+        assert_eq!(loaded.as_claimed_output_tombstone().unwrap().value, 1);
     }
 }

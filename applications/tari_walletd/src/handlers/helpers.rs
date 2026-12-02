@@ -109,8 +109,10 @@ async fn wait_for_result_and_account_unbounded(
             _ => {},
         }
         if let Some(ref result) = maybe_result {
-            // If accept, we wait for the account. If reject we return immediately
-            if (result.finalize.result.is_any_accept() && maybe_account.is_some()) || result.finalize.result.is_reject()
+            // On full accept we wait for the account update; any rejection (including AcceptFeeRejectRest) returns
+            // immediately.
+            if (result.finalize.result.is_accept() && maybe_account.is_some()) ||
+                result.finalize.result.any_reject().is_some()
             {
                 return Ok((maybe_result.unwrap(), maybe_account));
             }
@@ -522,5 +524,47 @@ mod tests {
                 "expected '{invalid}' to be rejected"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_fee_reject_rest_returns_immediately_without_waiting_for_account_event() {
+        use tari_engine_types::{
+            commit_result::{FinalizeResult, RejectReason, TransactionResult},
+            fees::FeeReceipt,
+            substate::SubstateDiff,
+        };
+        use tari_ootle_wallet_sdk::models::TransactionStatus;
+        use tari_template_lib_types::Hash32;
+
+        let (sender, mut events) = broadcast::channel::<WalletEvent>(4);
+        let transaction_id = TransactionId::new([7; 32]);
+        let account = ComponentAddress::from_array([8; 32]);
+
+        let finalize = FinalizeResult::new(
+            Hash32::zero(),
+            vec![],
+            vec![],
+            TransactionResult::AcceptFeeRejectRest(
+                SubstateDiff::new(),
+                RejectReason::execution_failure_unclassified("main intent failed"),
+            ),
+            FeeReceipt::default(),
+        );
+        sender
+            .send(WalletEvent::TransactionFinalized(TransactionFinalizedEvent {
+                transaction_id,
+                finalize,
+                final_fee: 100,
+                status: TransactionStatus::OnlyFeeAccepted,
+            }))
+            .unwrap();
+
+        let started = tokio::time::Instant::now();
+        let (finalized, maybe_account) = wait_for_result_and_account(&mut events, &transaction_id, &account)
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(maybe_account.is_none());
+        assert!(finalized.finalize.any_reject().is_some());
     }
 }

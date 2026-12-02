@@ -4,6 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -22,7 +23,7 @@ use tari_ootle_common_types::{
     NumPreshards,
     ShardGroup,
     VotePower,
-    committee::{Committee, CommitteeMember},
+    committee::{Committee, CommitteeInfo, CommitteeMember},
     optional::Optional,
     shard::Shard,
 };
@@ -618,7 +619,11 @@ where TConsensusSpec: ConsensusSpec<Addr = PeerAddress>
 
     /// Syncs `shard_group` to the checkpoint ending the epoch before `current_epoch`, for a node outside its
     /// committee that joins it at a later epoch. A later presync or the member sync at activation extends the state.
-    async fn presync_inner(&mut self, shard_group: ShardGroup, current_epoch: Epoch) -> Result<(), RpcStateSyncError> {
+    async fn presync_inner(
+        &mut self,
+        shard_group: ShardGroup,
+        current_epoch: Epoch,
+    ) -> Result<bool, RpcStateSyncError> {
         info!(target: LOG_TARGET, "🛜 Presyncing {shard_group} at epoch {current_epoch}");
         let our_address = PeerAddress::from(self.signer_service.public_key().clone());
         let Some((committee_info, committee)) =
@@ -628,7 +633,7 @@ where TConsensusSpec: ConsensusSpec<Addr = PeerAddress>
                 target: LOG_TARGET,
                 "🛜 No active committee for {shard_group} at epoch {current_epoch}; skipping presync."
             );
-            return Ok(());
+            return Ok(false);
         };
         self.sync_shard_group(
             current_epoch,
@@ -637,7 +642,8 @@ where TConsensusSpec: ConsensusSpec<Addr = PeerAddress>
             &committee,
             &our_address,
         )
-        .await
+        .await?;
+        Ok(true)
     }
 
     /// Syncs `local_shard_group` and the global shard to the checkpoint of the epoch before `current_epoch`.
@@ -1201,6 +1207,11 @@ where TConsensusSpec: ConsensusSpec<Addr = PeerAddress> + Send + Sync + 'static
             return Ok(PresyncStatus::Synced);
         }
         match self.presync_inner(shard_group, epoch).await {
+            Ok(false) => {
+                self.stats = StateSyncStats::default();
+                Ok(PresyncStatus::Synced)
+            },
+            Ok(true) => self.report_sync("Presync", Ok(())).map(|()| PresyncStatus::Synced),
             Err(RpcStateSyncError::CheckpointNotAvailable {
                 epoch: checkpoint_epoch,
             }) => {
@@ -1211,7 +1222,7 @@ where TConsensusSpec: ConsensusSpec<Addr = PeerAddress> + Send + Sync + 'static
                 self.stats = StateSyncStats::default();
                 Ok(PresyncStatus::CheckpointNotAvailable)
             },
-            result => self.report_sync("Presync", result).map(|()| PresyncStatus::Synced),
+            Err(err) => self.report_sync("Presync", Err(err)).map(|()| PresyncStatus::Synced),
         }
     }
 }
@@ -1305,13 +1316,7 @@ async fn presync_target<TEpochManager: EpochManagerReader<Addr = PeerAddress>>(
     epoch_manager: &TEpochManager,
     current_epoch: Epoch,
     shard_group: ShardGroup,
-) -> Result<
-    Option<(
-        tari_ootle_common_types::committee::CommitteeInfo,
-        std::sync::Arc<Committee<PeerAddress>>,
-    )>,
-    RpcStateSyncError,
-> {
+) -> Result<Option<(CommitteeInfo, Arc<Committee<PeerAddress>>)>, RpcStateSyncError> {
     let Some(committee_info) = epoch_manager
         .get_committee_info(current_epoch, shard_group)
         .await
@@ -2001,7 +2006,7 @@ mod tests {
                 1,
                 shard_group,
                 epoch,
-                tari_ootle_common_types::VotePower::of(0),
+                VotePower::of(0),
             ))
         }
 
@@ -2044,6 +2049,8 @@ mod tests {
             unimplemented!()
         }
 
+        // Returns NoEpochFound before `registered_from` and models a transport failure (SendError) from that epoch
+        // onward so `presync_target` tests can cover both paths.
         async fn get_committee_by_shard_group(
             &self,
             epoch: Epoch,

@@ -118,17 +118,7 @@ where
         {
             return Ok(ConsensusStateEvent::PresyncComplete { epoch });
         }
-        let Some(pending) = context.epoch_manager.get_pending_activation().await? else {
-            return Ok(ConsensusStateEvent::PresyncComplete { epoch });
-        };
-        if pending.shard_group != shard_group {
-            debug!(
-                target: LOG_TARGET,
-                "Pending activation shard group updated from {shard_group} to {} at {epoch}",
-                pending.shard_group
-            );
-        }
-        match context.state_sync.presync(pending.shard_group, epoch).await? {
+        match context.state_sync.presync(shard_group, epoch).await? {
             PresyncStatus::Synced => Ok(ConsensusStateEvent::PresyncComplete { epoch }),
             PresyncStatus::CheckpointNotAvailable => {
                 time::sleep(PRESYNC_RETRY_DELAY).await;

@@ -110,7 +110,7 @@ describe("bigintToDecimalString", () => {
     expect(bigintToDecimalString(-5n, 6)).toBe("-0.000005");
   });
 
-  it("uses exact BigInt powers of ten for high divisibility", () => {
+  it("formats 18-decimal values", () => {
     expect(bigintToDecimalString(123_456_789_012_345_678_901n, 18)).toBe("123.456789012345678901");
     expect(bigintToDecimalString(-1n, 18)).toBe("-0.000000000000000001");
   });

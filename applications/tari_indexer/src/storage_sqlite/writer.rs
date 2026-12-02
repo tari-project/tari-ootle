@@ -56,7 +56,7 @@ use crate::{
             first_above,
         },
         reader::SqliteStoreReadTransaction,
-        serialization::{encode_committed, serialize_hex, serialize_json},
+        serialization::{decode_committed, encode_committed, serialize_hex, serialize_json},
     },
     store::{
         IndexerStoreReadTransaction,
@@ -917,18 +917,19 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
         }
 
         // A committee member that is behind can answer with a version below the head already held.
-        let cached: Option<(Option<i64>, bool, i64)> = substate_cache::table
+        let cached: Option<(Option<i64>, bool, i64, Vec<u8>)> = substate_cache::table
             .select((
                 substate_cache::version,
                 substate_cache::verified,
                 substate_cache::cached_at,
+                substate_cache::substate_result,
             ))
             .filter(substate_cache::substate_id.eq(&id))
             .first(self.connection())
             .optional()
             .map_err(|e| StorageError::general(OPERATION, e))?;
 
-        if let Some((cached_version, cached_verified, cached_at)) = cached {
+        if let Some((cached_version, cached_verified, cached_at, cached_result)) = cached {
             // A proof attests that a version existed, never that it is current, so a verified head is a
             // lower bound on the real one and nothing may walk it back: a committee member that is
             // behind can prove an older version against an older signed root, and the trusted-root ring
@@ -940,9 +941,21 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
             let outranked = entry.verified && !cached_verified;
             let aged_out = !cached_verified && unix_timestamp().saturating_sub(cached_at) > head_ttl.as_secs() as i64;
             // A substate that does not exist ranks below every version, which `Option`'s own ordering
-            // gives: nonexistence yields to any head, and any head displaces it.
-            if cached_version > version && !outranked && !aged_out {
-                return Ok(false);
+            // gives: nonexistence yields to any head, and any head displaces it. At the same version,
+            // `Down` outranks `Up` because a spent version cannot become live again.
+            if !outranked && !aged_out {
+                if cached_version > version {
+                    return Ok(false);
+                }
+                if cached_version == version &&
+                    version.is_some() &&
+                    matches!(entry.substate_result, SubstateResult::Up { .. })
+                {
+                    let cached_result: SubstateResult = decode_committed(&cached_result)?;
+                    if matches!(cached_result, SubstateResult::Down { .. }) {
+                        return Ok(false);
+                    }
+                }
             }
         }
 
@@ -1199,7 +1212,9 @@ impl SqliteStoreWriteTransaction<'_> {
             .on_conflict(substate_cache_invalidations::substate_id)
             .do_update()
             .set((
-                substate_cache_invalidations::state_version.eq(state_version.as_u64() as i64),
+                substate_cache_invalidations::state_version.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                    "max(state_version, excluded.state_version)",
+                )),
                 // A floor only ever rises. The transitions of one batch arrive in no stated order,
                 // and a destroy of the version below a creation must not lower what the creation
                 // showed.

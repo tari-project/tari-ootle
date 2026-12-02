@@ -676,4 +676,68 @@ mod tests {
             Some(SubstateVersion::new(6))
         );
     }
+
+    /// A cached `Down` head cannot be overwritten by a live `Up` write at the same version from a
+    /// lagging committee member.
+    #[tokio::test]
+    async fn a_cached_down_head_refuses_a_live_write_at_the_same_version() {
+        let (_d, cache, id) = cache_with_head(SubstateVersion::new(6), true).await;
+        assert!(matches!(
+            cache.read(&id).await.unwrap().unwrap().substate_result,
+            SubstateResult::Down { version } if version == SubstateVersion::new(6)
+        ));
+
+        write_live_head(&cache, &id, SubstateVersion::new(6), 101).await;
+        assert!(matches!(
+            cache.read(&id).await.unwrap().unwrap().substate_result,
+            SubstateResult::Down { version } if version == SubstateVersion::new(6)
+        ));
+
+        write_live_head(&cache, &id, SubstateVersion::new(7), 101).await;
+        assert!(matches!(
+            cache.read(&id).await.unwrap().unwrap().substate_result,
+            SubstateResult::Up { .. }
+        ));
+        assert_eq!(
+            cache.read(&id).await.unwrap().unwrap().version,
+            Some(SubstateVersion::new(7))
+        );
+    }
+
+    /// Retiring ahead of the stream at an older watermark must not lower the journal's
+    /// `state_version` below one already recorded.
+    #[tokio::test]
+    async fn retiring_ahead_from_an_older_watermark_does_not_regress_the_journal_state_version() {
+        use tari_engine_types::{
+            non_fungible::NonFungibleContainer,
+            substate::{Substate, SubstateValue},
+        };
+
+        let (_d, cache, id) = cache_with_nonexistence(true).await;
+
+        let stream_invalidation = SubstateCacheInvalidation::created(&id, SubstateVersion::ZERO).unwrap();
+        cache
+            .store
+            .with_write_tx(move |tx| {
+                tx.substate_cache_retire_ahead(vec![(stream_invalidation, StateVersion::new(150))])
+            })
+            .await
+            .unwrap();
+
+        let mut diff = SubstateDiff::new();
+        diff.up(
+            id.clone(),
+            Substate::new(
+                SubstateVersion::ZERO,
+                SubstateValue::NonFungible(NonFungibleContainer::no_data()),
+            ),
+        );
+        cache.retire_committed(&diff).await.unwrap();
+
+        write_nonexistence(&cache, &id, 120).await;
+        assert!(cache.read(&id).await.unwrap().is_none());
+
+        write_nonexistence(&cache, &id, 150).await;
+        assert!(cache.read(&id).await.unwrap().is_some());
+    }
 }

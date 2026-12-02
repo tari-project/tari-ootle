@@ -63,21 +63,33 @@ impl<'a, P: WalletProvider<Wallet = OotleWallet>> StealthTransfer<'a, P> {
         let statement_signer = match input_owners.next() {
             None => self.provider.wallet().default_address().clone(),
             Some(first) => {
-                if input_owners.any(|addr| addr != first) {
-                    return Err(StealthProviderError::UnexpectedError {
-                        details: "A single stealth transfer cannot spend inputs owned by different key providers"
-                            .to_string(),
-                    }
+                if let Some(other) = input_owners.find(|addr| *addr != first) {
+                    return Err(StealthProviderError::InvalidInput(
+                        InvalidStealthInputError::MixedInputOwners {
+                            first: first.clone(),
+                            other: other.clone(),
+                        },
+                    )
                     .into());
                 }
                 first.clone()
             },
         };
-        let resource_view_key = self
-            .spec
-            .outputs
-            .iter()
-            .find_map(|output| output.resource_view_key.clone());
+        let resource_view_key = match self.spec.outputs.first() {
+            None => None,
+            Some(first) => {
+                if self
+                    .spec
+                    .outputs
+                    .iter()
+                    .skip(1)
+                    .any(|output| output.resource_view_key != first.resource_view_key)
+                {
+                    return Err(StealthProviderError::InconsistentResourceViewKey.into());
+                }
+                first.resource_view_key.clone()
+            },
+        };
 
         let (resolved_inputs, signatures) = self.resolve_inputs().await?;
 
@@ -407,11 +419,12 @@ mod tests {
         }
     }
 
-    /// Mint `count` stealth outputs owned by a fresh key provider and serve them as spendable UTXO substates.
-    async fn provider_owning(count: usize) -> (FixedSubstateProvider, Address, Vec<StealthUnspentOutput>) {
-        let key_provider = PrivateKeyProvider::random(Network::LocalNet);
+    /// Mint `count` stealth outputs owned by `key_provider` as spendable UTXO substates.
+    async fn mint_substates_for(
+        key_provider: &PrivateKeyProvider,
+        count: usize,
+    ) -> (HashMap<SubstateId, Substate>, Vec<StealthUnspentOutput>) {
         let address = key_provider.address().clone();
-
         let specs = (0..count)
             .map(|i| {
                 Output::new(
@@ -444,13 +457,21 @@ mod tests {
                 (id, Substate::new(SubstateVersion::ZERO, utxo))
             })
             .collect();
+        (substates, statement.outputs)
+    }
+
+    /// Mint `count` stealth outputs owned by a fresh key provider and serve them as spendable UTXO substates.
+    async fn provider_owning(count: usize) -> (FixedSubstateProvider, Address, Vec<StealthUnspentOutput>) {
+        let key_provider = PrivateKeyProvider::random(Network::LocalNet);
+        let address = key_provider.address().clone();
+        let (substates, outputs) = mint_substates_for(&key_provider, count).await;
 
         let provider = FixedSubstateProvider {
             wallet: OotleWallet::from(key_provider),
             address: address.clone(),
             substates,
         };
-        (provider, address, statement.outputs)
+        (provider, address, outputs)
     }
 
     /// An unnamed receiver is whichever key seals, so the badge the engine demands is one the transaction signs with.
@@ -625,6 +646,29 @@ mod tests {
 
         assert!(statement.outputs_statement.outputs[0].output.viewable_balance_proof.is_some());
         validate_transfer(&statement, Some(&view_pk)).expect("statement must validate against resource view key");
+
+        // Outputs disagreeing on resource_view_key fail up front with InconsistentResourceViewKey.
+        let err = StealthTransfer::new(TARI_TOKEN, &provider)
+            .spend_stealth_input(address.clone(), minted[0].output.commitment)
+            .to_stealth_output(
+                Output::new(address.clone(), TARI_TOKEN, NonZeroU64::new(500_000).expect("non-zero"))
+                    .with_resource_view_key(view_pk),
+            )
+            .to_stealth_output(Output::new(
+                address,
+                TARI_TOKEN,
+                NonZeroU64::new(500_000).expect("non-zero"),
+            ))
+            .prepare()
+            .await
+            .expect_err("outputs disagreeing on resource_view_key must fail");
+        assert!(
+            matches!(
+                err,
+                crate::wallet::WalletError::StealthProvider(StealthProviderError::InconsistentResourceViewKey)
+            ),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]
@@ -634,40 +678,20 @@ mod tests {
         let second_signer = PrivateKeyProvider::random(Network::LocalNet);
         let second_addr = second_signer.address().clone();
 
-        let (statement, _) = second_signer
-            .generate_outputs_statement(
-                vec![Output::new(
-                    second_addr.clone(),
-                    TARI_TOKEN,
-                    NonZeroU64::new(1_000_000).expect("non-zero"),
-                )],
-                None,
-            )
-            .await
-            .expect("minting stealth output for second signer must succeed");
-        let minted = &statement.outputs[0];
-        let utxo_id = SubstateId::from(UtxoAddress::new(TARI_TOKEN, minted.output.commitment.into()));
-        let utxo = Utxo::new(UtxoOutput {
-            output: OutputBody {
-                public_nonce: minted.output.sender_public_nonce,
-                encrypted_data: minted.output.encrypted_data.clone(),
-                minimum_value_promise: minted.output.minimum_value_promise,
-                viewable_balance: None,
-            },
-            auth: SpendAuthorization::Key(*second_addr.account_public_key()),
-            tag: UtxoTag::new(0),
-        });
+        let (mut substates, default_minted) = mint_substates_for(&default_signer, 1).await;
+        let (second_substates, second_minted) = mint_substates_for(&second_signer, 1).await;
+        substates.extend(second_substates);
 
         let mut wallet = OotleWallet::from(default_signer);
         wallet.register_key_provider(second_signer);
         let provider = FixedSubstateProvider {
             wallet,
             address: default_addr.clone(),
-            substates: HashMap::from([(utxo_id, Substate::new(SubstateVersion::ZERO, utxo))]),
+            substates,
         };
 
         let (prepared, requirements) = StealthTransfer::new(TARI_TOKEN, &provider)
-            .spend_stealth_input(second_addr.clone(), minted.output.commitment)
+            .spend_stealth_input(second_addr.clone(), second_minted[0].output.commitment)
             .to_stealth_output(Output::new(
                 second_addr.clone(),
                 TARI_TOKEN,
@@ -683,13 +707,21 @@ mod tests {
         };
         assert_eq!(seal_signer.signer(), &second_addr);
 
-        // Mixing inputs from two different key providers in one transfer is rejected cleanly.
+        // Mixing distinct inputs from two different key providers fails with MixedInputOwners.
         let err = StealthTransfer::new(TARI_TOKEN, &provider)
-            .spend_stealth_input(default_addr, minted.output.commitment)
-            .spend_stealth_input(second_addr, minted.output.commitment)
+            .spend_stealth_input(default_addr.clone(), default_minted[0].output.commitment)
+            .spend_stealth_input(second_addr.clone(), second_minted[0].output.commitment)
             .prepare()
             .await
             .expect_err("mixed key-provider owners must be rejected");
-        assert!(err.to_string().contains("different key providers"), "unexpected error: {err}");
+        assert!(
+            matches!(
+                err,
+                crate::wallet::WalletError::StealthProvider(StealthProviderError::InvalidInput(
+                    InvalidStealthInputError::MixedInputOwners { ref first, ref other }
+                )) if first == &default_addr && other == &second_addr
+            ),
+            "unexpected error: {err}"
+        );
     }
 }

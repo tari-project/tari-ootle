@@ -7,6 +7,8 @@ use tari_template_lib_types::{
     crypto::{PedersenCommitmentBytes, RistrettoPublicKeyBytes},
 };
 
+use crate::Address;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StealthProviderError {
     #[error("Crypto error generating proof: {0}")]
@@ -48,6 +50,8 @@ pub enum StealthProviderError {
     },
     #[error("L1 burn claim fee ({max_fee}) is greater than or equal to the claimed amount ({claimed})")]
     BurnClaimFeeTooHigh { claimed: u64, max_fee: u64 },
+    #[error("Stealth transfer outputs disagree on resource_view_key")]
+    InconsistentResourceViewKey,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -58,4 +62,6 @@ pub enum InvalidStealthInputError {
     UtxoIsFrozen { address: UtxoAddress },
     #[error("Input UTXO {address} is burnt and cannot be spent")]
     UtxoIsBurnt { address: UtxoAddress },
+    #[error("Stealth transfer inputs are owned by different key providers: {first} and {other}")]
+    MixedInputOwners { first: Address, other: Address },
 }

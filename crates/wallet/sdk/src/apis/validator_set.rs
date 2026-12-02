@@ -51,7 +51,6 @@ const LOG_TARGET: &str = "tari::ootle::wallet_sdk::apis::validator_set";
 /// in every epoch.
 pub const WALK_SHARD: Shard = Shard::first();
 
-
 /// How long the walk must fail on every sync before the wallet re-anchors in its place, whatever the gap.
 const REANCHOR_AFTER_FAILING_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 

@@ -67,7 +67,6 @@ const CHECKPOINTS_PER_REQUEST: u32 = 100;
 /// How long the latest trusted validator set judges the freshness of reads before the provider brings it up to date.
 const SYNC_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
-
 /// How long the walk must fail on every sync before the provider re-anchors in its place, whatever the gap.
 const REANCHOR_AFTER_FAILING_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 

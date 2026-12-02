@@ -12,7 +12,8 @@ pub const DEFAULT_MAX_WALK_EPOCHS: u64 = 504;
 
 /// The shortest a light client allows that an epoch lasted on average when judging whether it could have fallen behind
 /// by a claimed gap of more than [`DEFAULT_MAX_WALK_EPOCHS`]: three quarters of the 20 minute epoch of ten base layer
-/// blocks at the two minute target.
+/// blocks at the two minute target. Difficulty adjustment keeps the average over hundreds of epochs near the target.
+/// Epochs that run faster only delay a re-anchor to the 24-hour failure fallback.
 pub const MIN_EPOCH_DURATION: Duration = Duration::from_secs(15 * 60);
 
 /// How a light client catches up from its trusted validator set to the latest checkpoint an indexer serves.

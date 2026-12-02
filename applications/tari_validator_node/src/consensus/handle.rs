@@ -35,6 +35,15 @@ impl ConsensusHandle {
     #[cfg(test)]
     pub(crate) fn for_test(events: &broadcast::Sender<HotstuffEvent>) -> Self {
         let (_, rx_current_state) = watch::channel(Default::default());
+        Self::for_test_with_state(events, rx_current_state)
+    }
+
+    /// A handle to a consensus with a caller-controlled state, publishing its events on `events`.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_state(
+        events: &broadcast::Sender<HotstuffEvent>,
+        rx_current_state: watch::Receiver<ConsensusCurrentState>,
+    ) -> Self {
         let (tx_new_transaction, _) = mpsc::channel(1);
         Self::new(
             rx_current_state,

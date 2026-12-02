@@ -61,12 +61,27 @@ const MAX_CONCURRENT_PREWARM_WAITS: usize = 64;
 pub const MEM_MAX_TRANSACTIONS_DEDUP: usize = 1_000_000;
 
 pub(super) trait Gossip {
+    async fn next_message(&mut self) -> Option<Result<IncomingMessage, MempoolError>>;
+    async fn subscribe(&mut self) -> Result<(), MempoolError>;
+    async fn unsubscribe(&mut self) -> Result<(), MempoolError>;
     async fn report(&mut self, validation: GossipValidation, acceptance: MessageAcceptance);
     async fn forward(&mut self, msg: NewTransactionMessage) -> Result<(), MempoolError>;
     fn get_num_incoming_messages(&self) -> usize;
 }
 
 impl Gossip for MempoolGossip {
+    async fn next_message(&mut self) -> Option<Result<IncomingMessage, MempoolError>> {
+        Self::next_message(self).await
+    }
+
+    async fn subscribe(&mut self) -> Result<(), MempoolError> {
+        Self::subscribe(self).await
+    }
+
+    async fn unsubscribe(&mut self) -> Result<(), MempoolError> {
+        Self::unsubscribe(self).await
+    }
+
     async fn report(&mut self, validation: GossipValidation, acceptance: MessageAcceptance) {
         Self::report(self, validation, acceptance).await;
     }
@@ -126,8 +141,17 @@ where
         }
     }
 
+}
+
+impl<TValidator, TStateStore, TGossip> MempoolService<TValidator, TStateStore, TGossip>
+where
+    TValidator: Validator<Transaction, Context = Epoch, Error = TransactionValidationError>,
+    TStateStore: StateStore,
+    TGossip: Gossip,
+{
     pub async fn run(mut self) -> anyhow::Result<()> {
         let mut consensus_events = self.consensus_handle.subscribe_to_hotstuff_events()?;
+        self.reconcile_gossip_subscription().await?;
 
         loop {
             tokio::select! {
@@ -137,7 +161,7 @@ where
                         None => {
                             info!(target: LOG_TARGET, "Mempool request channel closed, shutting down");
                             break;
-                        }
+                        },
                     }
                 },
                 result = self.gossip.next_message() => {
@@ -146,38 +170,21 @@ where
                             if let Err(e) = self.handle_new_transaction_from_remote(msg).await {
                                 warn!(target: LOG_TARGET, "Mempool rejected transaction: {}", e);
                             }
-                        }
+                        },
                         None => {
                             info!(target: LOG_TARGET, "Gossip channel closed, shutting down mempool service");
                             break;
-                        }
-                    };
-                }
-                event = consensus_events.recv() => {
-                    match event {
-                        Ok(HotstuffEvent::EpochChanged { epoch, registered_shard_group})  => {
-                            if registered_shard_group.is_some() {
-                                info!(target: LOG_TARGET, "Mempool service subscribing to transaction gossip in {epoch}");
-                                self.gossip.subscribe().await?;
-                            } else {
-                                info!(target: LOG_TARGET, "Not registered for epoch {epoch}, unsubscribing from gossip if necessary");
-                                self.gossip.unsubscribe().await?;
-                            }
                         },
-                        Ok(_) => {},
-                        Err(broadcast::error::RecvError::Lagged(n)) => {
-                            warn!(target: LOG_TARGET, "Missed {} consensus events", n);
-                        }
-                        Err(broadcast::error::RecvError::Closed) => {
-                            info!(target: LOG_TARGET, "Consensus event channel closed, shutting down mempool service");
-                            break;
-                        }
+                    };
+                },
+                event = consensus_events.recv() => {
+                    if !self.handle_consensus_event(event).await? {
+                        break;
                     }
                 },
-
                 else => {
                     break;
-                }
+                },
             }
         }
 
@@ -186,14 +193,62 @@ where
         info!(target: LOG_TARGET, "💤 Mempool service shutting down");
         Ok(())
     }
-}
 
-impl<TValidator, TStateStore, TGossip> MempoolService<TValidator, TStateStore, TGossip>
-where
-    TValidator: Validator<Transaction, Context = Epoch, Error = TransactionValidationError>,
-    TStateStore: StateStore,
-    TGossip: Gossip,
-{
+    async fn reconcile_gossip_subscription(&mut self) -> Result<(), MempoolError> {
+        if self.consensus_handle.is_running() {
+            info!(
+                target: LOG_TARGET,
+                "Mempool service subscribing to transaction gossip for active consensus",
+            );
+            self.gossip.subscribe().await
+        } else {
+            self.gossip.unsubscribe().await
+        }
+    }
+
+    async fn handle_consensus_event(
+        &mut self,
+        event: Result<HotstuffEvent, broadcast::error::RecvError>,
+    ) -> Result<bool, MempoolError> {
+        match event {
+            Ok(HotstuffEvent::EpochChanged {
+                epoch,
+                registered_shard_group,
+            }) => {
+                if registered_shard_group.is_some() {
+                    info!(
+                        target: LOG_TARGET,
+                        "Mempool service subscribing to transaction gossip in {epoch}"
+                    );
+                    self.gossip.subscribe().await?;
+                } else {
+                    info!(
+                        target: LOG_TARGET,
+                        "Not registered for epoch {epoch}, unsubscribing from gossip if necessary"
+                    );
+                    self.gossip.unsubscribe().await?;
+                }
+            },
+            Ok(_) => {},
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                warn!(
+                    target: LOG_TARGET,
+                    "Missed {} consensus events; reconciling transaction gossip subscription",
+                    n,
+                );
+                self.reconcile_gossip_subscription().await?;
+            },
+            Err(broadcast::error::RecvError::Closed) => {
+                info!(
+                    target: LOG_TARGET,
+                    "Consensus event channel closed, shutting down mempool service"
+                );
+                return Ok(false);
+            },
+        }
+        Ok(true)
+    }
+
     async fn handle_request(&mut self, request: MempoolRequest) {
         match request {
             MempoolRequest::SubmitTransaction { transaction, reply } => {
@@ -590,14 +645,19 @@ fn handle<T, E: Display>(reply: oneshot::Sender<Result<T, E>>, result: Result<T,
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, atomic::AtomicU64};
+    use std::{
+        future,
+        sync::{Mutex, atomic::AtomicU64},
+    };
 
+    use tari_consensus::hotstuff::ConsensusCurrentState;
     use tari_crypto::{keys::SecretKey, ristretto::RistrettoSecretKey};
     use tari_epoch_manager::service::CommitteeCache;
     use tari_ootle_common_types::services::template_provider::TemplateProvider;
     use tari_ootle_template_provider::ResidentTemplateProvider;
     use tari_state_store_rocksdb::{DatabaseOptions, RocksDbStateStore};
     use tari_template_lib::types::TemplateAddress;
+    use tokio::sync::watch;
 
     use super::*;
 
@@ -608,9 +668,45 @@ mod tests {
     #[derive(Default)]
     struct RecordingGossip {
         forwarded: Vec<TransactionId>,
+        is_subscribed: bool,
+        tx_subscribed: Option<watch::Sender<bool>>,
+    }
+
+    impl RecordingGossip {
+        fn with_subscription_watch(tx_subscribed: watch::Sender<bool>) -> Self {
+            Self {
+                forwarded: Vec::new(),
+                is_subscribed: false,
+                tx_subscribed: Some(tx_subscribed),
+            }
+        }
     }
 
     impl Gossip for RecordingGossip {
+        async fn next_message(&mut self) -> Option<Result<IncomingMessage, MempoolError>> {
+            future::pending().await
+        }
+
+        async fn subscribe(&mut self) -> Result<(), MempoolError> {
+            if !self.is_subscribed {
+                self.is_subscribed = true;
+                if let Some(tx) = &self.tx_subscribed {
+                    let _ignore = tx.send(true);
+                }
+            }
+            Ok(())
+        }
+
+        async fn unsubscribe(&mut self) -> Result<(), MempoolError> {
+            if self.is_subscribed {
+                self.is_subscribed = false;
+                if let Some(tx) = &self.tx_subscribed {
+                    let _ignore = tx.send(false);
+                }
+            }
+            Ok(())
+        }
+
         async fn report(&mut self, _validation: GossipValidation, _acceptance: MessageAcceptance) {}
 
         async fn forward(&mut self, msg: NewTransactionMessage) -> Result<(), MempoolError> {
@@ -715,6 +811,103 @@ mod tests {
         assert!(
             !service.transactions.contains(&tx_id),
             "a non-running validator must not admit the transaction into SeenTransactions",
+        );
+    }
+
+    fn build_test_service(
+        gossip: RecordingGossip,
+        consensus_handle: ConsensusHandle,
+    ) -> (
+        tempfile::TempDir,
+        mpsc::Sender<MempoolRequest>,
+        broadcast::Sender<tari_epoch_manager::EpochManagerEvent>,
+        MempoolService<RecordingValidator, RocksDbStateStore<PeerAddress>, RecordingGossip>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RocksDbStateStore::<PeerAddress>::open(dir.path(), DatabaseOptions::default()).unwrap();
+        let (tx_req, rx_req) = mpsc::channel(1);
+        let (tx_epoch_request, rx_epoch_request) = mpsc::channel(1);
+        drop(rx_epoch_request);
+        let (tx_epoch_events, _) = broadcast::channel(1);
+        let epoch_manager = EpochManagerHandle::new(
+            tx_epoch_request,
+            tx_epoch_events.downgrade(),
+            Arc::new(AtomicU64::new(7)),
+            CommitteeCache::new(),
+        );
+        let template_prewarmer = crate::template_prewarm::spawn(
+            NoopTemplateProvider,
+            store.clone(),
+            #[cfg(feature = "metrics")]
+            &mut prometheus_client::registry::Registry::default(),
+        );
+        let service = MempoolService {
+            transactions: SeenTransactions::new(MEM_MAX_TRANSACTIONS_DEDUP),
+            mempool_requests: rx_req,
+            epoch_manager,
+            before_execute_validator: RecordingValidator::default(),
+            state_store: store,
+            gossip,
+            consensus_handle,
+            template_prewarmer,
+            prewarm_waits: Arc::new(Semaphore::new(MAX_CONCURRENT_PREWARM_WAITS)),
+            #[cfg(feature = "metrics")]
+            metrics: PrometheusMempoolMetrics::new(&mut prometheus_client::registry::Registry::default()),
+        };
+        (dir, tx_req, tx_epoch_events, service)
+    }
+
+    #[tokio::test]
+    async fn subscribes_on_startup_when_consensus_is_already_running() {
+        let (_tx_consensus_events, _) = broadcast::channel(1);
+        let (_tx_state, rx_state) = watch::channel(ConsensusCurrentState::Running);
+        let consensus_handle = ConsensusHandle::for_test_with_state(&_tx_consensus_events, rx_state);
+        let (tx_subscribed, mut rx_subscribed) = watch::channel(false);
+        let (_dir, tx_req, _tx_epoch_events, service) =
+            build_test_service(RecordingGossip::with_subscription_watch(tx_subscribed), consensus_handle);
+
+        let join_handle = tokio::spawn(service.run());
+
+        rx_subscribed.changed().await.unwrap();
+        assert!(*rx_subscribed.borrow(), "must subscribe when consensus is already running");
+
+        drop(tx_req);
+        join_handle.await.unwrap().unwrap();
+        assert!(!*rx_subscribed.borrow(), "must unsubscribe on shutdown");
+    }
+
+    #[tokio::test]
+    async fn reconciles_gossip_subscription_after_consensus_event_lag() {
+        let (tx_consensus_events, _) = broadcast::channel(1);
+        let (tx_state, rx_state) = watch::channel(ConsensusCurrentState::Idle);
+        let consensus_handle = ConsensusHandle::for_test_with_state(&tx_consensus_events, rx_state);
+        let (_dir, _tx_req, _tx_epoch_events, mut service) =
+            build_test_service(RecordingGossip::default(), consensus_handle);
+
+        assert!(!service.gossip.is_subscribed);
+
+        tx_state.send(ConsensusCurrentState::Running).unwrap();
+        assert!(
+            service
+                .handle_consensus_event(Err(broadcast::error::RecvError::Lagged(3)))
+                .await
+                .unwrap()
+        );
+        assert!(
+            service.gossip.is_subscribed,
+            "lagged event while consensus is running must subscribe to gossip",
+        );
+
+        tx_state.send(ConsensusCurrentState::Idle).unwrap();
+        assert!(
+            service
+                .handle_consensus_event(Err(broadcast::error::RecvError::Lagged(1)))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !service.gossip.is_subscribed,
+            "lagged event after leaving running state must unsubscribe from gossip",
         );
     }
 

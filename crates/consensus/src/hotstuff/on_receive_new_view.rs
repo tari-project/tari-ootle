@@ -155,6 +155,10 @@ where TConsensusSpec: ConsensusSpec
         let (leader, _) =
             skip_set.effective_leader(&self.leader_strategy, epoch_state.local_committee(), timeout_height);
 
+        let high_pc_status = self
+            .store
+            .with_read_tx(|tx| check_local_high_pc(tx, epoch_state.epoch(), &high_pc))?;
+
         if *leader != self.local_validator_addr {
             warn!(target: LOG_TARGET, "❌ NEWVIEW failed, leader is {} at {}. Our address is {}", leader, timeout_height, self.local_validator_addr);
             // The sender anchored its leader choice on a certificate we do not share. Its vote still counts towards
@@ -172,10 +176,7 @@ where TConsensusSpec: ConsensusSpec
             // If our store is missing `high_pc`'s block, our local liveness log at `high_pc.height() - 3` may be
             // stale and the sender may have legitimately selected us as the effective leader. Verify `high_pc` and
             // trigger catch-up so we sync to it instead of staying behind.
-            if let LocalHighPcStatus::MissingBlock { local_height } = self
-                .store
-                .with_read_tx(|tx| check_local_high_pc(tx, epoch_state.epoch(), &high_pc))?
-            {
+            if let LocalHighPcStatus::MissingBlock { local_height } = high_pc_status {
                 if let Err(err) =
                     self.validate_qc(&high_pc, epoch_state, self.proposal_vote_collector.signing_service())
                 {
@@ -203,10 +204,7 @@ where TConsensusSpec: ConsensusSpec
         // vote goes into binds its leader to a certificate at least that high. One level with or behind ours is
         // worth no write - every sender of a view reports the same certificate in the common case - but its
         // timeout vote still counts towards the quorum that ends the view, so the message carries on either way.
-        let is_ahead_of_ours = match self
-            .store
-            .with_read_tx(|tx| check_local_high_pc(tx, epoch_state.epoch(), &high_pc))?
-        {
+        let is_ahead_of_ours = match high_pc_status {
             LocalHighPcStatus::UpToDate => false,
             LocalHighPcStatus::BehindWithBlock => true,
             LocalHighPcStatus::MissingBlock { local_height } => {
@@ -584,14 +582,18 @@ fn apply_pacing<TAddr>(
     }
 }
 
-/// Whether `public_key` is the key of the local committee member at address `from`.
+/// How a remote `high_pc` compares with this node's local [`HighPc`] and stored blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalHighPcStatus {
+    /// Local `HighPc` is at or above `high_pc.height()`.
     UpToDate,
+    /// `high_pc` is ahead of our `HighPc` and its certified block is already stored locally.
     BehindWithBlock,
+    /// `high_pc` is ahead of our `HighPc` and its certified block is not yet stored locally.
     MissingBlock { local_height: NodeHeight },
 }
 
+/// Compares `high_pc` against our local [`HighPc`] and block store for `epoch`.
 fn check_local_high_pc<TTx: StateStoreReadTransaction>(
     tx: &TTx,
     epoch: Epoch,
@@ -617,6 +619,7 @@ fn check_local_high_pc<TTx: StateStoreReadTransaction>(
     Ok(LocalHighPcStatus::BehindWithBlock)
 }
 
+/// Whether `public_key` is the key of the local committee member at address `from`.
 fn is_signed_by_sender<TAddr: PartialEq>(
     committee: &Committee<TAddr>,
     from: &TAddr,

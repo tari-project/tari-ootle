@@ -54,7 +54,7 @@ where T: AsyncRead + AsyncWrite + Unpin
         Self { framed, timeout: None }
     }
 
-    /// Set the length of time that a client/server should wait for the other side to respond before timing out.
+    /// Bounds each step of the handshake: sending the session request or refusal, and waiting for the peer's frame.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self

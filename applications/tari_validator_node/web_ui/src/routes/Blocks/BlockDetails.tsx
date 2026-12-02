@@ -179,13 +179,10 @@ export default function BlockDetails() {
             if (cancelled) {
               return;
             }
-            if (resp.block.stored_at && justify_block.block.stored_at) {
-              let blockTime = resp.block.block_time || 0;
-              let justifyTime = justify_block.block.block_time || 0;
-              setBlockTime(
-                Math.floor(new Date(blockTime * 1000).getTime() / 1000) -
-                  Math.floor(new Date(justifyTime * 1000).getTime() / 1000),
-              );
+            const blockTimestamp = BigInt(resp.block.header.timestamp);
+            const parentTimestamp = BigInt(justify_block.block.header.timestamp);
+            if (blockTimestamp > 0n && parentTimestamp > 0n) {
+              setBlockTime(Number(blockTimestamp - parentTimestamp));
             } else {
               setBlockTime(null);
             }

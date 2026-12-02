@@ -1,16 +1,16 @@
 //  Copyright 2026 The Tari Project
 //  SPDX-License-Identifier: BSD-3-Clause
 
-import type { NonFungibleToken } from "@tari-project/ootle-ts-bindings";
+import type { NonFungibleToken, ResourceAddress } from "@tari-project/ootle-ts-bindings";
 import { describe, expect, it } from "vitest";
 import { findSelectedNft, parseMaxFeeAmount } from "./confirmationStepHelpers";
 
-const RESOURCE_A = "resource_0000000000000000000000000000000000000000000000000000000000000001";
-const RESOURCE_B = "resource_0000000000000000000000000000000000000000000000000000000000000002";
+const RESOURCE_A = "resource_0000000000000000000000000000000000000000000000000000000000000001" as ResourceAddress;
+const RESOURCE_B = "resource_0000000000000000000000000000000000000000000000000000000000000002" as ResourceAddress;
 
 function makeNft(
   nft_id: NonFungibleToken["nft_id"],
-  resourceAddress: string = RESOURCE_A,
+  resourceAddress: ResourceAddress = RESOURCE_A,
 ): NonFungibleToken {
   return {
     resource_address: resourceAddress,

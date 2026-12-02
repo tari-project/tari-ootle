@@ -1,7 +1,7 @@
 //  Copyright 2026 The Tari Project
 //  SPDX-License-Identifier: BSD-3-Clause
 
-import type { NonFungibleId, NonFungibleToken } from "@tari-project/ootle-ts-bindings";
+import type { NonFungibleId, NonFungibleToken, ResourceAddress } from "@tari-project/ootle-ts-bindings";
 import { nftIdToString } from "@utils/helpers";
 
 const UNSIGNED_INT_PATTERN = /^\d+$/;
@@ -17,7 +17,7 @@ export function parseMaxFeeAmount(maxFee: string): bigint | null {
 export function findSelectedNft(
   availableNfts: NonFungibleToken[] | undefined,
   preSelectedNftId: NonFungibleId | undefined,
-  resourceAddress?: string,
+  resourceAddress?: ResourceAddress,
 ): NonFungibleToken | undefined {
   if (!preSelectedNftId || !availableNfts?.length) {
     return undefined;

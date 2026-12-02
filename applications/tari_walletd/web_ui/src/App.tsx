@@ -49,7 +49,7 @@ import { getClientInstance, isValidJwt, settingsGet } from "@utils/json_rpc";
 import { useEffect, useState } from "react";
 import { Route, Routes } from "react-router-dom";
 import { ErrorNotificationProvider } from "./contexts/ErrorNotificationContext";
-import { resolveGuardedRouteView } from "./guardedRouteHelpers";
+import { resolveAuthRefreshState, resolveGuardedRouteView } from "./guardedRouteHelpers";
 
 export const breadcrumbRoutes = [
   {
@@ -200,19 +200,20 @@ const GuardedRoute = ({ component: Component, redirect = "/", ...rest }: Guarded
         if (response.token) {
           console.log("AUTH: refresh succeeded");
           client.setToken(response.token);
-          if (!cancelled) {
-            setHasToken(true);
-            setLoggedIn(true);
-          }
-        } else if (!cancelled) {
-          setHasToken(false);
+        }
+        if (!cancelled) {
+          const next = resolveAuthRefreshState(response.token);
+          setHasToken(next.hasToken);
+          setLoggedIn(next.loggedIn);
         }
       } catch (e) {
         if (cancelled) {
           return;
         }
         console.log("AUTH: refresh failed", e);
-        setHasToken(false);
+        const next = resolveAuthRefreshState(null);
+        setHasToken(next.hasToken);
+        setLoggedIn(next.loggedIn);
       } finally {
         if (!cancelled) {
           setNeedsReauth(false);

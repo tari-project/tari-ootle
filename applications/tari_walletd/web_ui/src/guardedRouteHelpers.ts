@@ -17,6 +17,11 @@ export interface GuardedRouteState {
   loggedIn: boolean;
 }
 
+export function resolveAuthRefreshState(token?: string | null): { hasToken: boolean; loggedIn: boolean } {
+  const authenticated = typeof token === "string" && token.length > 0;
+  return { hasToken: authenticated, loggedIn: authenticated };
+}
+
 export function resolveGuardedRouteView(state: GuardedRouteState): GuardedRouteDecision {
   if (state.authMethodsIsError) {
     return { view: "error" };

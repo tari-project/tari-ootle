@@ -2,7 +2,7 @@
 //   SPDX-License-Identifier: BSD-3-Clause
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashSet},
     time::Duration,
 };
 
@@ -567,20 +567,22 @@ where
         tx: &mut TStore::WriteTransaction<'_>,
         diff: &SubstateDiff,
     ) -> Result<(), TransactionApiError> {
-        let mut downed_substates = HashMap::with_capacity(diff.down_len());
+        let upped_ids = diff.up_iter().map(|(id, _)| id).collect::<HashSet<_>>();
         for (id, _) in diff.down_iter() {
             if id.is_claimed_output_tombstone() {
                 // Should never happen
                 warn!(target: LOG_TARGET, "❓️ Claimed tombstone {} downed", id);
                 continue;
             }
-
-            let Some(downed) = tx.substates_remove(id).optional()? else {
-                debug!(target: LOG_TARGET, "Downed substate {} not found", id);
+            // Keep rows that are re-upped in the same diff so the upserts below update them in place
+            // without wiping their existing parent linkage or metadata.
+            if upped_ids.contains(id) {
                 continue;
-            };
+            }
 
-            downed_substates.insert(id.clone(), downed);
+            if tx.substates_remove(id).optional()?.is_none() {
+                debug!(target: LOG_TARGET, "Downed substate {} not found", id);
+            }
         }
 
         let (components, mut other_substates) = diff.up_iter().partition::<Vec<_>, _>(|(addr, _)| addr.is_component());
@@ -606,9 +608,9 @@ where
             for owned_id in indexed.referenced_substates() {
                 if let Some(pos) = other_substates.iter().position(|(addr, _)| *addr == owned_id) {
                     let (_, child) = other_substates.swap_remove(pos);
-                    let downed = downed_substates.remove(&owned_id);
+                    let existing = tx.substates_get(&owned_id).optional()?;
                     // If there was a previous parent for this substate, we keep it as is.
-                    let parent = downed
+                    let parent = existing
                         .as_ref()
                         .and_then(|s| s.parent_address.as_ref())
                         .cloned()
@@ -647,14 +649,10 @@ where
                         continue;
                     }
 
-                    let maybe_substate = match downed {
-                        Some(downed) => Some(downed),
-                        None => tx.substates_get(&owned_id).optional()?,
-                    };
                     tx.substates_upsert_child(
                         &parent,
                         VersionedSubstateIdRef::new(&owned_id, child.version()),
-                        maybe_substate
+                        existing
                             .map(|s| s.referenced_substates.into_iter().collect())
                             .unwrap_or_default(),
                     )?;
@@ -665,29 +663,23 @@ where
         for (id, substate) in other_substates {
             match id {
                 SubstateId::Component(_) => unreachable!(),
-                SubstateId::Resource(_) => {
-                    let known_substate = match downed_substates.remove(id) {
-                        Some(downed) => Some(downed),
-                        None => tx.substates_get(id).optional()?,
-                    };
-                    match known_substate {
-                        Some(known_substate) => {
-                            tx.substates_upsert_root(
-                                VersionedSubstateIdRef::new(id, substate.version()),
-                                known_substate.referenced_substates.into_iter().collect(),
-                                known_substate.module_name,
-                                known_substate.template_address,
-                            )?;
-                        },
-                        None => {
-                            tx.substates_upsert_root(
-                                VersionedSubstateIdRef::new(id, substate.version()),
-                                Default::default(),
-                                None,
-                                None,
-                            )?;
-                        },
-                    }
+                SubstateId::Resource(_) => match tx.substates_get(id).optional()? {
+                    Some(known_substate) => {
+                        tx.substates_upsert_root(
+                            VersionedSubstateIdRef::new(id, substate.version()),
+                            known_substate.referenced_substates.into_iter().collect(),
+                            known_substate.module_name,
+                            known_substate.template_address,
+                        )?;
+                    },
+                    None => {
+                        tx.substates_upsert_root(
+                            VersionedSubstateIdRef::new(id, substate.version()),
+                            Default::default(),
+                            None,
+                            None,
+                        )?;
+                    },
                 },
                 SubstateId::Vault(vault_id) => {
                     match tx.vaults_get(vault_id).optional()? {
@@ -708,7 +700,7 @@ where
                             }
                         },
                         None => {
-                            if let Some(parent) = downed_substates.remove(id).and_then(|s| s.parent_address) {
+                            if let Some(parent) = tx.substates_get(id).optional()?.and_then(|s| s.parent_address) {
                                 let vault = substate.substate_value().vault().ok_or_else(|| {
                                     TransactionApiError::InvalidTransactionQueryResponse {
                                         details: format!("Substate {id} in the transaction diff is not a vault"),
@@ -720,6 +712,7 @@ where
                                     [(*vault.resource_address()).into()].into_iter().collect(),
                                 )?;
                             } else {
+                                let _ignore = tx.substates_remove(id).optional()?;
                                 debug!(target: LOG_TARGET, "Vault {} does not have a parent", vault_id);
                             }
                         },

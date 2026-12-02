@@ -127,8 +127,8 @@ impl UpgradeRuleCache {
 ///
 /// [`SubstateOwnerRule::None`] satisfies no caller, so when `rules_updater` requires ownership or is locked, an
 /// ownerless component stays ownerless and its `Owner` upgrade rule can never pass. When `rules_updater` is a
-/// non-`DenyAll` [`RulesUpdater::AccessRule`], a caller satisfying that rule can set a new owner rule and then
-/// upgrade the component, so the `Owner` rule remains active.
+/// non-`DenyAll` [`RulesUpdater::AccessRule`], a caller satisfying that rule can replace the owner rule via
+/// `change_component_rules`, so the component is not permanently ownerless and keeps its `Owner` rule.
 fn effective_upgrade_rule(component: &Component) -> UpdateRule {
     let can_reclaim_owner = matches!(
         component.rules_updater(),

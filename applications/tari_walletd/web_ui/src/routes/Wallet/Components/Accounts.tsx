@@ -34,11 +34,12 @@ import TableBody from "@mui/material/TableBody";
 import TableCell from "@mui/material/TableCell";
 import TableContainer from "@mui/material/TableContainer";
 import TableHead from "@mui/material/TableHead";
+import TablePagination from "@mui/material/TablePagination";
 import TableRow from "@mui/material/TableRow";
 import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import { AccountInfo, shortenSubstateId, substateIdToString } from "@tari-project/ootle-ts-bindings";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { Form, Link } from "react-router-dom";
 import { useErrorNotification } from "../../../contexts/ErrorNotificationContext";
 
@@ -108,7 +109,21 @@ function Account({
   );
 }
 
+export function clampAccountPage(page: number, total: bigint | number, rowsPerPage: number): number {
+  if (rowsPerPage <= 0) {
+    return 0;
+  }
+  const totalCount = typeof total === "bigint" ? Number(total) : total;
+  if (!Number.isFinite(totalCount) || totalCount <= 0) {
+    return 0;
+  }
+  const maxPage = Math.max(0, Math.ceil(totalCount / rowsPerPage) - 1);
+  return Math.min(Math.max(0, page), maxPage);
+}
+
 function Accounts() {
+  const [page, setPage] = useState(0);
+  const [rowsPerPage, setRowsPerPage] = useState(10);
   const [showAccountDialog, setShowAddAccountDialog] = useState(false);
   const [accountFormState, setAccountFormState] = useState({
     accountName: "",
@@ -120,7 +135,25 @@ function Accounts() {
     isLoading: isLoadingAccountsList,
     isError: isErrorAccountsList,
     error: errorAccountsList,
-  } = useAccountsList(0, 10);
+  } = useAccountsList(page * rowsPerPage, rowsPerPage);
+
+  const totalAccounts = Number(dataAccountsList?.total ?? 0n);
+  const effectivePage = dataAccountsList ? clampAccountPage(page, dataAccountsList.total, rowsPerPage) : page;
+
+  useEffect(() => {
+    if (dataAccountsList && page !== effectivePage) {
+      setPage(effectivePage);
+    }
+  }, [dataAccountsList, page, effectivePage]);
+
+  const handleChangePage = (_event: unknown, newPage: number) => {
+    setPage(newPage);
+  };
+
+  const handleChangeRowsPerPage = (event: React.ChangeEvent<HTMLInputElement>) => {
+    setRowsPerPage(parseInt(event.target.value, 10));
+    setPage(0);
+  };
 
   const { mutateAsync: mutateAddAccount, isPending: isCreatingAccount } = useAccountsCreate();
   const { showError, showSuccess } = useErrorNotification();
@@ -237,16 +270,27 @@ function Accounts() {
               </TableHead>
               <TableBody>
                 {dataAccountsList &&
-                  dataAccountsList.accounts.map((account: AccountInfo, index) => (
+                  dataAccountsList.accounts.map((account: AccountInfo) => (
                     <Account
                       account={account}
-                      key={index}
+                      key={substateIdToString(account.account.component_address)}
                       onSetDefault={onSetDefault}
                       isSettingDefault={isSettingDefault}
                     />
                   ))}
               </TableBody>
             </Table>
+            {dataAccountsList && (
+              <TablePagination
+                rowsPerPageOptions={[10, 25, 50]}
+                component="div"
+                count={totalAccounts}
+                rowsPerPage={rowsPerPage}
+                page={effectivePage}
+                onPageChange={handleChangePage}
+                onRowsPerPageChange={handleChangeRowsPerPage}
+              />
+            )}
           </TableContainer>
         </Fade>
       </FetchStatusCheck>

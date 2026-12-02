@@ -1,7 +1,7 @@
 //   Copyright 2023 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use std::{io, time::Duration};
+use std::{future::Future, io, time::Duration};
 
 use bytes::BytesMut;
 use futures::{AsyncRead, AsyncWrite, SinkExt, StreamExt};
@@ -54,7 +54,7 @@ where T: AsyncRead + AsyncWrite + Unpin
         Self { framed, timeout: None }
     }
 
-    /// Set the length of time that a client/server should wait for the other side to respond before timing out.
+    /// Bounds each step of the handshake: sending the session request or refusal, and waiting for the peer's frame.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -102,8 +102,11 @@ where T: AsyncRead + AsyncWrite + Unpin
             session_result: Some(proto::rpc_session_reply::SessionResult::Rejected(true)),
             reject_reason: reject_reason.as_i32(),
         };
-        self.framed.send(reply.encode_to_vec().into()).await?;
-        self.framed.close().await?;
+        let send_fut = async {
+            self.framed.send(reply.encode_to_vec().into()).await?;
+            self.framed.close().await
+        };
+        with_opt_timeout(self.timeout, send_fut).await??;
         Ok(())
     }
 
@@ -117,10 +120,11 @@ where T: AsyncRead + AsyncWrite + Unpin
         // A server that refuses the session replies and closes without waiting to be spoken to, so
         // the write can fail against a peer that has already said why. Reading is only reached on
         // that failure: the accepted path never waits for a reply, and so never pays a round trip.
-        let send_result = match self.framed.send(payload.into()).await {
-            Ok(()) => self.framed.flush().await,
-            Err(err) => Err(err),
+        let send_fut = async {
+            self.framed.send(payload.into()).await?;
+            self.framed.flush().await
         };
+        let send_result = with_opt_timeout(self.timeout, send_fut).await?;
         if let Err(err) = send_result {
             warn!(
                 target: LOG_TARGET,
@@ -146,6 +150,16 @@ where T: AsyncRead + AsyncWrite + Unpin
             Some(timeout) => time::timeout(timeout, self.framed.next()).await,
             None => Ok(self.framed.next().await),
         }
+    }
+}
+
+async fn with_opt_timeout<F, R>(timeout: Option<Duration>, fut: F) -> Result<R, RpcHandshakeError>
+where F: Future<Output = R> {
+    match timeout {
+        Some(timeout) => time::timeout(timeout, fut)
+            .await
+            .map_err(|_| RpcHandshakeError::TimedOut),
+        None => Ok(fut.await),
     }
 }
 

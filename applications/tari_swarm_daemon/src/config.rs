@@ -32,7 +32,7 @@ pub struct Config {
     pub processes: ProcessesConfig,
     #[serde(default)]
     pub skip_registration: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub enable_manual_validator_connect: bool,
     pub public_ip: Option<IpAddr>,
     #[serde(default)]
@@ -401,8 +401,16 @@ mod tests {
         let mut buf = Vec::new();
         disabled.write(&mut buf).await.unwrap();
         let serialized = String::from_utf8(buf).unwrap();
-        assert!(!serialized.contains("enable_manual_validator_connect"), "{serialized}");
+        assert!(serialized.contains("enable_manual_validator_connect = false"), "{serialized}");
         let reloaded = Config::load_from_reader(&mut serialized.as_bytes()).await.unwrap();
+        assert!(!reloaded.enable_manual_validator_connect);
+
+        let without_key: String = serialized
+            .lines()
+            .filter(|line| !line.starts_with("enable_manual_validator_connect"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let reloaded = Config::load_from_reader(&mut without_key.as_bytes()).await.unwrap();
         assert!(!reloaded.enable_manual_validator_connect);
     }
 }

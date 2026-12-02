@@ -179,16 +179,10 @@ export default function BlockDetails() {
             if (cancelled) {
               return;
             }
-            if (resp.block.block_time !== null) {
-              setBlockTime(resp.block.block_time);
-            } else if (resp.block.stored_at && justify_block.block.stored_at) {
-              const blockMs = Date.parse(resp.block.stored_at);
-              const parentMs = Date.parse(justify_block.block.stored_at);
-              if (Number.isFinite(blockMs) && Number.isFinite(parentMs)) {
-                setBlockTime(Math.floor(blockMs / 1000) - Math.floor(parentMs / 1000));
-              } else {
-                setBlockTime(null);
-              }
+            const blockTimestamp = BigInt(resp.block.header.timestamp);
+            const parentTimestamp = BigInt(justify_block.block.header.timestamp);
+            if (blockTimestamp > 0n && parentTimestamp > 0n) {
+              setBlockTime(Number(blockTimestamp - parentTimestamp));
             } else {
               setBlockTime(null);
             }

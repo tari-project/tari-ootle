@@ -74,6 +74,10 @@ macro_rules! impl_str_number {
 impl_str_number!(u64, deserialize_u64);
 impl_str_number!(i64, deserialize_i64);
 
+/// Sentinel map key emitted by `serde_json` under its `arbitrary_precision` feature when
+/// `deserialize_any` encounters a JSON number token.
+const JSON_NUMBER_SENTINEL: &str = "$serde_json::private::Number";
+
 struct StrNumberVisitor<T>(PhantomData<T>);
 
 impl<'de, T: StrNumber> Visitor<'de> for StrNumberVisitor<T> {
@@ -105,6 +109,20 @@ impl<'de, T: StrNumber> Visitor<'de> for StrNumberVisitor<T> {
 
     fn visit_string<E: de::Error>(self, v: String) -> Result<T, E> {
         self.visit_str(&v)
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<T, A::Error> {
+        let Some(key) = map.next_key::<String>()? else {
+            return Err(de::Error::invalid_type(de::Unexpected::Map, &self));
+        };
+        if key != JSON_NUMBER_SENTINEL {
+            return Err(de::Error::invalid_type(de::Unexpected::Map, &self));
+        }
+        let raw: String = map.next_value()?;
+        if map.next_key::<de::IgnoredAny>()?.is_some() {
+            return Err(de::Error::invalid_type(de::Unexpected::Map, &self));
+        }
+        self.visit_str(&raw)
     }
 }
 
@@ -362,6 +380,50 @@ mod tests {
             let encoded = tari_bor::serde_codec::to_vec(o(value)).unwrap();
             let decoded: OptWrapper = tari_bor::serde_codec::from_slice(&encoded).unwrap();
             assert_eq!(decoded, o(value));
+        }
+    }
+
+    #[test]
+    fn deserialize_json_arbitrary_precision_sentinel() {
+        let result: Wrapper = serde_json::from_str(r#"{"value":{"$serde_json::private::Number":"42"}}"#).unwrap();
+        assert_eq!(result, w(42));
+
+        let zero: Wrapper = serde_json::from_str(r#"{"value":{"$serde_json::private::Number":"0"}}"#).unwrap();
+        assert_eq!(zero, w(0));
+
+        let max: Wrapper =
+            serde_json::from_str(r#"{"value":{"$serde_json::private::Number":"18446744073709551615"}}"#).unwrap();
+        assert_eq!(max, w(u64::MAX));
+
+        for (raw, expected) in [
+            ("-1", -1i64),
+            ("-9223372036854775808", i64::MIN),
+            ("9223372036854775807", i64::MAX),
+        ] {
+            let json = format!(r#"{{"value":{{"$serde_json::private::Number":"{raw}"}}}}"#);
+            let parsed: SignedWrapper = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.value, expected);
+        }
+
+        let opt: OptWrapper = serde_json::from_str(r#"{"value":{"$serde_json::private::Number":"42"}}"#).unwrap();
+        assert_eq!(opt, o(Some(42)));
+    }
+
+    #[test]
+    fn deserialize_json_arbitrary_precision_sentinel_rejects_malformed() {
+        let neg_err = serde_json::from_str::<Wrapper>(r#"{"value":{"$serde_json::private::Number":"-1"}}"#)
+            .unwrap_err();
+        assert!(neg_err.to_string().contains("invalid value"), "{neg_err}");
+
+        for invalid in [
+            r#"{"value":{}}"#,
+            r#"{"value":{"other":"42"}}"#,
+            r#"{"value":{"$serde_json::private::Number":"42","extra":1}}"#,
+            r#"{"value":{"$serde_json::private::Number":"18446744073709551616"}}"#,
+            r#"{"value":{"$serde_json::private::Number":"1.5"}}"#,
+            r#"{"value":{"$serde_json::private::Number":42}}"#,
+        ] {
+            assert!(serde_json::from_str::<Wrapper>(invalid).is_err(), "{invalid}");
         }
     }
 }

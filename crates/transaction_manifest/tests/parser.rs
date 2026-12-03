@@ -2191,18 +2191,36 @@ fn amount_macro_rejects_integer_suffixes() {
 }
 
 #[test]
-fn method_receiver_rejects_leading_colon_and_generic_args() {
+fn calls_reject_leading_colon_and_generic_arguments() {
     let globals = HashMap::from([(
         "acc".to_string(),
         "component_0000000000000000000000000000000000000000000000000000000000000000"
             .parse()
             .unwrap(),
     )]);
-    for call in ["::acc.deposit(amount!(1));", "acc::<u32>.deposit(amount!(1));"] {
+    for call in [
+        "::acc.deposit(amount!(1));",
+        "acc::<u32>.deposit(amount!(1));",
+        "acc.deposit::<u32>(amount!(1));",
+        "let x = acc.deposit::<u32>(amount!(1));",
+    ] {
         let manifest = format!("fn main() {{ let acc = var!(\"acc\"); {call} }}");
         let err = parse_manifest(&manifest, globals.clone(), Default::default(), Default::default())
             .err()
             .unwrap_or_else(|| panic!("expected {call} to be rejected"));
         assert!(err.to_string().contains("Invalid method call"), "{call}: {err}");
+    }
+
+    for call in [
+        "T::<u8>::create();",
+        "T::create::<u8>();",
+        "let x = T::<u8>::create();",
+        "let x = T::create::<u8>();",
+    ] {
+        let manifest = format!("use template_{LIST_TEMPLATE} as T; fn main() {{ {call} }}");
+        let err = parse_manifest(&manifest, HashMap::new(), Default::default(), Default::default())
+            .err()
+            .unwrap_or_else(|| panic!("expected {call} to be rejected"));
+        assert!(err.to_string().contains("Invalid function call"), "{call}: {err}");
     }
 }

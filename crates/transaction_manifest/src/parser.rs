@@ -306,7 +306,7 @@ impl ManifestParser {
                                 "a local function call has no value to bind",
                             ));
                         };
-                        if iter.next().is_some() {
+                        if iter.next().is_some() || !first.arguments.is_empty() || !second.arguments.is_empty() {
                             return Err(syn::Error::new_spanned(
                                 path,
                                 "Invalid function call, expected `Template::function(..)`",
@@ -324,8 +324,15 @@ impl ManifestParser {
                 }
             },
             Expr::MethodCall(ExprMethodCall {
-                receiver, method, args, ..
+                receiver,
+                method,
+                turbofish,
+                args,
+                ..
             }) => {
+                if let Some(turbofish) = turbofish {
+                    return Err(syn::Error::new_spanned(turbofish, "Invalid method call"));
+                }
                 let receiver = extract_single_var_name(&receiver)?;
                 ManifestIntent::InvokeComponent(InvokeIntent {
                     output_variable: Some(output_binding),
@@ -383,7 +390,7 @@ impl ManifestParser {
                             .ok_or_else(|| syn::Error::new_spanned(path, "Invalid function call, empty path"))?;
 
                         if let Some(second) = iter.next() {
-                            if iter.next().is_some() {
+                            if iter.next().is_some() || !first.arguments.is_empty() || !second.arguments.is_empty() {
                                 return Err(syn::Error::new_spanned(
                                     path,
                                     "Invalid function call, expected `Template::function(..)` or `local_function()`",
@@ -398,6 +405,12 @@ impl ManifestParser {
                                 arguments: build_arguments(call.args)?,
                             }))
                         } else {
+                            if !first.arguments.is_empty() {
+                                return Err(syn::Error::new_spanned(
+                                    path,
+                                    "Invalid function call, expected `Template::function(..)` or `local_function()`",
+                                ));
+                            }
                             if !call.args.is_empty() {
                                 return Err(syn::Error::new_spanned(
                                     &call.args,
@@ -412,8 +425,15 @@ impl ManifestParser {
                 }
             },
             Expr::MethodCall(ExprMethodCall {
-                receiver, method, args, ..
+                receiver,
+                method,
+                turbofish,
+                args,
+                ..
             }) => {
+                if let Some(turbofish) = turbofish {
+                    return Err(syn::Error::new_spanned(turbofish, "Invalid method call"));
+                }
                 let receiver = extract_single_var_name(&receiver)?;
                 Ok(ManifestIntent::InvokeComponent(InvokeIntent {
                     output_variable: None,
@@ -1032,7 +1052,7 @@ fn parse_create_account_args(tokens: TokenStream) -> Result<CreateAccountArgs, s
 
 fn extract_single_var_name(expr: &Expr) -> Result<Ident, syn::Error> {
     match expr {
-        Expr::Path(ExprPath { qself: None, path, .. }) => path
+        Expr::Path(ExprPath { path, .. }) => path
             .get_ident()
             .cloned()
             .ok_or_else(|| syn::Error::new_spanned(expr, "Invalid method call")),

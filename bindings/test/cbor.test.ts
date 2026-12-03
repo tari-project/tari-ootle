@@ -172,11 +172,11 @@ describe("convertCborValue", () => {
     const bigIntTagged = {
       "@cbor": "tag",
       "tag": TariTypeTag.ComponentAddress,
-      "value": { "@cbor": "int", "value": "18446744073709551615" },
+      "value": { "@cbor": "int", "value": "-18446744073709551616" },
     };
     expect(convertCborValue(bigIntTagged)).toEqual({
       tag: TariTypeTag.ComponentAddress,
-      value: 18446744073709551615n,
+      value: -18446744073709551616n,
     });
 
     const objectTagged = {

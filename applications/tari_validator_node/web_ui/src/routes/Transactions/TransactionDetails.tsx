@@ -60,7 +60,7 @@ export default function TransactionDetails() {
     transaction: Transaction;
     final_decision: Decision;
     finalized_at: string;
-    result: ExecuteResult | null;
+    result: ExecuteResult;
   }>();
   const [upSubstate, setUpSubstate] = useState<[SubstateId, Substate][]>([]);
   const [downSubstate, setDownSubstate] = useState<VersionedSubstateId[]>([]);
@@ -144,7 +144,7 @@ export default function TransactionDetails() {
     });
   };
 
-  const renderResult = (result?: ExecuteResult | null) => {
+  const renderResult = (result: ExecuteResult) => {
     if (result) {
       if ("Accept" in result.finalize.result) {
         return <span>Accepted</span>;
@@ -253,7 +253,7 @@ export default function TransactionDetails() {
                               {renderResult(state.result)}
                               <br />
                               Executed in{" "}
-                              {state.result?.execution_time ? displayDuration(state.result.execution_time) : "--"},
+                              {state.result.execution_time ? displayDuration(state.result.execution_time) : "--"},
                               Finalized at {finalized_time}
                             </DataTableCell>
                           </TableRow>

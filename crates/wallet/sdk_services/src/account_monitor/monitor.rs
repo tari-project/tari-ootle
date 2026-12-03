@@ -212,7 +212,7 @@ where
     async fn request_all_stealth_utxo_scans(&self) -> Result<(), AccountMonitorError> {
         let accounts_api = self.wallet_sdk.accounts_api();
         const PAGE_SIZE: usize = 10;
-        for_each_account_page(
+        request_stealth_utxo_scans_paged(
             PAGE_SIZE,
             |offset, limit| Ok(accounts_api.get_many(offset, limit)?),
             |account| self.refresh_stealth_utxos(*account.component_address()),
@@ -397,7 +397,7 @@ impl IsNotFoundError for AccountMonitorError {
     }
 }
 
-async fn for_each_account_page<A, TGetPage, TRefresh, Fut>(
+async fn request_stealth_utxo_scans_paged<A, TGetPage, TRefresh, Fut>(
     page_size: usize,
     mut get_page: TGetPage,
     mut refresh: TRefresh,
@@ -440,7 +440,7 @@ mod tests {
         let all_accounts = vec!["acct-1", "acct-2", "acct-3"];
         let mut scanned = Vec::new();
 
-        for_each_account_page(
+        request_stealth_utxo_scans_paged(
             2,
             |offset, limit| {
                 Ok(all_accounts
@@ -477,7 +477,7 @@ mod tests {
         let mut page_calls = 0usize;
         let mut scanned = Vec::new();
 
-        for_each_account_page(
+        request_stealth_utxo_scans_paged(
             2,
             |offset, limit| {
                 page_calls += 1;
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(page_calls, 2);
         assert_eq!(scanned, vec!["acct-1", "acct-2"]);
 
-        let err = for_each_account_page::<&str, _, _, _>(
+        let err = request_stealth_utxo_scans_paged::<&str, _, _, _>(
             2,
             |_, _| Err(AccountMonitorError::ServiceShutdown),
             |_| async { Ok(()) },

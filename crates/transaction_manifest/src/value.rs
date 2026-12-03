@@ -10,7 +10,7 @@ use tari_engine_types::substate::SubstateId;
 use tari_ootle_transaction::{args::InstructionArg, call_arg};
 use tari_template_lib_types::{NonFungibleId, hex::bytes_from_hex};
 
-use crate::error::ManifestError;
+use crate::{cbor_literal::negative_int_value, error::ManifestError};
 
 #[derive(Debug, Clone)]
 pub enum ManifestValue {
@@ -187,41 +187,36 @@ fn parse_value(raw: &str, depth: usize) -> Result<ManifestValue, ManifestParseEr
         return Ok(ManifestValue::NonFungibleId(id));
     }
 
-    if let Some(rest) = s.strip_prefix('-') {
-        let tokens = rest
-            .parse::<TokenStream>()
-            .map_err(|_| ManifestParseError(raw.to_string()))?;
-        if tokens.clone().into_iter().any(|tt| matches!(tt, TokenTree::Group(_))) {
-            return Err(ManifestParseError(raw.to_string()));
-        }
-        let lit = parse2::<syn::LitInt>(tokens).map_err(|_| ManifestParseError(raw.to_string()))?;
-        let value = crate::cbor_literal::negative_int_value(&lit)
-            .map_err(|_| ManifestParseError(raw.to_string()))?;
-        return Ok(ManifestValue::Value(value));
-    }
-
     // A 64-character hex string is always a 32-byte key or hash, even when every hex digit happens
     // to be `0..=9` and its decimal value fits in `i64` (such as `0000...0000` or `0000...0001`).
     let is_64_hex_digits = s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
     if !is_64_hex_digits &&
         let Ok(tokens) = s.parse::<TokenStream>() &&
         // A literal holds no group. Rejecting groups first keeps `syn` from recursing into them.
-        !tokens.clone().into_iter().any(|tt| matches!(tt, TokenTree::Group(_))) &&
-        let Ok(lit) = parse2::<Lit>(tokens)
+        !tokens.clone().into_iter().any(|tt| matches!(tt, TokenTree::Group(_)))
     {
-        if lit_to_arg(&lit).is_ok() {
-            return Ok(ManifestValue::Literal(lit));
+        let mut iter = tokens.clone().into_iter();
+        if matches!(iter.next(), Some(TokenTree::Punct(ref p)) if p.as_char() == '-') {
+            let rest: TokenStream = iter.collect();
+            let lit = parse2::<syn::LitInt>(rest).map_err(|_| ManifestParseError(raw.to_string()))?;
+            let value = negative_int_value(&lit).map_err(|_| ManifestParseError(raw.to_string()))?;
+            return Ok(ManifestValue::Value(value));
         }
-        // An integer literal that overflows its target range is an error. Tokens that start with
-        // digits followed by hex letters (`044bcc...`) have a non-integer suffix in `syn` and fall
-        // through to `bytes_from_hex`.
-        if let Lit::Int(ref int_lit) = lit {
-            let is_int_suffix = matches!(
-                int_lit.suffix(),
-                "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
-            );
-            if is_int_suffix || int_lit.suffix().is_empty() {
-                return Err(ManifestParseError(raw.to_string()));
+        if let Ok(lit) = parse2::<Lit>(tokens) {
+            if lit_to_arg(&lit).is_ok() {
+                return Ok(ManifestValue::Literal(lit));
+            }
+            // An integer literal that overflows its target range is an error. Tokens that start with
+            // digits followed by hex letters (`044bcc...`) have a non-integer suffix in `syn` and fall
+            // through to `bytes_from_hex`.
+            if let Lit::Int(ref int_lit) = lit {
+                let is_int_suffix = matches!(
+                    int_lit.suffix(),
+                    "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+                );
+                if is_int_suffix || int_lit.suffix().is_empty() {
+                    return Err(ManifestParseError(raw.to_string()));
+                }
             }
         }
     }
@@ -519,13 +514,17 @@ mod tests {
 
         let globals = std::collections::HashMap::from([("x".to_string(), "-42i64".parse::<ManifestValue>().unwrap())]);
         let template_hex = "0000000000000000000000000000000000000000000000000000000000000001";
-        crate::parse_manifest(
+        let manifest = crate::parse_manifest(
             &format!("use template_{template_hex} as T; fn main() {{ T::foo(var!(\"x\")); }}"),
             globals,
             Default::default(),
             Default::default(),
         )
         .unwrap();
+        let tari_ootle_transaction::Instruction::CallFunction { args, .. } = &manifest.instructions[0] else {
+            panic!("expected CallFunction instruction");
+        };
+        assert_eq!(arg_to_value(args[0].clone()).unwrap(), tari_bor::Value::Integer(-42));
 
         for invalid in [
             "-1u8",

@@ -187,6 +187,19 @@ fn parse_value(raw: &str, depth: usize) -> Result<ManifestValue, ManifestParseEr
         return Ok(ManifestValue::NonFungibleId(id));
     }
 
+    if let Some(rest) = s.strip_prefix('-') {
+        let tokens = rest
+            .parse::<TokenStream>()
+            .map_err(|_| ManifestParseError(raw.to_string()))?;
+        if tokens.clone().into_iter().any(|tt| matches!(tt, TokenTree::Group(_))) {
+            return Err(ManifestParseError(raw.to_string()));
+        }
+        let lit = parse2::<syn::LitInt>(tokens).map_err(|_| ManifestParseError(raw.to_string()))?;
+        let value = crate::cbor_literal::negative_int_value(&lit)
+            .map_err(|_| ManifestParseError(raw.to_string()))?;
+        return Ok(ManifestValue::Value(value));
+    }
+
     // A 64-character hex string is always a 32-byte key or hash, even when every hex digit happens
     // to be `0..=9` and its decimal value fits in `i64` (such as `0000...0000` or `0000...0001`).
     let is_64_hex_digits = s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
@@ -473,6 +486,61 @@ mod tests {
                 parsed.to_value().unwrap(),
                 tari_bor::Value::Bytes(vec![]),
                 "expected {empty:?} to decode as empty bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn it_parses_negative_integer_variables_and_rejects_invalid_ones() {
+        let cases: &[(&str, i128)] = &[
+            ("-1", -1),
+            ("-0", 0),
+            ("-42i64", -42),
+            ("-128i8", i128::from(i8::MIN)),
+            ("-32768i16", i128::from(i16::MIN)),
+            ("-2147483648i32", i128::from(i32::MIN)),
+            ("-9223372036854775808", i128::from(i64::MIN)),
+            ("-18446744073709551616", -i128::from(u64::MAX) - 1),
+        ];
+        for &(input, expected) in cases {
+            let parsed = input.parse::<ManifestValue>().unwrap_or_else(|e| panic!("{input}: {e}"));
+            assert_eq!(parsed.to_value().unwrap(), tari_bor::Value::Integer(expected), "{input}");
+        }
+
+        let list = "[-1, -42i64, 5]".parse::<ManifestValue>().unwrap();
+        assert_eq!(
+            list.to_value().unwrap(),
+            tari_bor::Value::Array(vec![
+                tari_bor::Value::Integer(-1),
+                tari_bor::Value::Integer(-42),
+                tari_bor::Value::Integer(5),
+            ])
+        );
+
+        let globals = std::collections::HashMap::from([("x".to_string(), "-42i64".parse::<ManifestValue>().unwrap())]);
+        let template_hex = "0000000000000000000000000000000000000000000000000000000000000001";
+        crate::parse_manifest(
+            &format!("use template_{template_hex} as T; fn main() {{ T::foo(var!(\"x\")); }}"),
+            globals,
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+
+        for invalid in [
+            "-1u8",
+            "-0u64",
+            "-129i8",
+            "-9223372036854775809i64",
+            "-18446744073709551617",
+            "-",
+            "--1",
+            "-abc",
+            "-1.5",
+        ] {
+            assert!(
+                invalid.parse::<ManifestValue>().is_err(),
+                "expected {invalid:?} to fail"
             );
         }
     }

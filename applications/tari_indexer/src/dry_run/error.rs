@@ -55,15 +55,21 @@ pub enum DryRunTransactionProcessorError {
 }
 
 impl DryRunTransactionProcessorError {
-    /// True when an input's committee disagrees on it and none can prove it, or every member that answered a
-    /// versioned read named another version; each passes as the network settles.
+    /// True when an input's shard group has no committee, its committee disagrees on it and none
+    /// can prove it, or every member that answered a versioned read named another version; each
+    /// passes as the network settles.
     pub fn is_unavailable(&self) -> bool {
         matches!(
             self,
-            Self::IndexerError(IndexerError::InvalidSubstateState | IndexerError::VersionMismatch { .. }) |
-                Self::SubstateManagerError(SubstateManagerError::IndexerError(
-                    IndexerError::InvalidSubstateState | IndexerError::VersionMismatch { .. }
-                ))
+            Self::IndexerError(
+                IndexerError::NoCommitteeMembers { .. } |
+                    IndexerError::InvalidSubstateState |
+                    IndexerError::VersionMismatch { .. }
+            ) | Self::SubstateManagerError(SubstateManagerError::IndexerError(
+                IndexerError::NoCommitteeMembers { .. } |
+                    IndexerError::InvalidSubstateState |
+                    IndexerError::VersionMismatch { .. }
+            ))
         )
     }
 
@@ -105,5 +111,19 @@ mod tests {
             assert!(!e.is_invalid_transaction(), "{e}");
         }
         assert!(!DryRunTransactionProcessorError::Busy.is_unavailable());
+    }
+
+    #[test]
+    fn a_shard_group_without_a_committee_is_unavailable() {
+        let no_committee = || IndexerError::NoCommitteeMembers {
+            details: "no validators are assigned to ShardGroup(129-256)".to_string(),
+        };
+        for e in [
+            DryRunTransactionProcessorError::IndexerError(no_committee()),
+            DryRunTransactionProcessorError::SubstateManagerError(SubstateManagerError::IndexerError(no_committee())),
+        ] {
+            assert!(e.is_unavailable(), "{e}");
+            assert!(!e.is_invalid_transaction(), "{e}");
+        }
     }
 }

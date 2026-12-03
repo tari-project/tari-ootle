@@ -115,6 +115,10 @@ pub fn complete(pre: &RistrettoAdaptorSignature, t: &RistrettoSecretKey) -> Sr25
 /// This is the swap-reveal primitive: a watcher who holds the pre-signature and observes the
 /// completed signature on-chain recovers the secret that unlocks the other leg. Returns `None` when
 /// `completed` is not a well-formed signature or its public nonce does not match `pre.public_nonce`.
+///
+/// `extract` does not verify `completed` against a public key or check that the recovered scalar
+/// matches the adaptor point `T`; callers acting on an unverified signature should verify that
+/// `RistrettoPublicKey::from_secret_key(&t) == T`.
 pub fn extract(pre: &RistrettoAdaptorSignature, completed: &Sr25519SignatureBytes) -> Option<RistrettoSecretKey> {
     let (r, s) = components(completed)?;
     if r.as_bytes() != pre.public_nonce.as_bytes() {

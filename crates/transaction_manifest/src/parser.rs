@@ -468,8 +468,8 @@ fn parse_use(input: ParseStream) -> Result<ManifestImport, syn::Error> {
         let alias: Ident = input.parse()?;
         let template_address = ident
             .to_string()
-            .split_once('_')
-            .and_then(|(_, s)| TemplateAddress::from_hex(s).ok())
+            .strip_prefix("template_")
+            .and_then(|s| TemplateAddress::from_hex(s).ok())
             .ok_or_else(|| syn::Error::new_spanned(&ident, "Invalid template address"))?;
         ManifestImport {
             template_address: Some(template_address),
@@ -893,6 +893,12 @@ pub(crate) fn handle_macro_argument(mac: Macro) -> Result<ManifestLiteral, syn::
         "amount" => {
             let lit: syn::LitInt = parse2(mac.tokens)
                 .map_err(|e| syn::Error::new_spanned(name, format!("Expected integer literal in amount!: {}", e)))?;
+            if !lit.suffix().is_empty() {
+                return Err(syn::Error::new_spanned(
+                    &lit,
+                    format!("Unexpected integer suffix `{}` in amount!", lit.suffix()),
+                ));
+            }
             Ok(ManifestLiteral::Special(SpecialLiteral::Amount(lit.base10_parse()?)))
         },
         "hex_bytes" | "public_key" | "bytes" => {
@@ -1026,15 +1032,10 @@ fn parse_create_account_args(tokens: TokenStream) -> Result<CreateAccountArgs, s
 
 fn extract_single_var_name(expr: &Expr) -> Result<Ident, syn::Error> {
     match expr {
-        Expr::Path(ExprPath {
-            path: Path { segments, .. },
-            ..
-        }) => {
-            if segments.len() != 1 {
-                return Err(syn::Error::new_spanned(expr, "Invalid method call"));
-            }
-            Ok(segments[0].ident.clone())
-        },
+        Expr::Path(ExprPath { qself: None, path, .. }) => path
+            .get_ident()
+            .cloned()
+            .ok_or_else(|| syn::Error::new_spanned(expr, "Invalid method call")),
         _ => Err(syn::Error::new_spanned(expr, "Invalid method call")),
     }
 }

@@ -479,6 +479,9 @@ impl<'a, TSpec: WalletSdkSpec> AccountsApi<'a, TSpec> {
             if current_vault.revealed_balance == revealed_balance &&
                 current_vault.confidential_balance == confidential_balance
             {
+                if vault_version > current_vault.vault_version {
+                    tx.vaults_update(vault_address, vault_version, revealed_balance, confidential_balance)?;
+                }
                 return Ok(false);
             }
             let recorded = tx.balance_changes_insert(

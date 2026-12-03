@@ -474,5 +474,4 @@ mod tests {
         }));
         assert_eq!(resp.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
-
 }

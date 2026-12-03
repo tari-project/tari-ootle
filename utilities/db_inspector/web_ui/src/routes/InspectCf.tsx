@@ -48,10 +48,16 @@ function estimateWidth(labelLength: number, data: Row[], getter: (row: Row) => a
   );
 }
 
+const DEFAULT_KEY_COLUMN: GridColDef<Row> = {
+  field: "id",
+  headerName: "Key",
+  sortable: true,
+};
+
 function generateColumns(data: ColumnFamilyData): GridColDef<Row>[] {
   if (data.columns.length === 0) {
     if (data.rows.length === 0) {
-      return [];
+      return [DEFAULT_KEY_COLUMN];
     }
     // Use the depth 1 fields
     return Object.keys(data.rows[0]).map((key) => {
@@ -148,7 +154,7 @@ function InspectCfContent({ dbName, cfName }: { dbName?: string; cfName?: string
     fetchItems();
   }, [fetchItems]);
 
-  const columns = data ? generateColumns(data) : [];
+  const columns = useMemo(() => (data ? generateColumns(data) : [DEFAULT_KEY_COLUMN]), [data]);
   // Following lines are here to prevent `rowCount` from being undefined during the loading
   const rowCountRef = useRef(data?.total_entries || 0);
 
@@ -266,7 +272,11 @@ function InspectCfContent({ dbName, cfName }: { dbName?: string; cfName?: string
           sortingMode="server"
           sortModel={sortModel}
           onSortModelChange={(model) => {
-            setSortModel(normalizeCfSortModel(model));
+            const next = normalizeCfSortModel(model);
+            if (next[0].sort === sortModel[0]?.sort) {
+              return;
+            }
+            setSortModel(next);
             setPagination((prev) => ({ ...prev, page: 0 }));
           }}
           sortingOrder={["desc", "asc"]}

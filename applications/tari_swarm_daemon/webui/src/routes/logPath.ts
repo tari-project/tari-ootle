@@ -18,9 +18,6 @@ export function decodeLogPath(encoded: string | undefined): string | null {
   }
   try {
     const normalized = encoded.replace(/-/g, "+").replace(/_/g, "/");
-    if (normalized.length % 4 === 1) {
-      return null;
-    }
     const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), "=");
     const binary = atob(padded);
     const bytes = new Uint8Array(binary.length);

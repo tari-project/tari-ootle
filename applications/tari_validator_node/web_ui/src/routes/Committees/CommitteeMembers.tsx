@@ -22,41 +22,36 @@
 
 import { Alert, Grid } from "@mui/material";
 import { CommitteeMember } from "@tari-project/ootle-ts-bindings";
-import { useContext, useEffect, useState } from "react";
+import { useContext, useEffect, useMemo, useState } from "react";
 import { useParams } from "react-router-dom";
 import { VNContext } from "../../App";
 import PageHeading from "../../Components/PageHeading";
 import { StyledPaper } from "../../Components/StyledComponents";
 import { getCommittee } from "../../utils/json_rpc";
+import { loadCommitteeMembers, parseCommitteeRange } from "./committeeHelpers";
 import Committee from "./CommitteeSingle";
-
-async function getMembers(currentEpoch: number, shardKey: string) {
-  const committee = await getCommittee({ epoch: currentEpoch, substate_address: shardKey });
-  const committeeMembers = committee?.committee?.members;
-  if (!committeeMembers || committeeMembers.length === 0) {
-    throw new Error("Committee members not found");
-  }
-  return committeeMembers;
-}
 
 export default function CommitteeMembers() {
   const [members, setMembers] = useState<CommitteeMember<string>[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const { epoch, identity, shardKey } = useContext(VNContext);
+  const { epoch, identity } = useContext(VNContext);
   const { address } = useParams();
-  const addresses = address ? address.split(",") : null;
-  const hasValidRange = Boolean(addresses && addresses.length >= 2 && addresses[0] && addresses[1]);
+  const range = useMemo(() => parseCommitteeRange(address), [address]);
+  const currentEpoch = epoch?.current_epoch;
 
   useEffect(() => {
     let cancelled = false;
+    setMembers([]);
+    setError(null);
+    if (!range || currentEpoch === undefined) {
+      return;
+    }
     const fetchMembers = async () => {
       try {
-        if (identity?.public_key && shardKey && epoch) {
-          const committeeMembers = await getMembers(epoch.current_epoch, shardKey);
-          if (!cancelled) {
-            setMembers(committeeMembers);
-            setError(null);
-          }
+        const committeeMembers = await loadCommitteeMembers(currentEpoch, range, getCommittee);
+        if (!cancelled) {
+          setMembers(committeeMembers);
+          setError(null);
         }
       } catch (err) {
         if (!cancelled) {
@@ -69,7 +64,7 @@ export default function CommitteeMembers() {
     return () => {
       cancelled = true;
     };
-  }, [epoch, identity?.public_key, shardKey]);
+  }, [currentEpoch, range]);
 
   if (epoch === undefined || identity === undefined) return <div>Loading</div>;
 
@@ -85,11 +80,11 @@ export default function CommitteeMembers() {
               {error}
             </Alert>
           )}
-          {hasValidRange && addresses ? (
+          {range ? (
             <Committee
-              key={`${addresses[0]}-${addresses[1]}`}
-              begin={addresses[0]}
-              end={addresses[1]}
+              key={`${range.begin}-${range.end}`}
+              begin={range.begin}
+              end={range.end}
               members={members}
               publicKey={identity.public_key}
             />

@@ -41,7 +41,7 @@ interface TransferResult {
 interface Validity {
   payerAccount: boolean;
   nfts: boolean;
-  targetAccountPublicKey: boolean;
+  targetAccountAddress: boolean;
 }
 
 interface NftTransferState {
@@ -99,7 +99,7 @@ const createInitialFormState = (
 const createInitialValidity = (preSelectedNftId?: NonFungibleId): Validity => ({
   payerAccount: true,
   nfts: !!preSelectedNftId,
-  targetAccountPublicKey: false,
+  targetAccountAddress: false,
 });
 
 export const useNftTransferStore = create<NftTransferState>((set, get) => ({
@@ -130,6 +130,10 @@ export const useNftTransferStore = create<NftTransferState>((set, get) => ({
   // Complex actions
   updateFormValue: (name, value, isValid) => {
     const { transferFormState, validity } = get();
+    const nextValidity =
+      isValid !== undefined && Object.prototype.hasOwnProperty.call(validity, name)
+        ? { ...validity, [name]: isValid }
+        : validity;
 
     set({
       transferFormState: {
@@ -137,7 +141,7 @@ export const useNftTransferStore = create<NftTransferState>((set, get) => ({
         [name]: value,
         ...(name !== "maxFee" ? { maxFee: "" } : {}),
       },
-      validity: isValid !== undefined ? { ...validity, [name]: isValid } : validity,
+      validity: nextValidity,
     });
   },
 

@@ -586,20 +586,29 @@ fn value_preserving_vault_update_advances_vault_version_monotonically() {
         0
     );
 
-    // An older version with unchanged balances must not regress `vault_version`.
-    assert!(
-        !accounts
-            .update_vault_balance_and_record_change(
-                vault,
-                SubstateVersion::new(1),
-                Amount::zero(),
-                Amount::zero(),
-                BalanceChangeSource::Sync,
-            )
-            .unwrap()
-    );
+    // Older versions must not regress `vault_version` or overwrite balances, whether balances match or differ.
+    for (revealed, confidential) in [(Amount::zero(), Amount::zero()), (Amount::from(99u64), Amount::from(50u64))] {
+        assert!(
+            !accounts
+                .update_vault_balance_and_record_change(
+                    vault,
+                    SubstateVersion::new(1),
+                    revealed,
+                    confidential,
+                    BalanceChangeSource::Sync,
+                )
+                .unwrap()
+        );
+        let stored = accounts.get_vault(&vault).unwrap();
+        assert_eq!(stored.vault_version, SubstateVersion::new(2));
+        assert_eq!(stored.revealed_balance, Amount::zero());
+        assert_eq!(stored.confidential_balance, Amount::zero());
+    }
     assert_eq!(
-        accounts.get_vault(&vault).unwrap().vault_version,
-        SubstateVersion::new(2)
+        accounts
+            .get_balance_changes(&Test::test_account_address(), 0, 10, None, None, None)
+            .unwrap()
+            .total,
+        0
     );
 }

@@ -212,18 +212,12 @@ where
     async fn request_all_stealth_utxo_scans(&self) -> Result<(), AccountMonitorError> {
         let accounts_api = self.wallet_sdk.accounts_api();
         const PAGE_SIZE: usize = 10;
-        let mut offset = 0;
-        loop {
-            let accounts = accounts_api.get_many(offset, PAGE_SIZE)?;
-            for account in &accounts {
-                self.refresh_stealth_utxos(*account.component_address()).await?;
-            }
-            offset += accounts.len();
-            if accounts.len() < PAGE_SIZE {
-                break;
-            }
-        }
-        Ok(())
+        for_each_account_page(
+            PAGE_SIZE,
+            |offset, limit| Ok(accounts_api.get_many(offset, limit)?),
+            |account| self.refresh_stealth_utxos(*account.component_address()),
+        )
+        .await
     }
 
     async fn refresh_all_accounts(&self) -> Result<(), AccountMonitorError> {
@@ -400,5 +394,118 @@ impl IsNotFoundError for AccountMonitorError {
             Self::Resources(e) => e.is_not_found_error(),
             Self::DecodeValueFailed(_) | Self::UnexpectedSubstate(_) | Self::ServiceShutdown => false,
         }
+    }
+}
+
+async fn for_each_account_page<A, TGetPage, TRefresh, Fut>(
+    page_size: usize,
+    mut get_page: TGetPage,
+    mut refresh: TRefresh,
+) -> Result<(), AccountMonitorError>
+where
+    A: std::fmt::Display,
+    TGetPage: FnMut(usize, usize) -> Result<Vec<A>, AccountMonitorError>,
+    TRefresh: FnMut(&A) -> Fut,
+    Fut: std::future::Future<Output = Result<(), AccountMonitorError>>,
+{
+    let mut offset = 0;
+    loop {
+        let accounts = get_page(offset, page_size)?;
+        if accounts.is_empty() {
+            break;
+        }
+        for account in &accounts {
+            // Accounts scan independently: one that fails must not hold back the rest.
+            if let Err(err) = refresh(account).await {
+                error!(
+                    target: LOG_TARGET,
+                    "🏦 Failed to request stealth UTXO scan for account {}: {}", account, err
+                );
+            }
+        }
+        offset += accounts.len();
+        if accounts.len() < page_size {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stealth_utxo_scan_continues_across_accounts_and_pages_after_an_error() {
+        let all_accounts = vec!["acct-1", "acct-2", "acct-3"];
+        let mut scanned = Vec::new();
+
+        for_each_account_page(
+            2,
+            |offset, limit| {
+                Ok(all_accounts
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .copied()
+                    .collect::<Vec<_>>())
+            },
+            |account| {
+                let account = *account;
+                let failed = account == "acct-1";
+                if !failed {
+                    scanned.push(account);
+                }
+                async move {
+                    if failed {
+                        Err(AccountMonitorError::ServiceShutdown)
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(scanned, vec!["acct-2", "acct-3"]);
+    }
+
+    #[tokio::test]
+    async fn stealth_utxo_scan_stops_cleanly_on_exact_page_boundary_and_propagates_page_errors() {
+        let all_accounts = vec!["acct-1", "acct-2"];
+        let mut page_calls = 0usize;
+        let mut scanned = Vec::new();
+
+        for_each_account_page(
+            2,
+            |offset, limit| {
+                page_calls += 1;
+                Ok(all_accounts
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .copied()
+                    .collect::<Vec<_>>())
+            },
+            |account| {
+                scanned.push(*account);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(page_calls, 2);
+        assert_eq!(scanned, vec!["acct-1", "acct-2"]);
+
+        let err = for_each_account_page::<&str, _, _, _>(
+            2,
+            |_, _| Err(AccountMonitorError::ServiceShutdown),
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AccountMonitorError::ServiceShutdown));
     }
 }

@@ -101,21 +101,30 @@ pub(super) fn substate_lookup_error(e: SubstateManagerError) -> ErrorResponse {
         (status = INTERNAL_SERVER_ERROR, description = "Failed to fetch substate", body = ErrorResponse),
     )
 )]
+async fn require_initial_scanning_complete(context: &HandlerContext) -> Result<(), ErrorResponse> {
+    let is_complete = context
+        .epoch_manager()
+        .is_initial_scanning_complete()
+        .await
+        .map_err(ErrorResponse::anyhow)?;
+    ensure_initial_scanning_complete(is_complete)
+}
+
+fn ensure_initial_scanning_complete(is_complete: bool) -> Result<(), ErrorResponse> {
+    if !is_complete {
+        return Err(ErrorResponse::service_unavailable(
+            "Indexer is still syncing. Please try again later.",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn get_substate(
     Extension(context): Extension<HandlerContext>,
     Path(substate_id): Path<SubstateId>,
     Query(req): Query<GetSubstateRequest>,
 ) -> HandlerResult<Json<GetSubstateResponse>> {
-    if !context
-        .epoch_manager()
-        .is_initial_scanning_complete()
-        .await
-        .map_err(ErrorResponse::anyhow)?
-    {
-        return Err(ErrorResponse::service_unavailable(
-            "Indexer is still syncing. Please try again later.",
-        ));
-    }
+    require_initial_scanning_complete(&context).await?;
     let requirement = SubstateRequirementRef::new(&substate_id, req.version);
 
     let manager = context.substate_manager();
@@ -213,6 +222,8 @@ pub async fn fetch_substates(
     Extension(context): Extension<HandlerContext>,
     Json(req): Json<GetSubstatesRequest>,
 ) -> HandlerResult<Json<GetSubstatesResponse>> {
+    require_initial_scanning_complete(&context).await?;
+
     let GetSubstatesRequest {
         requests,
         cached_only,
@@ -284,6 +295,8 @@ pub async fn get_substate_versions(
     Extension(context): Extension<HandlerContext>,
     Json(req): Json<GetSubstateVersionsRequest>,
 ) -> HandlerResult<Json<GetSubstateVersionsResponse>> {
+    require_initial_scanning_complete(&context).await?;
+
     let GetSubstateVersionsRequest { substate_ids } = req;
 
     if substate_ids.len() > MAX_SUBSTATES_PER_FETCH {
@@ -464,5 +477,12 @@ mod tests {
             reason: "boom".to_string(),
         }));
         assert_eq!(resp.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn initial_scanning_incomplete_is_service_unavailable() {
+        let err = ensure_initial_scanning_complete(false).unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(ensure_initial_scanning_complete(true).is_ok());
     }
 }

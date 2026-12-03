@@ -18,6 +18,7 @@ use crate::process_manager::{
     MinoTariNodeProcess,
     MinoTariWalletProcess,
     ValidatorNodeProcess,
+    format_public_host,
 };
 
 /// Name of the swarm-wide consensus constants file. It is written on start-up so that it can simply
@@ -106,21 +107,12 @@ impl<'a> ProcessContext<'a> {
         match self.settings.get("public_api_url") {
             Some(url) => url.parse().expect("Invalid API URL"),
             None => {
-                let public_ip = self
-                    .settings
-                    .get("public_ip")
-                    .map(|s| {
-                        if s == "127.0.0.1" {
-                            return "localhost";
-                        }
-                        s.as_str()
-                    })
-                    .unwrap_or("localhost");
+                let public_host = format_public_host(self.settings.get("public_ip").map(String::as_str));
                 let port = self
                     .port_allocator
                     .get("api")
                     .expect("API port must be allocated before calling get_public_api_url");
-                format!("http://{public_ip}:{port}").parse().expect("Invalid API URL")
+                format!("http://{public_host}:{port}").parse().expect("Invalid API URL")
             },
         }
     }

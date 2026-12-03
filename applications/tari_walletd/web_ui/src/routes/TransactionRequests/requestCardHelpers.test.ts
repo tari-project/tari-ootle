@@ -1,6 +1,7 @@
 //  Copyright 2026 The Tari Project
 //  SPDX-License-Identifier: BSD-3-Clause
 
+import type { EffectiveStatus } from "@tari-project/ootle-ts-bindings";
 import { describe, expect, it } from "vitest";
 import { resolveRequestCardError } from "./requestCardHelpers";
 
@@ -50,8 +51,9 @@ describe("resolveRequestCardError", () => {
     ).toBeNull();
   });
 
-  it("hides mutation errors for terminal request statuses", () => {
-    for (const status of ["Submitted", "Rejected", "Expired", "Completed"] as const) {
+  it("hides mutation errors for non-actionable request statuses", () => {
+    const nonActionableStatuses: EffectiveStatus[] = ["Submitting", "Submitted", "Rejected", "Expired"];
+    for (const status of nonActionableStatuses) {
       expect(
         resolveRequestCardError(status, {
           approveError: approveErr,

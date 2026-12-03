@@ -35,6 +35,7 @@ import { describeInstructions } from "../SigningRequests/describe";
 import Inputs from "../Transactions/Inputs";
 import Instructions, { BlobContents } from "../Transactions/Instructions";
 import { formatCountdownLabel, getRemainingSeconds } from "./countdownHelpers";
+import { resolveRequestCardError } from "./requestCardHelpers";
 
 function formatKeyId(keyId: KeyId): string {
   if ("Derived" in keyId) {
@@ -244,7 +245,11 @@ function RequestCard({ request }: { request: TransactionRequestInfo }) {
   // Two principals can race (an approve here vs. a tool's submit); the loser's
   // error describes a state this card no longer displays once the list
   // refetches, so it would read as the action having failed outright.
-  const error = isActionable || isSubmittable ? (approve.error ?? reject.error ?? submit.error) : null;
+  const error = resolveRequestCardError(request.status, {
+    approveError: approve.error,
+    rejectError: reject.error,
+    submitError: submit.error,
+  });
 
   const params = { request_id: request.request_id };
 
@@ -385,7 +390,11 @@ function RequestCard({ request }: { request: TransactionRequestInfo }) {
                   color="error"
                   disabled={busy || isExpired}
                   startIcon={reject.isPending ? <CircularProgress size={16} color="inherit" /> : undefined}
-                  onClick={() => reject.mutate(params)}
+                  onClick={() => {
+                    approve.reset();
+                    submit.reset();
+                    reject.mutate(params);
+                  }}
                 >
                   Reject
                 </Button>
@@ -395,7 +404,11 @@ function RequestCard({ request }: { request: TransactionRequestInfo }) {
                   startIcon={
                     approve.isPending || submit.isPending ? <CircularProgress size={16} color="inherit" /> : undefined
                   }
-                  onClick={() => approve.mutate(params, { onSuccess: () => submit.mutate(params) })}
+                  onClick={() => {
+                    reject.reset();
+                    submit.reset();
+                    approve.mutate(params, { onSuccess: () => submit.mutate(params) });
+                  }}
                 >
                   Approve &amp; Submit
                 </Button>
@@ -406,7 +419,11 @@ function RequestCard({ request }: { request: TransactionRequestInfo }) {
                 variant="contained"
                 disabled={busy}
                 startIcon={submit.isPending ? <CircularProgress size={16} color="inherit" /> : undefined}
-                onClick={() => submit.mutate({ request_id: request.request_id })}
+                onClick={() => {
+                  approve.reset();
+                  reject.reset();
+                  submit.mutate({ request_id: request.request_id });
+                }}
               >
                 Submit
               </Button>

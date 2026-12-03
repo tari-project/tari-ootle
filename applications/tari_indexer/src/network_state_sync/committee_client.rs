@@ -91,7 +91,7 @@ impl ValidatorCommitteeRpcPool {
                     last_error: last_error.as_ref().map(|e| e.to_string()),
                 });
             };
-            let result = self.session_for_peer(member.address, kind).await;
+            let result = Self::session_for_peer(&self.pool, member.address, kind).await;
             match result {
                 Ok(session) => return Ok(session),
                 Err(err) => {
@@ -107,14 +107,14 @@ impl ValidatorCommitteeRpcPool {
     }
 
     async fn session_for_peer(
-        &self,
+        pool: &RpcMultiPool<TariMessagingSpec>,
         address: PeerAddress,
         kind: SessionKind,
     ) -> Result<ValidatorRpcSession, ValidatorCommitteeClientError> {
         let peer_id = address.to_peer_id();
         let client = match kind {
-            SessionKind::Pooled => self.pool.get_or_connect(&peer_id).await?,
-            SessionKind::Dedicated => self.pool.connect_unpooled(&peer_id).await?,
+            SessionKind::Pooled => pool.get_or_connect(&peer_id).await?,
+            SessionKind::Dedicated => pool.connect_unpooled(&peer_id).await?,
         };
         Ok(ValidatorRpcSession {
             peer_address: address,
@@ -122,10 +122,10 @@ impl ValidatorCommitteeRpcPool {
         })
     }
 
-    /// Attempts to execute the provided callback with a session for a random committee member.
-    /// If the callback succeeds, it returns the response.
-    /// If the callback fails, it will try with another random member until all members have been attempted.
-    /// If all members fail, it returns an error with the last error encountered.
+    /// Executes `callback` against random committee members until one succeeds or the committee is
+    /// exhausted. Members already recorded in `failed_peers` for the current epoch are skipped,
+    /// connection and callback failures are recorded for the rest of the epoch, and the failed-peer
+    /// set is cleared once every member has failed so a later retry round can start fresh.
     pub async fn try_with_random_members<F, T, E, TFut>(
         &mut self,
         callback: F,
@@ -151,20 +151,15 @@ impl ValidatorCommitteeRpcPool {
                     .map_err(ValidatorCommitteeClientError::from)
                     .map(|maybe_vn| maybe_vn.map(|vn| vn.address))
             },
-            |address| async move {
-                let peer_id = address.to_peer_id();
-                let client = pool.get_or_connect(&peer_id).await?;
-                Ok(ValidatorRpcSession {
-                    peer_address: address,
-                    client,
-                })
-            },
+            |address| Self::session_for_peer(pool, address, SessionKind::Pooled),
             callback,
         )
         .await
     }
 }
 
+/// Core retry loop for [`ValidatorCommitteeRpcPool::try_with_random_members`], parameterized over
+/// member selection and session opening for unit testing.
 async fn try_with_random_members_using<TSession, TSelect, TSelectFut, TOpen, TOpenFut, F, T, E, TFut>(
     failed_peers: &mut FailedPeers,
     epoch: Epoch,
@@ -231,9 +226,10 @@ enum SessionKind {
     Dedicated,
 }
 
-/// Committee members that failed to connect or failed a request, excluded from selection for the
-/// rest of the epoch they failed in. Scoping the exclusion to an epoch lets a validator that was
-/// briefly unreachable (e.g. restarting) back into selection once the epoch moves on.
+/// Committee members that failed to connect or returned a request error (including transient RPC
+/// errors), excluded from selection for the rest of the epoch they failed in unless every member
+/// fails and the set is cleared. Scoping the exclusion to an epoch lets a validator that was
+/// briefly unreachable (e.g. restarting or catching up) back into selection once the epoch moves on.
 #[derive(Debug, Clone, Default)]
 struct FailedPeers {
     epoch: Epoch,

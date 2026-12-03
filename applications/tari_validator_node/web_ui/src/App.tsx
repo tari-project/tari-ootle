@@ -72,6 +72,7 @@ export const breadcrumbRoutes = [
     label: "Transactions",
     path: "/transactions",
     dynamic: false,
+    navigable: false,
   },
   {
     label: "Blocks",
@@ -100,13 +101,25 @@ export const breadcrumbRoutes = [
   },
   {
     label: "Transactions",
-    path: "/transactions/:payloadId",
+    path: "/transactions/:transactionHash",
     dynamic: true,
+  },
+  {
+    label: "Templates",
+    path: "/templates",
+    dynamic: false,
+    navigable: false,
   },
   {
     label: "Template",
     path: "/templates/:address",
     dynamic: true,
+  },
+  {
+    label: "Committees",
+    path: "/committees",
+    dynamic: false,
+    navigable: false,
   },
   {
     label: "Committee",

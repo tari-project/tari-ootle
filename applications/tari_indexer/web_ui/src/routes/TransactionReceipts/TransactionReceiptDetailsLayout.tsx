@@ -15,7 +15,7 @@ function TransactionReceiptDetailsLayout() {
       </Grid>
       <Grid size={12}>
         <StyledPaper>
-          <TransactionReceiptDetails address={receipt_address || ""} />
+          <TransactionReceiptDetails key={receipt_address || ""} address={receipt_address || ""} />
         </StyledPaper>
       </Grid>
     </>

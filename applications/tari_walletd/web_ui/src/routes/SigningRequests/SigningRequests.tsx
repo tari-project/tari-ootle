@@ -29,6 +29,7 @@ import type {
 } from "@tari-project/ootle-ts-bindings";
 import { transactionBody } from "@tari-project/ootle-ts-bindings";
 import { useEffect, useState } from "react";
+import { formatCountdownLabel, getRemainingSeconds } from "../TransactionRequests/countdownHelpers";
 import Inputs from "../Transactions/Inputs";
 import Instructions, { BlobContents } from "../Transactions/Instructions";
 import { describeFee, describeGovernanceCall, fingerprint, networkName } from "./describe";
@@ -80,15 +81,16 @@ function useNow(enabled: boolean): number {
 }
 
 function Countdown({ expiresAt, now }: { expiresAt: bigint; now: number }) {
-  const remaining = Math.max(0, Math.floor(Number(expiresAt) - now));
-  if (remaining === 0) {
-    return <Chip label="expired" size="small" variant="outlined" />;
-  }
-  const hours = Math.floor(remaining / 3600);
-  const mins = Math.floor((remaining % 3600) / 60);
-  const secs = remaining % 60;
-  const label = hours > 0 ? `${hours}h ${mins}m` : `${mins}:${secs.toString().padStart(2, "0")}`;
-  return <Chip label={`expires in ${label}`} size="small" variant="outlined" />;
+  const remaining = getRemainingSeconds(expiresAt, now);
+
+  return (
+    <Chip
+      label={formatCountdownLabel(remaining)}
+      size="small"
+      color={remaining === 0 ? "error" : "default"}
+      variant="outlined"
+    />
+  );
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
@@ -148,7 +150,7 @@ function RequestCard({ request }: { request: SigningRequestInfo }) {
   const now = useNow(isActionable);
   // The server refuses a decision once the window closes; the next poll then
   // shows the request as expired.
-  const isExpired = isActionable && Number(request.expires_at) <= now;
+  const isExpired = isActionable && getRemainingSeconds(request.expires_at, now) === 0;
   const busy = approve.isPending || reject.isPending || isExpired;
   const error = isActionable ? (approve.error ?? reject.error) : null;
   const params = { request_id: request.request_id };

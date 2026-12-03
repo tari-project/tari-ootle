@@ -1,7 +1,12 @@
 //   Copyright 2026 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use std::{sync::Weak, time::Duration};
+use std::{
+    pin::Pin,
+    sync::Weak,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use futures::{Stream, StreamExt};
 use tari_indexer_client::{
@@ -116,16 +121,20 @@ impl EventStream {
         Self { client, span, paused }
     }
 
-    pub fn into_stream(mut self) -> impl Stream<Item = Result<sse::Event, EventStreamError>> {
-        async_stream::stream! {
+    pub fn into_stream(self) -> impl Stream<Item = Result<sse::Event, EventStreamError>> {
+        let Self {
+            client,
+            span,
+            mut paused,
+        } = self;
+        let stream = async_stream::stream! {
             loop {
-                let _enter = self.span.enter();
-                if self.paused.wait_unpaused().await {
+                if paused.wait_unpaused().await {
                     debug!("event stream unpaused");
                 }
 
                 let (mut endpoint_changes, connected) = {
-                    let Some(client) = self.client.upgrade() else {
+                    let Some(client) = client.upgrade() else {
                         error!("Indexer REST client has been dropped");
                         yield Err(EventStreamError::ClientDropped);
                         return;
@@ -165,7 +174,7 @@ impl EventStream {
 
                 loop {
                     tokio::select! {
-                        _ = self.paused.wait_paused() => {
+                        _ = paused.wait_paused() => {
                             debug!("event stream paused");
                             break;
                         },
@@ -194,7 +203,27 @@ impl EventStream {
                     }
                 }
             }
+        };
+        InstrumentedStream {
+            span,
+            inner: Box::pin(stream),
         }
+    }
+}
+
+/// Enters `span` only for the duration of each `poll_next` call so the thread-local span stack is
+/// never left entered across `.await` or `yield` suspension points.
+struct InstrumentedStream<S> {
+    span: tracing::Span,
+    inner: Pin<Box<S>>,
+}
+
+impl<S: Stream> Stream for InstrumentedStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        this.span.in_scope(|| this.inner.as_mut().poll_next(cx))
     }
 }
 
@@ -320,5 +349,68 @@ mod tests {
             .expect("stream ended without ClientDropped error");
         assert!(matches!(item, Err(EventStreamError::ClientDropped)));
         assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn polling_a_paused_stream_does_not_leak_entered_span() {
+        use std::{
+            sync::atomic::{AtomicIsize, AtomicUsize, Ordering},
+            task::Waker,
+        };
+
+        struct CountingSubscriber {
+            active_depth: Arc<AtomicIsize>,
+            entered_count: Arc<AtomicUsize>,
+        }
+
+        impl tracing::Subscriber for CountingSubscriber {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+            fn event(&self, _event: &tracing::Event<'_>) {}
+
+            fn enter(&self, _span: &tracing::span::Id) {
+                self.active_depth.fetch_add(1, Ordering::SeqCst);
+                self.entered_count.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn exit(&self, _span: &tracing::span::Id) {
+                self.active_depth.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let active_depth = Arc::new(AtomicIsize::new(0));
+        let entered_count = Arc::new(AtomicUsize::new(0));
+        let subscriber = CountingSubscriber {
+            active_depth: Arc::clone(&active_depth),
+            entered_count: Arc::clone(&entered_count),
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            let paused = Paused::default();
+            let stream = EventStream::new(Weak::new(), paused.waiter()).into_stream();
+            pin_mut!(stream);
+
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+            assert!(
+                entered_count.load(Ordering::SeqCst) >= 1,
+                "EventStream span was never entered during poll"
+            );
+            assert_eq!(
+                active_depth.load(Ordering::SeqCst),
+                0,
+                "EventStream span remained entered across Poll::Pending"
+            );
+        });
     }
 }

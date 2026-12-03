@@ -18,16 +18,13 @@ export function parseCommitteeRange(address: string | undefined): CommitteeRange
 }
 
 export async function loadCommitteeMembers<TMember>(
-  currentEpoch: number | undefined,
-  range: CommitteeRange | null,
+  currentEpoch: number,
+  range: CommitteeRange,
   fetchCommittee: (request: {
     epoch: number;
     substate_address: string;
   }) => Promise<{ committee?: { members?: TMember[] } }>,
-): Promise<TMember[] | null> {
-  if (currentEpoch === undefined || !range) {
-    return null;
-  }
+): Promise<TMember[]> {
   const committee = await fetchCommittee({ epoch: currentEpoch, substate_address: range.begin });
   const committeeMembers = committee?.committee?.members;
   if (!committeeMembers || committeeMembers.length === 0) {

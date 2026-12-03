@@ -49,7 +49,7 @@ export default function CommitteeMembers() {
     const fetchMembers = async () => {
       try {
         const committeeMembers = await loadCommitteeMembers(currentEpoch, range, getCommittee);
-        if (!cancelled && committeeMembers) {
+        if (!cancelled) {
           setMembers(committeeMembers);
           setError(null);
         }

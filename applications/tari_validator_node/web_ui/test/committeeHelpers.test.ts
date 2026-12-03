@@ -33,17 +33,6 @@ describe("loadCommitteeMembers", () => {
     assert.deepEqual(members, [{ public_key: "pk1" }]);
   });
 
-  it("skips RPC calls when epoch or range is missing", async () => {
-    let called = false;
-    const fetchCommittee = async () => {
-      called = true;
-      return { committee: { members: [{ public_key: "pk1" }] } };
-    };
-    assert.equal(await loadCommitteeMembers(undefined, { begin: "1000", end: "1fff" }, fetchCommittee), null);
-    assert.equal(await loadCommitteeMembers(7, null, fetchCommittee), null);
-    assert.equal(called, false);
-  });
-
   it("throws when the committee response has no members", async () => {
     await assert.rejects(
       () => loadCommitteeMembers(7, { begin: "1000", end: "1fff" }, async () => ({ committee: { members: [] } })),

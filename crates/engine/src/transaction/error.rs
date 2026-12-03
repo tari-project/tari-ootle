@@ -66,31 +66,7 @@ impl TransactionError {
     }
 
     pub fn to_reject_reason(&self) -> RejectReason {
-        match &*self.kind {
-            TransactionErrorKind::RuntimeError(err) => err.to_reject_reason(self.instruction_idx),
-            TransactionErrorKind::WasmExecutionError(WasmExecutionError::RuntimeError(err)) => {
-                err.to_reject_reason(self.instruction_idx)
-            },
-            // The paid fee did not fund the WASM the transaction ran. Paying more is what fixes it, so it reports
-            // as a fee shortfall. `WasmExecutionError::FeeIntentComputeExceeded` is a flat credit that a larger
-            // fee does not raise, so it stays an execution failure.
-            TransactionErrorKind::WasmExecutionError(WasmExecutionError::InsufficientFeesForCompute { .. }) => {
-                RejectReason::InsufficientFeesPaid(self.to_string())
-            },
-            _ => {
-                let code = self.kind.failure_code();
-                if code == ExecutionFailureCode::Unclassified {
-                    warn!(
-                        target: LOG_TARGET,
-                        "Unclassified execution failure — this error needs a failure_code: {self}"
-                    );
-                }
-                RejectReason::ExecutionFailure {
-                    code,
-                    message: self.to_string(),
-                }
-            },
-        }
+        self.kind.to_reject_reason(self.instruction_idx)
     }
 }
 
@@ -193,6 +169,42 @@ pub enum TransactionErrorKind {
 }
 
 impl TransactionErrorKind {
+    pub(crate) fn to_reject_reason(&self, instruction_idx: Option<usize>) -> RejectReason {
+        let format_self = || {
+            if let Some(idx) = instruction_idx {
+                format!("At instruction #{idx}: {self}")
+            } else {
+                self.to_string()
+            }
+        };
+        match self {
+            TransactionErrorKind::RuntimeError(err) => err.to_reject_reason(instruction_idx),
+            TransactionErrorKind::WasmExecutionError(WasmExecutionError::RuntimeError(err)) => {
+                err.to_reject_reason(instruction_idx)
+            },
+            // The paid fee did not fund the WASM the transaction ran. Paying more is what fixes it, so it reports
+            // as a fee shortfall. `WasmExecutionError::FeeIntentComputeExceeded` is a flat credit that a larger
+            // fee does not raise, so it stays an execution failure.
+            TransactionErrorKind::WasmExecutionError(WasmExecutionError::InsufficientFeesForCompute { .. }) => {
+                RejectReason::InsufficientFeesPaid(format_self())
+            },
+            _ => {
+                let code = self.failure_code();
+                if code == ExecutionFailureCode::Unclassified {
+                    warn!(
+                        target: LOG_TARGET,
+                        "Unclassified execution failure — this error needs a failure_code: {}",
+                        format_self()
+                    );
+                }
+                RejectReason::ExecutionFailure {
+                    code,
+                    message: format_self(),
+                }
+            },
+        }
+    }
+
     /// The coarse reason this failure is reported to consumers as. Exhaustive by design — see
     /// `RuntimeError::failure_code`.
     pub fn failure_code(&self) -> ExecutionFailureCode {
@@ -222,5 +234,133 @@ impl TransactionErrorKind {
             Self::WasmExecutionError(err) => err.failure_code(),
             Self::RuntimeError(err) => err.failure_code(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_engine_types::substate::SubstateId;
+
+    use super::*;
+
+    fn component() -> ComponentAddress {
+        ComponentAddress::from_array([1u8; 32])
+    }
+
+    fn template() -> TemplateAddress {
+        TemplateAddress::from_array([2u8; 32])
+    }
+
+    fn cross_method(inner: TransactionErrorKind) -> TransactionError {
+        TransactionError::new(
+            1,
+            TransactionErrorKind::RuntimeError(RuntimeError::CrossTemplateCallMethodError {
+                component_address: component(),
+                method: "callee_method".to_string(),
+                details: Box::new(inner),
+            }),
+        )
+    }
+
+    #[test]
+    fn cross_template_call_propagates_insufficient_fees_for_wasm_and_native_compute() {
+        let wasm_err = cross_method(TransactionErrorKind::WasmExecutionError(
+            WasmExecutionError::InsufficientFeesForCompute {
+                consumed_points: 100_000,
+            },
+        ));
+        let wasm_reason = wasm_err.to_reject_reason();
+        assert!(
+            matches!(&wasm_reason, RejectReason::InsufficientFeesPaid(msg) if msg.contains("callee_method")),
+            "got {wasm_reason:?}"
+        );
+
+        let native_err = cross_method(TransactionErrorKind::RuntimeError(
+            RuntimeError::InsufficientFeesForNativeExecution {
+                required_points: 500,
+                consumed_points: 1_000,
+                allowance: 1_200,
+            },
+        ));
+        let native_reason = native_err.to_reject_reason();
+        assert!(
+            matches!(&native_reason, RejectReason::InsufficientFeesPaid(msg) if msg.contains("callee_method")),
+            "got {native_reason:?}"
+        );
+    }
+
+    #[test]
+    fn cross_template_call_propagates_fee_payment_in_main_intent_and_substate_not_found() {
+        let fee_err = cross_method(TransactionErrorKind::RuntimeError(RuntimeError::FeePaymentInMainIntent));
+        assert_eq!(fee_err.to_reject_reason(), RejectReason::FeePaymentInMainIntent);
+
+        let missing_id = SubstateId::Component(component());
+        let not_found = cross_method(TransactionErrorKind::RuntimeError(RuntimeError::SubstateNotFound {
+            id: missing_id,
+        }));
+        let not_found_reason = not_found.to_reject_reason();
+        assert!(
+            matches!(&not_found_reason, RejectReason::SubstateNotFound(msg) if msg.contains("callee_method")),
+            "got {not_found_reason:?}"
+        );
+    }
+
+    #[test]
+    fn nested_cross_template_and_spend_script_errors_propagate_reject_reason() {
+        let nested_fn = RuntimeError::CrossTemplateCallFunctionError {
+            template_address: template(),
+            function: "outer_fn".to_string(),
+            details: Box::new(TransactionErrorKind::RuntimeError(
+                RuntimeError::CrossTemplateCallMethodError {
+                    component_address: component(),
+                    method: "inner_method".to_string(),
+                    details: Box::new(TransactionErrorKind::WasmExecutionError(
+                        WasmExecutionError::InsufficientFeesForCompute { consumed_points: 42 },
+                    )),
+                },
+            )),
+        };
+        let tx_err = TransactionError::new(2, TransactionErrorKind::RuntimeError(nested_fn));
+        let nested_reason = tx_err.to_reject_reason();
+        assert!(
+            matches!(&nested_reason, RejectReason::InsufficientFeesPaid(msg) if msg.contains("outer_fn")),
+            "got {nested_reason:?}"
+        );
+
+        let spend_err = TransactionError::new(
+            3,
+            TransactionErrorKind::RuntimeError(RuntimeError::SpendScriptRejected {
+                details: Box::new(RuntimeError::CrossTemplateCallFunctionError {
+                    template_address: template(),
+                    function: "spend_hook".to_string(),
+                    details: Box::new(TransactionErrorKind::WasmExecutionError(
+                        WasmExecutionError::InsufficientFeesForCompute { consumed_points: 99 },
+                    )),
+                }),
+            }),
+        );
+        let spend_reason = spend_err.to_reject_reason();
+        assert!(
+            matches!(&spend_reason, RejectReason::InsufficientFeesPaid(msg) if msg.contains("spend_hook")),
+            "got {spend_reason:?}"
+        );
+    }
+
+    #[test]
+    fn cross_template_execution_failure_preserves_inner_code_and_outer_context() {
+        let err = cross_method(TransactionErrorKind::RuntimeError(RuntimeError::SubstateOutOfScope {
+            id: SubstateId::Component(component()),
+        }));
+        let reason = err.to_reject_reason();
+        assert!(
+            matches!(
+                &reason,
+                RejectReason::ExecutionFailure {
+                    code: ExecutionFailureCode::AccessDenied,
+                    message,
+                } if message.contains("At instruction #1:") && message.contains("callee_method")
+            ),
+            "got {reason:?}"
+        );
     }
 }

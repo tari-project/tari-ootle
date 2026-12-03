@@ -1002,8 +1002,9 @@ fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<Option<u64>> {
 /// behind any provider returning raw [`PublishedTemplate`] bytes.
 ///
 /// On `get_template(addr)`:
-/// 1. If the cache file `{addr}_{ENGINE_FINGERPRINT}.bin` exists, deserialize and return — no compile, no
-///    inner-provider call.
+/// 1. When `verify_exists_in_inner` is enabled (the default), verify `inner.has_template(addr)` first so
+///    artifacts left behind by an offline state rollback are not served. If the cache file
+///    `{addr}_{ENGINE_FINGERPRINT}.bin` exists, deserialize and return without recompiling.
 /// 2. Otherwise delegate to `inner` for the raw `PublishedTemplate`, compile via [`WasmModule::load`], offer the
 ///    compiled module to the cache, return. The artifact is written by the cache's writer thread, so the caller pays
 ///    the compile but not the flush.
@@ -1016,11 +1017,16 @@ fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<Option<u64>> {
 pub struct DiskCachedWasmTemplateProvider<TStore> {
     inner: TStore,
     cache: WasmModuleCache,
+    verify_exists_in_inner: bool,
 }
 
 impl<TStore> DiskCachedWasmTemplateProvider<TStore> {
     pub fn new(inner: TStore, cache: WasmModuleCache) -> Self {
-        Self { inner, cache }
+        Self {
+            inner,
+            cache,
+            verify_exists_in_inner: true,
+        }
     }
 
     /// Opens a cache at `path`, bounded to `cap_bytes`, for this provider's exclusive use. A process whose cache
@@ -1030,13 +1036,22 @@ impl<TStore> DiskCachedWasmTemplateProvider<TStore> {
         let wasm_cache = WasmModuleCache::open(path, cap_bytes)?;
         Ok(Self::new(inner, wasm_cache))
     }
+
+    /// Skips the `inner.has_template` check before answering from disk. Appropriate for callers whose
+    /// inner provider has no rollback exposure and where `has_template` would perform an expensive fetch
+    /// (for example the indexer's dry-run network template provider).
+    pub fn without_inner_existence_check(mut self) -> Self {
+        self.verify_exists_in_inner = false;
+        self
+    }
 }
 
-/// Both lookups verify that `inner` still holds the template substate before answering from the
-/// disk cache. Offline state rollbacks (`tari_validator_rollback`) and live shard-sync rewinds
-/// can remove a previously cached template substate without clearing the cache directory, so
-/// checking `inner.has_template` prevents serving a stale artifact that peers reject as
-/// `TemplateNotFound`.
+/// By default, both lookups verify that `inner` still holds the template substate before answering
+/// from the disk cache. Offline state rollbacks (`tari_validator_rollback apply`) can remove a
+/// previously cached template substate without clearing the cache directory, so checking
+/// `inner.has_template` prevents a restarted rolled-back node from serving a stale artifact that
+/// peers reject as `TemplateNotFound`. Callers without rollback exposure (such as the indexer dry-run
+/// chain) can opt out via [`DiskCachedWasmTemplateProvider::without_inner_existence_check`].
 ///
 /// Builtin addresses bypass the disk cache completely because their addresses are constants
 /// rather than hashes of their binaries, so an artifact filed under one would outlive a builtin
@@ -1065,10 +1080,11 @@ where TStore: TemplateProvider<Template = PublishedTemplate> + Clone + 'static
             return Ok(Some(WasmModule::load(published.binary.as_slice())?));
         }
 
-        if !self
-            .inner
-            .has_template(address)
-            .map_err(|e| DiskCachedWasmTemplateProviderError::Inner(e.into()))?
+        if self.verify_exists_in_inner &&
+            !self
+                .inner
+                .has_template(address)
+                .map_err(|e| DiskCachedWasmTemplateProviderError::Inner(e.into()))?
         {
             return Ok(None);
         }
@@ -1091,6 +1107,12 @@ where TStore: TemplateProvider<Template = PublishedTemplate> + Clone + 'static
     }
 
     fn has_template(&self, address: &TemplateAddress) -> Result<bool, Self::Error> {
+        if !self.verify_exists_in_inner &&
+            !is_builtin_template_address(address) &&
+            self.cache.path_for(address).exists()
+        {
+            return Ok(true);
+        }
         self.inner
             .has_template(address)
             .map_err(|e| DiskCachedWasmTemplateProviderError::Inner(e.into()))
@@ -1319,12 +1341,17 @@ mod tests {
         cache.flush();
         assert!(cache.path_for(&addr).exists(), "store should write a cached artifact");
 
-        // Simulate state rollback or shard-sync rewind removing the template substate.
+        // Simulate an offline state rollback removing the template substate.
         store.0.lock().unwrap().remove(&addr);
 
         assert!(cache.path_for(&addr).exists(), "stale artifact still present on disk");
         assert!(!provider.has_template(&addr).unwrap());
         assert!(provider.get_template(&addr).unwrap().is_none());
+
+        // Opting out of the inner check answers from the disk cache without querying `inner`.
+        let unchecked = provider.without_inner_existence_check();
+        assert!(unchecked.has_template(&addr).unwrap());
+        assert!(unchecked.get_template(&addr).unwrap().is_some());
     }
 
     #[test]

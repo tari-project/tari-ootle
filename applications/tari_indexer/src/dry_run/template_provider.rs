@@ -30,7 +30,9 @@ pub fn build_dry_run_template_provider(
     config: &TemplateConfig,
 ) -> DryRunTemplateProvider {
     let network = NetworkTemplateProvider::new(handle, substate_manager);
-    let disk_cached = DiskCachedWasmTemplateProvider::new(network, wasm_cache);
+    // The indexer has no local state-store rollback exposure, and NetworkTemplateProvider has no cheap
+    // existence check, so disk hits answer directly without triggering a network fetch.
+    let disk_cached = DiskCachedWasmTemplateProvider::new(network, wasm_cache).without_inner_existence_check();
     MemoryCacheTemplateProvider::new(disk_cached, config)
 }
 

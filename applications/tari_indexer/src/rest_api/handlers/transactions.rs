@@ -392,25 +392,22 @@ fn submit_transaction_error(err: TransactionManagerError) -> ErrorResponse {
     match err {
         TransactionManagerError::NetworkClientError(net_err) => match *net_err {
             NetworkClientError::AllValidatorsFailed {
-                last_error: Some(last_err),
                 committee_size,
-            } => match last_err.status() {
-                Some(status) => match status.as_status_code() {
-                    RpcStatusCode::BadRequest => {
-                        ErrorResponse::bad_request(format!("Bad request: {}", status.details()))
-                    },
-                    RpcStatusCode::NotFound => ErrorResponse::not_found(format!("Not found: {}", status.details())),
-                    _ => ErrorResponse::service_unavailable(format!(
-                        "All validators failed ({committee_size} members): {}",
-                        status.details()
-                    )),
+                last_error,
+            } => match last_error.as_ref().and_then(|err| err.status()) {
+                Some(status) if status.as_status_code() == RpcStatusCode::BadRequest => {
+                    ErrorResponse::bad_request(format!("Bad request: {}", status.details()))
                 },
-                None => ErrorResponse::service_unavailable(format!(
-                    "All validators failed ({committee_size} members): {last_err}"
-                )),
-            },
-            e @ NetworkClientError::AllValidatorsFailed { .. } => {
-                ErrorResponse::service_unavailable(format!("All validators failed: {e}"))
+                Some(status) if status.as_status_code() == RpcStatusCode::NotFound => {
+                    ErrorResponse::not_found(format!("Not found: {}", status.details()))
+                },
+                _ => ErrorResponse::service_unavailable(
+                    NetworkClientError::AllValidatorsFailed {
+                        committee_size,
+                        last_error,
+                    }
+                    .to_string(),
+                ),
             },
             e @ NetworkClientError::NoCommitteeMembers |
             e @ NetworkClientError::NoCommitteeForShardGroup { .. } => {

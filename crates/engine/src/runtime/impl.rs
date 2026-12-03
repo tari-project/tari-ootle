@@ -4739,9 +4739,8 @@ where
     fn resolve_workspace_id(&self, workspace_id: &WorkspaceOffsetId) -> Result<tari_bor::Value, RuntimeError> {
         use tari_engine_types::limits::{NativeExecutionPoints, engine_arg_points};
 
-                let affordable = self.tracker.native_execution_headroom() / NativeExecutionPoints::PER_ENGINE_ARG_ITEM;
-                        
-                    / NativeExecutionPoints::PER_ENGINE_ARG_ITEM;
+        let id = *workspace_id;
+        let affordable = self.tracker.native_execution_headroom() / NativeExecutionPoints::PER_ENGINE_ARG_ITEM;
         let counted = self.tracker.with_workspace(|workspace| {
             let value = workspace.get(id)?.ok_or_else(|| RuntimeError::ItemNotOnWorkspace {
                 id,

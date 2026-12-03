@@ -102,6 +102,7 @@ const VALID_KEY_BRANCHES = new Set<string>([
 ]);
 
 const MAX_U64 = 18446744073709551615n;
+const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 function isKeyBranch(value: unknown): value is KeyBranch {
   return typeof value === "string" && VALID_KEY_BRANCHES.has(value);
@@ -112,11 +113,17 @@ function normalizeKeyIndex(value: unknown): number | string | null {
     return Number.isSafeInteger(value) && value >= 0 ? value : null;
   }
   if (typeof value === "bigint") {
-    return value >= 0n && value <= MAX_U64 ? value.toString() : null;
+    if (value < 0n || value > MAX_U64) {
+      return null;
+    }
+    return value <= MAX_SAFE_INTEGER_BIGINT ? Number(value) : value.toString();
   }
   if (typeof value === "string" && /^\d+$/.test(value)) {
     const parsed = BigInt(value);
-    return parsed <= MAX_U64 ? parsed.toString() : null;
+    if (parsed > MAX_U64) {
+      return null;
+    }
+    return parsed <= MAX_SAFE_INTEGER_BIGINT ? Number(parsed) : parsed.toString();
   }
   return null;
 }
@@ -339,7 +346,7 @@ const useManifestCodeStore = create<Store>()(
 
       loadTabs: (loaded: ManifestTab[]) =>
         set((state) => {
-          if (!Array.isArray(loaded) || loaded.length === 0) {
+          if (loaded.length === 0) {
             return state;
           }
           // Assign fresh IDs to avoid collisions with existing tabs and default missing/invalid maps
@@ -365,6 +372,32 @@ const useManifestCodeStore = create<Store>()(
     {
       name: "manifest-code",
       version: 3,
+      merge: (persistedState, currentState) => {
+        if (!persistedState || typeof persistedState !== "object") {
+          return currentState;
+        }
+        const persisted = persistedState as Partial<Store>;
+        if (!Array.isArray(persisted.tabs) || persisted.tabs.length === 0) {
+          return currentState;
+        }
+        const tabs = persisted.tabs.map((t) => ({
+          ...t,
+          variables: normalizeStringRecord(t.variables),
+          signingKeys: normalizeSigningKeys(t.signingKeys),
+          blobs: normalizeStringRecord(t.blobs),
+        }));
+        const active = tabs.find((t) => t.id === persisted.activeTabId) ?? tabs[0];
+        return {
+          ...currentState,
+          ...persisted,
+          tabs,
+          activeTabId: active.id,
+          code: active.code,
+          variables: active.variables,
+          signingKeys: active.signingKeys,
+          blobs: active.blobs,
+        };
+      },
     },
   ),
 );

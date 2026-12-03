@@ -99,6 +99,41 @@ describe("manifestStore", () => {
     expect(state.tabs[1].signingKeys).toEqual([]);
     expect(state.tabs[1].blobs).toEqual({});
   });
+
+  it("leaves existing tabs intact when loadTabs is called with an empty array", () => {
+    const before = useManifestCodeStore.getState();
+    useManifestCodeStore.getState().loadTabs([]);
+    const after = useManifestCodeStore.getState();
+
+    expect(after.tabs).toEqual(before.tabs);
+    expect(after.activeTabId).toBe(before.activeTabId);
+  });
+
+  it("normalizes bigint signing keys in addSigningKey and loadTabs", () => {
+    const largeIndex = 9007199254740993n;
+    useManifestCodeStore.getState().addSigningKey({ Derived: { key_branch: "account", index: 5n } });
+    useManifestCodeStore.getState().addSigningKey({ Derived: { key_branch: "account", index: 5 } });
+    useManifestCodeStore.getState().addSigningKey({ Derived: { key_branch: "account", index: largeIndex } });
+
+    const stateAfterAdd = useManifestCodeStore.getState();
+    expect(stateAfterAdd.signingKeys).toEqual([
+      { Derived: { key_branch: "account", index: 5 } },
+      { Derived: { key_branch: "account", index: "9007199254740993" } },
+    ]);
+    expect(() => JSON.stringify(stateAfterAdd.signingKeys)).not.toThrow();
+
+    useManifestCodeStore.getState().loadTabs([
+      {
+        name: "Imported",
+        code: "fn main() {}",
+        signingKeys: [null, { Derived: null }, { Imported: { local_key_id: 9n } }],
+      } as unknown as ManifestTab,
+    ]);
+
+    const stateAfterLoad = useManifestCodeStore.getState();
+    expect(stateAfterLoad.signingKeys).toEqual([{ Imported: { local_key_id: 9 } }]);
+    expect(() => JSON.stringify(stateAfterLoad.tabs)).not.toThrow();
+  });
 });
 
 describe("manifestStore helpers", () => {
@@ -142,41 +177,11 @@ describe("manifestStore helpers", () => {
 
     const normalized = normalizeSigningKeys(raw);
     expect(normalized).toEqual([
-      { Derived: { key_branch: "account", index: "1" } },
-      { Imported: { local_key_id: "7" } },
+      { Derived: { key_branch: "account", index: 1 } },
+      { Imported: { local_key_id: 7 } },
     ]);
     expect(() => JSON.stringify(normalized)).not.toThrow();
     expect(normalizeKeyId(null)).toBeNull();
     expect(isSameKeyId(null as unknown as KeyId, { Imported: { local_key_id: 1 } })).toBe(false);
-  });
-
-  it("leaves existing tabs intact when loadTabs is called with an empty array", () => {
-    const before = useManifestCodeStore.getState();
-    useManifestCodeStore.getState().loadTabs([]);
-    const after = useManifestCodeStore.getState();
-
-    expect(after.tabs).toEqual(before.tabs);
-    expect(after.activeTabId).toBe(before.activeTabId);
-  });
-
-  it("normalizes bigint signing keys in addSigningKey and loadTabs", () => {
-    useManifestCodeStore.getState().addSigningKey({ Derived: { key_branch: "account", index: 5n } });
-    useManifestCodeStore.getState().addSigningKey({ Derived: { key_branch: "account", index: 5 } });
-
-    const stateAfterAdd = useManifestCodeStore.getState();
-    expect(stateAfterAdd.signingKeys).toEqual([{ Derived: { key_branch: "account", index: "5" } }]);
-    expect(() => JSON.stringify(stateAfterAdd.signingKeys)).not.toThrow();
-
-    useManifestCodeStore.getState().loadTabs([
-      {
-        name: "Imported",
-        code: "fn main() {}",
-        signingKeys: [null, { Derived: null }, { Imported: { local_key_id: 9n } }],
-      } as unknown as ManifestTab,
-    ]);
-
-    const stateAfterLoad = useManifestCodeStore.getState();
-    expect(stateAfterLoad.signingKeys).toEqual([{ Imported: { local_key_id: "9" } }]);
-    expect(() => JSON.stringify(stateAfterLoad.tabs)).not.toThrow();
   });
 });

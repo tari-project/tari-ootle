@@ -55,7 +55,7 @@ pub struct Cli {
     )]
     pub base_path: PathBuf,
     /// Network subdirectory under `--base-path` used by the wallet daemon
-    #[clap(long, env = "TARI_NETWORK", default_value_t)]
+    #[clap(long, env = "TARI_NETWORK", default_value_t = Network::MainNet)]
     pub network: Network,
     #[clap(subcommand)]
     pub command: Command,
@@ -267,6 +267,62 @@ mod tests {
         .unwrap();
         let token = explicit_cli.resolve_auth_token().unwrap().unwrap();
         assert_eq!(token.as_str(), "tc_local_cookie_token_0123456789abcdef012345");
+
+        let _unused = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_network_is_mainnet_and_discovers_mainnet_cookie() {
+        use clap::CommandFactory;
+
+        let cmd = Cli::command();
+        let network_arg = cmd.get_arguments().find(|arg| arg.get_id() == "network").unwrap();
+        let defaults: Vec<_> = network_arg.get_default_values().iter().map(|v| v.to_str()).collect();
+        assert_eq!(defaults, vec![Some("mainnet")]);
+
+        let dir = unique_temp_dir("default_mainnet_cookie");
+        let mainnet_dir = dir.join(Network::MainNet.to_string());
+        let esmeralda_dir = dir.join(Network::Esmeralda.to_string());
+        fs::create_dir_all(&mainnet_dir).unwrap();
+        fs::create_dir_all(&esmeralda_dir).unwrap();
+        fs::write(
+            cookie_file_path(&mainnet_dir),
+            "tc_mainnet_cookie_token_0123456789abcdef0123",
+        )
+        .unwrap();
+        fs::write(
+            cookie_file_path(&esmeralda_dir),
+            "tc_esmeralda_cookie_token_0123456789abcdef01",
+        )
+        .unwrap();
+
+        if std::env::var_os("TARI_NETWORK").is_none() {
+            let cli = Cli::try_parse_from([
+                "tari_ootle_wallet_cli",
+                "--base-path",
+                dir.to_str().unwrap(),
+                "accounts",
+                "list",
+            ])
+            .unwrap();
+            assert_eq!(cli.network, Network::MainNet);
+            let token = cli.resolve_auth_token().unwrap().unwrap();
+            assert_eq!(token.as_str(), "tc_mainnet_cookie_token_0123456789abcdef0123");
+        }
+
+        let explicit_esmeralda = Cli::try_parse_from([
+            "tari_ootle_wallet_cli",
+            "--base-path",
+            dir.to_str().unwrap(),
+            "--network",
+            "esmeralda",
+            "accounts",
+            "list",
+        ])
+        .unwrap();
+        assert_eq!(explicit_esmeralda.network, Network::Esmeralda);
+        let token = explicit_esmeralda.resolve_auth_token().unwrap().unwrap();
+        assert_eq!(token.as_str(), "tc_esmeralda_cookie_token_0123456789abcdef01");
 
         let _unused = fs::remove_dir_all(&dir);
     }

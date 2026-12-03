@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 import { describe, expect, it, vi } from "vitest";
-import { createSettingsLoader, formatSettingsError } from "./generalSettingsHelpers";
+import { createSettingsLoader, formatSettingsError, resolveIndexerSettingsView } from "./generalSettingsHelpers";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -123,5 +123,38 @@ describe("createSettingsLoader", () => {
 
     expect(onSuccess).not.toHaveBeenCalled();
     expect(onError).not.toHaveBeenCalled();
+  });
+});
+
+describe("resolveIndexerSettingsView", () => {
+  it("reports loading and disables mutations before settings arrive", () => {
+    expect(resolveIndexerSettingsView({ settings: null, isLoading: true, loadError: null })).toEqual({
+      state: "loading",
+      mutationsDisabled: true,
+    });
+  });
+
+  it("reports error and disables mutations when initial load fails", () => {
+    expect(resolveIndexerSettingsView({ settings: null, isLoading: false, loadError: "Timeout" })).toEqual({
+      state: "error",
+      mutationsDisabled: true,
+    });
+  });
+
+  it("enables mutations only when settings are loaded and no refresh or error is active", () => {
+    expect(resolveIndexerSettingsView({ settings: { indexer_urls: [] }, isLoading: false, loadError: null })).toEqual({
+      state: "ready",
+      mutationsDisabled: false,
+    });
+    expect(resolveIndexerSettingsView({ settings: { indexer_urls: [] }, isLoading: true, loadError: null })).toEqual({
+      state: "ready",
+      mutationsDisabled: true,
+    });
+    expect(
+      resolveIndexerSettingsView({ settings: { indexer_urls: [] }, isLoading: false, loadError: "Refresh failed" }),
+    ).toEqual({
+      state: "ready",
+      mutationsDisabled: true,
+    });
   });
 });

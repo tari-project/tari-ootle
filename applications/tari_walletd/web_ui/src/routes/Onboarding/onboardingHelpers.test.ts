@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 import { describe, expect, it } from "vitest";
-import { resolveOnboardingView } from "./onboardingHelpers";
+import {
+  formatOnboardingCreateError,
+  normalizeOnboardingAccountName,
+  resolveOnboardingView,
+} from "./onboardingHelpers";
 
 describe("resolveOnboardingView", () => {
   it("redirects home when store account is already present even if an error exists", () => {
@@ -53,5 +57,22 @@ describe("resolveOnboardingView", () => {
     expect(resolveOnboardingView({ account: undefined, defaultAccount: undefined, error: null })).toEqual({
       kind: "loading",
     });
+  });
+});
+
+describe("normalizeOnboardingAccountName", () => {
+  it("rejects empty or whitespace-only account names and trims surrounding whitespace", () => {
+    expect(normalizeOnboardingAccountName("")).toBeNull();
+    expect(normalizeOnboardingAccountName("   \t\n ")).toBeNull();
+    expect(normalizeOnboardingAccountName("  Main Account  ")).toBe("Main Account");
+  });
+});
+
+describe("formatOnboardingCreateError", () => {
+  it("extracts readable messages from Error and string values and falls back cleanly", () => {
+    expect(formatOnboardingCreateError(new Error("Account name already exists"))).toBe("Account name already exists");
+    expect(formatOnboardingCreateError("  Timeout  ")).toBe("Timeout");
+    expect(formatOnboardingCreateError(new Error("   "))).toBe("Unknown error");
+    expect(formatOnboardingCreateError({ code: 500 })).toBe("Unknown error");
   });
 });

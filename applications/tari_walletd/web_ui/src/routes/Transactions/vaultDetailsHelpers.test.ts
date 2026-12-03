@@ -55,12 +55,12 @@ describe("extractVaultContainerDetails", () => {
 
   it("extracts NonFungible vault details including locked token IDs and handles nullish containers", () => {
     const container: ResourceContainer = {
-      NonFungible: { address: addr, token_ids: [{ U32: 7 }], locked_token_ids: [{ String: "locked-1" }] },
+      NonFungible: { address: addr, token_ids: [{ Uint32: 7 }], locked_token_ids: [{ String: "locked-1" }] },
     };
     expect(extractVaultContainerDetails(container)).toEqual({
       kind: "NonFungible",
       address: addr,
-      tokenIds: [{ U32: 7 }],
+      tokenIds: [{ Uint32: 7 }],
       lockedTokenIds: [{ String: "locked-1" }],
     });
     expect(extractVaultContainerDetails(null)).toBeNull();

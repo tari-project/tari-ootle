@@ -118,9 +118,7 @@ const AccountName: React.FC<AccountNameProps> = ({
           value={newName}
           onChange={(e) => {
             setNewName(e.target.value);
-            if (renameError) {
-              setRenameError(null);
-            }
+            setRenameError(null);
           }}
           onKeyDown={handleKeyPress}
           size="small"

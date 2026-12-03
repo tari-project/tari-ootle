@@ -47,8 +47,9 @@ describe("accountNameHelpers", () => {
       );
     });
 
-    it("extracts error messages from Error, ApiError, and string values", () => {
+    it("extracts error messages from Error, ApiError, and string values without over-matching other errors", () => {
       expect(formatRenameError(new Error("Permission denied"))).toBe("Permission denied");
+      expect(formatRenameError(new Error("Session already exists"))).toBe("Session already exists");
       expect(formatRenameError({ message: "", description: "RPC timeout" })).toBe("RPC timeout");
       expect(formatRenameError("  Network offline  ")).toBe("Network offline");
     });

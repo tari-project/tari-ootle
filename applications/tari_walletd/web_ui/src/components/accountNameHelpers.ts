@@ -32,7 +32,7 @@ export function formatRenameError(error: unknown): string {
   if (!raw) {
     return "Failed to rename account";
   }
-  if (/unique constraint failed|already exists/i.test(raw)) {
+  if (/unique constraint failed:\s*accounts\.name|account name already exists/i.test(raw)) {
     return "An account with this name already exists";
   }
   return raw;

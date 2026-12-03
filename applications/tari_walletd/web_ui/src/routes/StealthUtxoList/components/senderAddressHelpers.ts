@@ -24,17 +24,11 @@ export function parseSenderAddress(address: string): ParsedSenderAddress {
   if (!decoded) {
     return { identityKey: null, destinationTagText: null, bareAddress: null };
   }
-  let bareAddress = address;
-  if (decoded.destinationTag !== null && decoded.destinationTag !== undefined) {
-    try {
-      bareAddress = encodeOotleAddress({ ...decoded, destinationTag: null });
-    } catch {
-      bareAddress = address;
-    }
-  }
+  const bareAddress =
+    decoded.destinationTag === null ? address : encodeOotleAddress({ ...decoded, destinationTag: null });
   return {
     identityKey: `${decoded.accountPublicKey}:${decoded.viewOnlyKey}`,
-    destinationTagText: formatDestinationTag(decoded.destinationTag ?? null),
+    destinationTagText: formatDestinationTag(decoded.destinationTag),
     bareAddress,
   };
 }

@@ -104,6 +104,23 @@ pub(crate) fn format_public_host(public_ip: Option<&str>) -> Cow<'_, str> {
     }
 }
 
+/// Formats an IP address and TCP port as a multiaddr (`/ip4/...` or `/ip6/...`).
+pub(crate) fn format_tcp_multiaddr(ip: IpAddr, port: u16) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("/ip4/{v4}/tcp/{port}"),
+        IpAddr::V6(v6) => format!("/ip6/{v6}/tcp/{port}"),
+    }
+}
+
+/// Formats a `public_ip` setting and TCP port as a multiaddr, defaulting to `127.0.0.1`.
+pub(crate) fn format_public_tcp_multiaddr(public_ip: Option<&str>, port: u16) -> String {
+    let host = public_ip.unwrap_or("127.0.0.1").trim_matches(['[', ']']);
+    match host.parse::<IpAddr>() {
+        Ok(ip) => format_tcp_multiaddr(ip, port),
+        Err(_) => format!("/dns4/{host}/tcp/{port}"),
+    }
+}
+
 impl InstanceInfo {
     pub fn get_public_web_url(&self) -> Url {
         match self.settings.get("public_web_url") {
@@ -436,5 +453,30 @@ mod tests {
     fn format_public_host_preserves_hostnames_and_bracketed_ipv6() {
         assert_eq!(format_public_host(Some("node.example.com")).as_ref(), "node.example.com");
         assert_eq!(format_public_host(Some("[2001:db8::1]")).as_ref(), "[2001:db8::1]");
+    }
+
+    #[test]
+    fn tcp_multiaddr_helpers_select_ip4_ip6_or_dns4() {
+        assert_eq!(
+            format_tcp_multiaddr(IpAddr::V4(Ipv4Addr::LOCALHOST), 18100),
+            "/ip4/127.0.0.1/tcp/18100"
+        );
+        assert_eq!(
+            format_tcp_multiaddr(IpAddr::V6(Ipv6Addr::LOCALHOST), 18100),
+            "/ip6/::1/tcp/18100"
+        );
+        assert_eq!(format_public_tcp_multiaddr(None, 18100), "/ip4/127.0.0.1/tcp/18100");
+        assert_eq!(
+            format_public_tcp_multiaddr(Some("2001:db8::1"), 18100),
+            "/ip6/2001:db8::1/tcp/18100"
+        );
+        assert_eq!(
+            format_public_tcp_multiaddr(Some("[2001:db8::1]"), 18100),
+            "/ip6/2001:db8::1/tcp/18100"
+        );
+        assert_eq!(
+            format_public_tcp_multiaddr(Some("node.example.com"), 18100),
+            "/dns4/node.example.com/tcp/18100"
+        );
     }
 }

@@ -1,7 +1,7 @@
 //   Copyright 2024 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use std::path::PathBuf;
+use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -49,9 +49,10 @@ impl ProcessDefinition for ValidatorNode {
         context.port_allocator_mut().set_port("web", jrpc_port);
         let p2p_port = context.get_free_port("p2p").await?;
         let metrics_port = context.get_free_port("metrics").await?;
-        let listen_ip = context.listen_ip();
+        let listen_ip = *context.listen_ip();
 
-        let json_rpc_address = format!("{listen_ip}:{jrpc_port}");
+        let json_rpc_address = SocketAddr::new(listen_ip, jrpc_port);
+        let metrics_address = SocketAddr::new(listen_ip, metrics_port);
 
         let base_node = context
             .minotari_nodes()
@@ -91,7 +92,7 @@ impl ProcessDefinition for ValidatorNode {
             ))
             .arg(format!("-pvalidator_node.p2p.listener_port={p2p_port}"))
             .arg(format!("-pvalidator_node.json_rpc_listener_address={json_rpc_address}"))
-            .arg(format!("-pvalidator_node.metrics_listener_address={listen_ip}:{metrics_port}"))
+            .arg(format!("-pvalidator_node.metrics_listener_address={metrics_address}"))
             .arg(format!(
                 "-pvalidator_node.localnet_consensus_constants_file={}",
                 context.consensus_constants_file().display()

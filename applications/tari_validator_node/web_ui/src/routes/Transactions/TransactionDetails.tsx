@@ -217,7 +217,7 @@ export default function TransactionDetails() {
                           </TableRow>
                           <TableRow>
                             <TableCell>Timestamp</TableCell>
-                            <DataTableCell>Timestamp</DataTableCell>
+                            <DataTableCell>{finalized_time}</DataTableCell>
                           </TableRow>
                           <TableRow>
                             <TableCell>Total Fees</TableCell>

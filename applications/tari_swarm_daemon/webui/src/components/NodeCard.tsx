@@ -4,6 +4,7 @@
 import { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { swarmRpc } from "../api/rpc";
+import { encodeLogPath } from "../routes/logPath";
 import { InstanceLogs, useSwarm } from "../state/context";
 import { ActionButton, Tag } from "../ui";
 
@@ -41,14 +42,6 @@ export function InstanceControls({ id, isRunning }: { id: number; isRunning: boo
   );
 }
 
-function encodeLogPath(path: string): string | null {
-  try {
-    return encodeURIComponent(btoa(path));
-  } catch {
-    return null;
-  }
-}
-
 function fileBasename(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
@@ -65,27 +58,19 @@ export function LogLinks({ files }: { files: InstanceLogs | undefined }) {
       {logs.map(([path]) => {
         const encoded = encodeLogPath(path);
         const label = fileBasename(path);
-        return encoded ? (
+        return (
           <Link key={`log:${path}`} to={`/log/${encoded}/normal`}>
             {label}
           </Link>
-        ) : (
-          <span key={`log:${path}`} className="faint" title={`Cannot open log path: ${path}`}>
-            {label}
-          </span>
         );
       })}
       {stdout.map(([path]) => {
         const encoded = encodeLogPath(path);
         const label = path.endsWith("stderr.log") ? "stderr" : "stdout";
-        return encoded ? (
+        return (
           <Link key={`stdout:${path}`} to={`/log/${encoded}/stdout`}>
             {label}
           </Link>
-        ) : (
-          <span key={`stdout:${path}`} className="faint" title={`Cannot open log path: ${path}`}>
-            {label}
-          </span>
         );
       })}
     </div>

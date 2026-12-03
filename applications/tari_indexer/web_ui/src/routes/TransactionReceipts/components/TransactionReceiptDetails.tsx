@@ -40,7 +40,6 @@ function TransactionReceiptDetails({ address }: { address: string }) {
   }
 
   const receipt = data && decodeTransactionReceipt(data.receipt);
-  const outcomeChip = receipt ? getReceiptOutcomeChipProps(receipt.outcome) : null;
   const hasEvents = Boolean(receipt && receipt.events.length > 0);
   const substateChangesCount = receipt ? receipt.diff_summary.upped.length + receipt.diff_summary.downed.length : 0;
   const hasSubstateChanges = substateChangesCount > 0;
@@ -79,12 +78,7 @@ function TransactionReceiptDetails({ address }: { address: string }) {
                     <TableRow>
                       <TableCell>Outcome</TableCell>
                       <DataTableCell>
-                        <Chip
-                          label={outcomeChip!.label}
-                          color={outcomeChip!.color}
-                          size="small"
-                          variant="outlined"
-                        />
+                        <Chip {...getReceiptOutcomeChipProps(receipt.outcome)} size="small" variant="outlined" />
                       </DataTableCell>
                     </TableRow>
                     <TableRow>

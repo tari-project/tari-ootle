@@ -13,7 +13,7 @@ export function getReceiptOutcomeChipProps(outcome: FinalizeOutcome): ReceiptOut
     case "Commit":
       return { label: "Commit", color: "success" };
     case "FeeIntentCommit":
-      return { label: "Partial Commit (Fee Only)", color: "warning" };
+      return { label: "Partial Commit", color: "warning" };
     default:
       return { label: String(outcome), color: "error" };
   }

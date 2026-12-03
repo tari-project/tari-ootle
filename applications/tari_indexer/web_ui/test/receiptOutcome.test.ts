@@ -17,7 +17,7 @@ describe("getReceiptOutcomeChipProps", () => {
 
   it("maps FeeIntentCommit to a warning partial-commit chip rather than success", () => {
     assert.deepEqual(getReceiptOutcomeChipProps("FeeIntentCommit"), {
-      label: "Partial Commit (Fee Only)",
+      label: "Partial Commit",
       color: "warning",
     });
   });

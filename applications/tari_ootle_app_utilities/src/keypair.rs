@@ -339,7 +339,7 @@ fn private_tempfile(path: &Path) -> io::Result<tempfile::NamedTempFile> {
 
 /// Atomically replaces `path` with `contents`. The file is owner-only (0600 on Unix) from creation and fully synced
 /// before it takes the destination name.
-pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut file = private_tempfile(path)?;
     file.write_all(contents)?;
     file.as_file().sync_all()?;

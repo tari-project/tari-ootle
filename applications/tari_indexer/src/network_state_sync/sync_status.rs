@@ -145,8 +145,7 @@ impl ActivityWindow {
                 transactions,
             }),
         }
-        let newest = self.buckets.back().map_or(start, |b| b.start);
-        self.expire(newest);
+        self.expire(start);
     }
 
     /// Every bucket of the window ending at `now`, oldest first, including those nothing was promoted in.
@@ -406,6 +405,25 @@ mod tests {
             transactions: 4,
         });
         assert_eq!(window.versions_within(at(1_020), Duration::from_secs(20)), 12);
+    }
+
+    #[test]
+    fn activity_window_retains_new_records_after_a_backward_step_beyond_window_length() {
+        let mut window = ActivityWindow::default();
+        let window_secs = ACTIVITY_BUCKETS as u64 * ACTIVITY_BUCKET.as_secs();
+        let before_step = 10_000;
+        let after_step = before_step - window_secs - 600;
+
+        window.record(at(before_step), 9, 2);
+        window.record(at(after_step), 5, 1);
+
+        let buckets = window.buckets(at(after_step));
+        assert_eq!(*buckets.last().unwrap(), ActivityBucket {
+            start: after_step,
+            versions: 5,
+            transactions: 1,
+        });
+        assert_eq!(window.versions_within(at(after_step), Duration::from_secs(60)), 5);
     }
 
     #[test]

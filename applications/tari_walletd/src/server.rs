@@ -21,10 +21,7 @@ use axum_jrpc::{
 use log::*;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
-use tari_ootle_app_utilities::{
-    allowed_hosts::{AllowedHosts, check_host},
-    tcp::try_bind_with_fallback,
-};
+use tari_ootle_app_utilities::allowed_hosts::{AllowedHosts, check_host};
 use tokio::task;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
@@ -54,12 +51,6 @@ use crate::{
 };
 
 const LOG_TARGET: &str = "tari::ootle::wallet_daemon::json_rpc";
-
-/// Binds the JSON-RPC TCP listener at `preferred_address`, falling back to an OS-assigned port on the same IP if the
-/// preferred port is unavailable.
-pub async fn bind_listener(preferred_address: SocketAddr) -> anyhow::Result<tokio::net::TcpListener> {
-    try_bind_with_fallback(preferred_address).await
-}
 
 /// Serves the JSON-RPC (and optional Web UI) router on an already-bound `listener`.
 pub fn serve_listener(
@@ -92,12 +83,13 @@ pub fn serve_listener(
     Ok((listen_addr, task))
 }
 
+#[cfg(test)]
 pub async fn spawn_listener(
     preferred_address: SocketAddr,
     signaling_server_address: SocketAddr,
     context: HandlerContext,
 ) -> anyhow::Result<(SocketAddr, task::JoinHandle<anyhow::Result<()>>)> {
-    let listener = bind_listener(preferred_address).await?;
+    let listener = tari_ootle_app_utilities::tcp::try_bind_with_fallback(preferred_address).await?;
     serve_listener(listener, signaling_server_address, context)
 }
 

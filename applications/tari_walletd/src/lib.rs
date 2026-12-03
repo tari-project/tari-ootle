@@ -425,9 +425,9 @@ fn print_banner(sgr: &str, heading: &str, body: &str) {
 }
 
 /// Binds the JSON-RPC listener and updates `config.json_rpc_address` to the actual bound address so WebAuthn's
-/// relying-party origin, host allow-list, and startup UI URLs reflect any port fallback or ephemeral `:0` bind.
+/// relying-party origin and startup UI URLs reflect any port fallback or ephemeral `:0` bind.
 async fn bind_json_rpc_listener(config: &mut config::WalletDaemonConfig) -> anyhow::Result<tokio::net::TcpListener> {
-    let listener = server::bind_listener(config.json_rpc_address).await?;
+    let listener = tari_ootle_app_utilities::tcp::try_bind_with_fallback(config.json_rpc_address).await?;
     config.json_rpc_address = listener.local_addr()?;
     Ok(listener)
 }

@@ -20,7 +20,7 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-import type { KeyId } from "@tari-project/ootle-ts-bindings";
+import type { KeyBranch, KeyId } from "@tari-project/ootle-ts-bindings";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
@@ -91,14 +91,99 @@ function nextTabName(tabs: ManifestTab[]): string {
   return `Manifest ${i}`;
 }
 
-export function isSameKeyId(a: KeyId, b: KeyId): boolean {
-  if ("Derived" in a && "Derived" in b) {
-    return a.Derived.key_branch === b.Derived.key_branch && String(a.Derived.index) === String(b.Derived.index);
+const VALID_KEY_BRANCHES = new Set<string>([
+  "account",
+  "transaction",
+  "elgamal_encryption_view_key",
+  "stealth_mask",
+  "confidential_mask",
+  "nonce",
+  "view_only_key",
+]);
+
+const MAX_U64 = 18446744073709551615n;
+
+function isKeyBranch(value: unknown): value is KeyBranch {
+  return typeof value === "string" && VALID_KEY_BRANCHES.has(value);
+}
+
+function normalizeKeyIndex(value: unknown): number | string | null {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
   }
-  if ("Imported" in a && "Imported" in b) {
-    return String(a.Imported.local_key_id) === String(b.Imported.local_key_id);
+  if (typeof value === "bigint") {
+    return value >= 0n && value <= MAX_U64 ? value.toString() : null;
+  }
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    const parsed = BigInt(value);
+    return parsed <= MAX_U64 ? parsed.toString() : null;
+  }
+  return null;
+}
+
+export function normalizeKeyId(value: unknown): KeyId | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  const hasDerived = "Derived" in record;
+  const hasImported = "Imported" in record;
+  if (hasDerived === hasImported) {
+    return null;
+  }
+  if (hasDerived) {
+    const rawDerived = record.Derived;
+    if (!rawDerived || typeof rawDerived !== "object" || Array.isArray(rawDerived)) {
+      return null;
+    }
+    const derived = rawDerived as Record<string, unknown>;
+    const index = normalizeKeyIndex(derived.index);
+    if (isKeyBranch(derived.key_branch) && index !== null) {
+      return { Derived: { key_branch: derived.key_branch, index } };
+    }
+    return null;
+  }
+  const rawImported = record.Imported;
+  if (!rawImported || typeof rawImported !== "object" || Array.isArray(rawImported)) {
+    return null;
+  }
+  const imported = rawImported as Record<string, unknown>;
+  const localKeyId = normalizeKeyIndex(imported.local_key_id);
+  if (localKeyId !== null) {
+    return { Imported: { local_key_id: localKeyId } };
+  }
+  return null;
+}
+
+export function isSameKeyId(a: KeyId, b: KeyId): boolean {
+  const left = normalizeKeyId(a);
+  const right = normalizeKeyId(b);
+  if (!left || !right) {
+    return false;
+  }
+  if ("Derived" in left && "Derived" in right) {
+    return (
+      left.Derived.key_branch === right.Derived.key_branch && String(left.Derived.index) === String(right.Derived.index)
+    );
+  }
+  if ("Imported" in left && "Imported" in right) {
+    return String(left.Imported.local_key_id) === String(right.Imported.local_key_id);
   }
   return false;
+}
+
+export function normalizeSigningKeys(value: unknown): KeyId[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const result: KeyId[] = [];
+  for (const entry of value) {
+    const normalized = normalizeKeyId(entry);
+    if (normalized && !result.some((existing) => isSameKeyId(existing, normalized))) {
+      result.push(normalized);
+    }
+  }
+  return result;
 }
 
 export function normalizeStringRecord(value: unknown): Record<string, string> {
@@ -225,10 +310,12 @@ const useManifestCodeStore = create<Store>()(
 
       addSigningKey: (key: KeyId) =>
         set((state) => {
+          const normalized = normalizeKeyId(key);
+          if (!normalized) return state;
           const active = state.tabs.find((t) => t.id === state.activeTabId)!;
-          const isDuplicate = active.signingKeys.some((k) => isSameKeyId(k, key));
+          const isDuplicate = active.signingKeys.some((k) => isSameKeyId(k, normalized));
           if (isDuplicate) return state;
-          return updateActiveTab(state, { signingKeys: [...active.signingKeys, key] });
+          return updateActiveTab(state, { signingKeys: [...active.signingKeys, normalized] });
         }),
 
       removeSigningKey: (index: number) =>
@@ -251,14 +338,17 @@ const useManifestCodeStore = create<Store>()(
         }),
 
       loadTabs: (loaded: ManifestTab[]) =>
-        set(() => {
+        set((state) => {
+          if (!Array.isArray(loaded) || loaded.length === 0) {
+            return state;
+          }
           // Assign fresh IDs to avoid collisions with existing tabs and default missing/invalid maps
           const tabs = loaded.map((t) => ({
             id: generateId(),
             name: t.name,
             code: t.code,
             variables: normalizeStringRecord(t.variables),
-            signingKeys: Array.isArray(t.signingKeys) ? t.signingKeys : [],
+            signingKeys: normalizeSigningKeys(t.signingKeys),
             blobs: normalizeStringRecord(t.blobs),
           }));
           const first = tabs[0];

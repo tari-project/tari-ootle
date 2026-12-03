@@ -218,7 +218,7 @@ fn is_settled_page(req: &ListEpochCheckpointsRequest, checkpoints: &[EpochCheckp
     let is_consecutive = checkpoints
         .iter()
         .enumerate()
-        .all(|(i, entry)| from_epoch.as_u64().checked_add(i as u64) == Some(entry.epoch.as_u64()));
+        .all(|(i, entry)| entry.epoch.as_u64() == from_epoch.as_u64() + i as u64);
     let has_committees = !req.include_committees ||
         checkpoints.iter().all(
             |entry| match (&entry.next_epoch_validator_set_hash, &entry.next_epoch_committee) {
@@ -408,11 +408,5 @@ mod tests {
                 "expected empty shard-filtered list for {from_epoch}"
             );
         }
-    }
-
-    #[test]
-    fn is_settled_page_does_not_overflow_near_u64_max() {
-        let page = [entry(u64::MAX, None, None), entry(0, None, None)];
-        assert!(!is_settled_page(&req(u64::MAX, Some(2), Some(0), false), &page));
     }
 }

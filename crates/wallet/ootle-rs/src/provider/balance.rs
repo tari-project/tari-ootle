@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use indexmap::IndexSet;
 use ootle_byte_type::ConvertFromByteType;
 use tari_crypto::ristretto::RistrettoSecretKey;
 use tari_ootle_common_types::engine_types::{
@@ -225,7 +226,7 @@ impl<Wallet> IndexerProvider<Wallet> {
         let indexed = IndexedWellKnownTypes::from_value(component.state())
             .map_err(|e| ProviderError::other(format!("Failed to index component state: {e}")))?;
 
-        let vault_ids = indexed.vault_ids();
+        let vault_ids: IndexSet<VaultId> = indexed.vault_ids().iter().copied().collect();
         if vault_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -235,7 +236,7 @@ impl<Wallet> IndexerProvider<Wallet> {
 
         // No vault is ever destroyed, so every vault the account references exists and the indexer must serve it.
         let mut balances = Vec::with_capacity(vault_ids.len());
-        for (vault_id, id) in vault_ids.iter().zip(vault_substate_ids) {
+        for (vault_id, id) in vault_ids.into_iter().zip(vault_substate_ids) {
             let substate = substates.remove(&id).ok_or_else(|| {
                 ProviderError::other(format!(
                     "The indexer did not serve vault {vault_id}, which account {account} references"
@@ -247,7 +248,7 @@ impl<Wallet> IndexerProvider<Wallet> {
                 ))
             })?;
             balances.push(VaultBalance {
-                vault_id: *vault_id,
+                vault_id,
                 resource_address: *vault.resource_address(),
                 balance: vault.balance(),
                 locked_balance: vault.locked_balance(),
@@ -255,5 +256,76 @@ impl<Wallet> IndexerProvider<Wallet> {
         }
 
         Ok(balances)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_ootle_common_types::{
+        SubstateVersion,
+        engine_types::{
+            component::{Component, ComponentBody, ComponentHeader},
+            resource_container::ResourceContainer,
+            substate::SubstateValue,
+            vault::Vault,
+        },
+    };
+    use tari_ootle_light_client::test_fixtures::ValidatorSetFixture;
+    use tari_template_lib_types::{
+        EntityId,
+        ObjectKey,
+        SubstateOwnerRule,
+        TemplateAddress,
+        access_rules::{ComponentAccessRules, UpdateRule},
+        constants::TARI_TOKEN,
+    };
+
+    use super::*;
+    use crate::provider::{IndexerTrust, test_indexer::TestIndexer};
+
+    #[tokio::test]
+    async fn fetch_account_balances_deduplicates_repeated_vault_references() {
+        let sets = (1..=2).map(ValidatorSetFixture::new).collect::<Vec<_>>();
+        let indexer = TestIndexer::spawn(&sets, 0).await;
+
+        let account = ComponentAddress::new(ObjectKey::from_array([0x11; ObjectKey::LENGTH]));
+        let vault_id = VaultId::new(ObjectKey::from_array([0x22; ObjectKey::LENGTH]));
+
+        let component = Component {
+            header: ComponentHeader {
+                template_address: TemplateAddress::default(),
+                owner_rule: SubstateOwnerRule::None,
+                access_rules: ComponentAccessRules::new(),
+                entity_id: EntityId::default(),
+                upgrade_rule: UpdateRule::Locked,
+                rules_updater: None,
+            },
+            body: ComponentBody::from_cbor_value(tari_bor::to_value(&vec![vault_id, vault_id]).unwrap()),
+        };
+        let vault = Vault::new(ResourceContainer::public_fungible(TARI_TOKEN, 100u64));
+
+        indexer.serve_substate(
+            SubstateId::Component(account),
+            SubstateVersion::ZERO,
+            SubstateValue::Component(component),
+            None,
+        );
+        indexer.serve_substate(
+            SubstateId::Vault(vault_id),
+            SubstateVersion::ZERO,
+            SubstateValue::Vault(vault),
+            None,
+        );
+
+        let provider = indexer.provider(IndexerTrust::Trust);
+        assert_eq!(
+            provider.get_account_balance(account, TARI_TOKEN).await.unwrap(),
+            Amount::from(100u64)
+        );
+        assert_eq!(
+            provider.get_account_balances(account).await.unwrap(),
+            HashMap::from([(TARI_TOKEN, Amount::from(100u64))])
+        );
+        assert_eq!(indexer.fetch_sizes(), vec![1, 1]);
     }
 }

@@ -690,6 +690,10 @@ where
                 address: ACCOUNT_TEMPLATE_ADDRESS,
             })?;
 
+        runtime
+            .interface()
+            .track_template_loaded(&ACCOUNT_TEMPLATE_ADDRESS, template.code_size())?;
+
         // The derived address belongs to `public_key_address`, so anything that departs from the rules that key
         // would get requires that key's signature. Creating the account on the default rules stays permissionless
         // so that a sender can deposit to an account that does not exist yet.

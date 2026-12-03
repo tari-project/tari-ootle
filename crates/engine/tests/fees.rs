@@ -1588,3 +1588,88 @@ fn a_dry_run_estimate_pays_for_the_submission_at_the_fee_scale() {
         );
     }
 }
+
+#[test]
+fn create_account_charges_template_load_fee_when_paying_from_bucket() {
+    use ootle_byte_type::ToByteType;
+    use tari_crypto::{keys::PublicKey, ristretto::RistrettoPublicKey};
+    use tari_engine::state_store::StateWriter;
+    use tari_engine_types::{ValidatorFeePool, substate::Substate};
+    use tari_ootle_common_types::SubstateVersion;
+    use tari_template_lib::types::ValidatorFeePoolAddress;
+
+    let mut test = TemplateTest::new_builtin_only();
+    let (existing_account, _owner_token, existing_sk) = test.create_funded_account();
+    let existing_pk = RistrettoPublicKey::from_secret_key(&existing_sk).to_byte_type();
+    let (_fresh_proof, fresh_pk, _fresh_sk) = test.create_owner_proof();
+    let fresh_pk = fresh_pk.to_byte_type();
+
+    let payer_pk = test.to_public_key_bytes();
+    let pool_addr = ValidatorFeePoolAddress::from_array(payer_pk.into_array());
+    test.get_state_store_mut()
+        .set_state(
+            SubstateId::ValidatorFeePool(pool_addr),
+            Substate::new(SubstateVersion::ZERO, ValidatorFeePool::new(payer_pk, 100_000)),
+        )
+        .unwrap();
+
+    test.enable_fees();
+
+    // Baseline: CallMethod on Account paid from a fee bucket charges TemplateLoad for Account.
+    let baseline = test.execute_expect_success(
+        Transaction::builder_localnet(Epoch(1))
+            .with_fee_instructions_builder(|builder| {
+                builder
+                    .claim_validator_fees_up_to(pool_addr, 20_000u64)
+                    .put_last_instruction_output_on_workspace("fee")
+                    .pay_fee_from_bucket("fee")
+            })
+            .claim_validator_fees_up_to(pool_addr, 100u64)
+            .put_last_instruction_output_on_workspace("deposit")
+            .call_method(existing_account, "deposit", args![Workspace("deposit")])
+            .build_and_seal(test.secret_key()),
+        vec![],
+    );
+    let expected_load = baseline.finalize.fee_receipt.fee_breakdown().get(FeeSource::TemplateLoad);
+    assert!(expected_load > 0, "baseline Account CallMethod must charge TemplateLoad");
+
+    // Creating a new account via CreateAccount must charge the same Account TemplateLoad fee.
+    let created = test.execute_expect_success(
+        Transaction::builder_localnet(Epoch(1))
+            .with_fee_instructions_builder(|builder| {
+                builder
+                    .claim_validator_fees_up_to(pool_addr, 20_000u64)
+                    .put_last_instruction_output_on_workspace("fee")
+                    .pay_fee_from_bucket("fee")
+            })
+            .create_account(fresh_pk)
+            .build_and_seal(test.secret_key()),
+        vec![],
+    );
+    assert_eq!(
+        created.finalize.fee_receipt.fee_breakdown().get(FeeSource::TemplateLoad),
+        expected_load,
+        "CreateAccount (new account) must charge Account TemplateLoad fee",
+    );
+
+    // Depositing into an existing account via CreateAccount must also charge Account TemplateLoad fee.
+    let deposited = test.execute_expect_success(
+        Transaction::builder_localnet(Epoch(1))
+            .with_fee_instructions_builder(|builder| {
+                builder
+                    .claim_validator_fees_up_to(pool_addr, 20_000u64)
+                    .put_last_instruction_output_on_workspace("fee")
+                    .pay_fee_from_bucket("fee")
+            })
+            .claim_validator_fees_up_to(pool_addr, 100u64)
+            .put_last_instruction_output_on_workspace("deposit")
+            .create_account_with_bucket(existing_pk, "deposit")
+            .build_and_seal(test.secret_key()),
+        vec![],
+    );
+    assert_eq!(
+        deposited.finalize.fee_receipt.fee_breakdown().get(FeeSource::TemplateLoad),
+        expected_load,
+        "CreateAccount (existing account deposit) must charge Account TemplateLoad fee",
+    );
+}

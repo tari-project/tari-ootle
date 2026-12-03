@@ -30,6 +30,7 @@ import MenuItem from "@mui/material/MenuItem";
 import Select from "@mui/material/Select";
 import TextField from "@mui/material/TextField";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { resolveFilterLabel } from "./searchFilterHelpers";
 
 interface IFilterItems {
   title: string;
@@ -59,8 +60,8 @@ const TransactionFilter = ({
   const [formState, setFormState] = useState({ searchValue: "" });
   const [filterBy, setFilterBy] = useState(defaultSearch);
   const [showClearBtn, setShowClearBtn] = useState(false);
-  const [initialUpdate, setInitialUpdate] = useState(true);
-  const filterInputRef = useRef<any>(null);
+  const isInitialMountRef = useRef(true);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
   const stateObjectRef = useRef(stateObject);
   const filterItemsRef = useRef(filterItems);
   const searchStateRef = useRef({ searchValue: formState.searchValue, filterBy });
@@ -131,12 +132,14 @@ const TransactionFilter = ({
   // once selected filter, focus on input
 
   useEffect(() => {
-    if (filterBy !== "" && !initialUpdate) {
-      filterInputRef.current.focus();
-    } else {
-      setInitialUpdate(false);
+    if (isInitialMountRef.current) {
+      isInitialMountRef.current = false;
+      return;
     }
-  }, [filterBy, initialUpdate]);
+    if (filterBy !== "") {
+      filterInputRef.current?.focus();
+    }
+  }, [filterBy]);
 
   // search function when enter is pressed
   const confirmSearch = () => {
@@ -160,7 +163,9 @@ const TransactionFilter = ({
         <Select
           value={filterBy}
           label="Filter By"
-          renderValue={(selected) => (selected.length === 0 ? <em>Filter By</em> : selected)}
+          renderValue={(selected) =>
+            selected.length === 0 ? <em>Filter By</em> : resolveFilterLabel(selected, filterItems)
+          }
           onChange={onSelectChange}
           size="medium"
           name="filterBy"

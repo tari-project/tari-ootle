@@ -21,16 +21,16 @@
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import { ApiError } from "@api/helpers/types";
+import { TEMPLATES_LIST_AUTHORED_QUERY_KEY } from "@api/hooks/useTemplatesAuthored";
 import queryClient from "@api/queryClient";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { type QueryClient, useMutation, useQuery } from "@tanstack/react-query";
+import type { TransactionGetAllRequest } from "@tari-project/ootle-ts-bindings";
 import {
   transactionsGet,
   transactionsGetAll,
   transactionsPublishTemplate,
   transactionsSubmitManifest,
 } from "@utils/json_rpc";
-
-import type { TransactionGetAllRequest } from "@tari-project/ootle-ts-bindings";
 
 export const useTransactionDetails = (hash: string) => {
   return useQuery({
@@ -50,6 +50,12 @@ export const useGetAllTransactions = (req: TransactionGetAllRequest) => {
   });
 };
 
+export function invalidateAfterTemplatePublish(client: Pick<QueryClient, "invalidateQueries"> = queryClient) {
+  client.invalidateQueries({ queryKey: ["transactions"] });
+  client.invalidateQueries({ queryKey: ["accounts_balances"] });
+  client.invalidateQueries({ queryKey: TEMPLATES_LIST_AUTHORED_QUERY_KEY });
+}
+
 export const usePublishTemplate = () => {
   return useMutation({
     mutationFn: transactionsPublishTemplate,
@@ -57,8 +63,7 @@ export const usePublishTemplate = () => {
       console.error(error);
     },
     onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: ["transactions"] });
-      queryClient.invalidateQueries({ queryKey: ["accounts_balances"] });
+      invalidateAfterTemplatePublish();
     },
   });
 };

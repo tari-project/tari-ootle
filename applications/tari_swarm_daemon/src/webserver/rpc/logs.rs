@@ -80,7 +80,7 @@ fn collect_current_log(entry: &DirEntry, instance: &InstanceInfo, log_files: &mu
 fn is_rotated(path: &Path) -> bool {
     path.file_stem()
         .and_then(|stem| Path::new(stem).extension())
-        .is_some_and(|rotation| rotation.to_string_lossy().chars().all(|c| c.is_ascii_digit()))
+        .is_some_and(|rotation| !rotation.is_empty() && rotation.to_string_lossy().chars().all(|c| c.is_ascii_digit()))
 }
 
 fn visit_dirs<F: FnMut(&DirEntry)>(dir: &Path, cb: &mut F) -> io::Result<()> {
@@ -202,14 +202,12 @@ pub async fn get_log_file(
 /// Resolves a client-supplied path to a log file inside `base_dir`.
 ///
 /// Both sides are canonicalised first: `starts_with` compares path components, so an uncanonicalised
-/// `<base_dir>/../../etc/passwd.log` carries the prefix while resolving outside the directory entirely.
+/// `<base_dir>/../../etc/passwd.log` carries the prefix while resolving outside the directory entirely,
+/// and checking `.log` on the canonical target prevents a `*.log` symlink from exposing non-log files.
 fn resolve_log_path(path: &Path, base_dir: &Path) -> Option<PathBuf> {
-    if path.extension() != Some("log".as_ref()) {
-        return None;
-    }
     let path = path.canonicalize().ok()?;
     let base_dir = base_dir.canonicalize().ok()?;
-    if !path.starts_with(&base_dir) || !path.is_file() {
+    if path.extension() != Some("log".as_ref()) || !path.starts_with(&base_dir) || !path.is_file() {
         return None;
     }
     Some(path)
@@ -265,7 +263,28 @@ mod tests {
         assert!(is_rotated(Path::new("/x/log/ootle.1.log")));
         assert!(is_rotated(Path::new("/x/log/consensus.12.log")));
         assert!(!is_rotated(Path::new("/x/log/ootle.log")));
+        assert!(!is_rotated(Path::new("/x/log/ootle..log")));
         assert!(!is_rotated(Path::new("/x/log/json_rpc.log")));
         assert!(!is_rotated(Path::new("/x/log/some.name.log")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_non_log_file_inside_base_dir_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::create_dir_all(base.join("log")).unwrap();
+        let secret = base.join("identity.json");
+        std::fs::write(&secret, r#"{"secret_key":"abc"}"#).unwrap();
+        let real_log = base.join("real.log");
+        std::fs::write(&real_log, "ok\n").unwrap();
+
+        let bad_link = base.join("log/alias.log");
+        std::os::unix::fs::symlink(&secret, &bad_link).unwrap();
+        assert!(resolve_log_path(&bad_link, base).is_none());
+
+        let ok_link = base.join("log/valid.log");
+        std::os::unix::fs::symlink(&real_log, &ok_link).unwrap();
+        assert!(resolve_log_path(&ok_link, base).is_some());
     }
 }

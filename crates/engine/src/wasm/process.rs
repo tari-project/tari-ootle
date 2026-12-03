@@ -543,6 +543,11 @@ impl WasmProcess {
         // call whatever it is answered with, so the response is charged for before it is handed over.
         env.data().state()?.interface().charge_engine_response(&response)?;
 
+        // Lower this invocation's Wasmer meter to the remaining transaction headroom before
+        // running guest `tari_alloc`, so work already performed during the host call (nested
+        // cross-template calls, native verification, arg/response charges) bounds response allocation.
+        Self::clamp_in_flight_meter(env)?;
+
         let span = abi_metrics::Span::start();
         let ptr = Self::alloc_response(env, response.len())?;
         sample.alloc_ns = span.finish();
@@ -579,7 +584,18 @@ impl WasmProcess {
         env.data_mut().restore_template_invocation(was_open);
 
         take_refused_engine_call(env.data_mut())?;
-        let ptr = result?;
+        let ptr = match result {
+            Ok(ptr) => ptr,
+            Err(err) => {
+                let (env_mut, mut store) = env.data_and_store_mut();
+                if let Some(binding_allowance) = env_mut.exhausted_meter_binding(&mut store) {
+                    Self::sync_in_flight_points(env_mut, &mut store)?;
+                    let total_consumed = env_mut.state()?.interface().wasm_points_consumed();
+                    return Err(compute_exceeded_error(binding_allowance, total_consumed));
+                }
+                return Err(err.into());
+            },
+        };
         if ptr.is_null() {
             return Err(WasmExecutionError::MemoryAllocationFailed);
         }

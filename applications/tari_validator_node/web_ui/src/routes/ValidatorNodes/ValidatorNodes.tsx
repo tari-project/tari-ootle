@@ -20,12 +20,20 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import Alert from "@mui/material/Alert";
 import Grid from "@mui/material/Grid";
 import Typography from "@mui/material/Typography";
+import { useContext } from "react";
+import { VNContext } from "../../App";
 import PageHeading from "../../Components/PageHeading";
 import { StyledPaper } from "../../Components/StyledComponents";
+import AllVNs from "../VN/Components/AllVNs";
+import { resolveValidatorNodesView } from "./validatorNodesView";
 
 function ValidatorNodes() {
+  const { epoch, error } = useContext(VNContext);
+  const view = resolveValidatorNodesView(epoch, error);
+
   return (
     <>
       <Grid size={12}>
@@ -33,7 +41,13 @@ function ValidatorNodes() {
       </Grid>
       <Grid size={12}>
         <StyledPaper>
-          <Typography>Info goes in here</Typography>
+          {view.kind === "ready" ? (
+            <AllVNs epoch={view.epoch} />
+          ) : view.kind === "error" ? (
+            <Alert severity="error">{view.message}</Alert>
+          ) : (
+            <Typography>Loading...</Typography>
+          )}
         </StyledPaper>
       </Grid>
     </>

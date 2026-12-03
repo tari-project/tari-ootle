@@ -20,36 +20,31 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-import { Breadcrumbs, Link } from "@mui/material";
+import { Breadcrumbs, Link, Typography } from "@mui/material";
 import React from "react";
 import { Link as RouterLink } from "react-router-dom";
 import useBreadcrumbs from "use-react-router-breadcrumbs";
-
-interface BreadcrumbsItem {
-  label: string;
-  path: string;
-  dynamic: boolean;
-}
+import { type BreadcrumbRouteConfig, resolveValidatorBreadcrumbItem } from "./breadcrumbsHelpers";
 
 interface BreadcrumbsProps {
-  items: BreadcrumbsItem[];
+  items: BreadcrumbRouteConfig[];
 }
 
 const BreadcrumbsComponent: React.FC<BreadcrumbsProps> = ({ items }) => {
   const breadcrumbs = useBreadcrumbs(items);
 
   const links = breadcrumbs.map(({ match, breadcrumb }: any, index: number) => {
-    const breadcrumbLabel = breadcrumb?.props?.children;
-    const { label, path, dynamic } = match.route ?? {};
-    const resolvedPath = match.pathname || path || "/";
-    const displayLabel = dynamic
-      ? typeof breadcrumbLabel === "string"
-        ? breadcrumbLabel.toLowerCase()
-        : (breadcrumbLabel ?? label ?? resolvedPath)
-      : (label ?? breadcrumbLabel ?? resolvedPath);
+    const item = resolveValidatorBreadcrumbItem(match, breadcrumb?.props?.children, index, breadcrumbs.length);
+    if (!item.isLink) {
+      return (
+        <Typography key={item.key} component="span" color="inherit" sx={{ fontSize: "inherit" }}>
+          {item.label}
+        </Typography>
+      );
+    }
     return (
-      <Link key={`${resolvedPath}-${index}`} component={RouterLink} to={resolvedPath} underline="none" color="inherit">
-        {displayLabel}
+      <Link key={item.key} component={RouterLink} to={item.to} underline="none" color="inherit">
+        {item.label}
       </Link>
     );
   });

@@ -62,7 +62,11 @@ impl RealTimeEpochTicker {
 impl EpochTicker for RealTimeEpochTicker {
     fn poll_tick(&mut self, cx: &mut Context) -> Poll<Option<EpochTickerData>> {
         loop {
-            let target_epoch = self.calc_current_epoch().max(self.initial_epoch);
+            let target_epoch = if self.interval.is_some() {
+                self.calc_current_epoch().max(self.initial_epoch)
+            } else {
+                self.initial_epoch
+            };
             if target_epoch >= self.epoch {
                 let epoch = self.increment_epoch();
                 let epoch_hash = calc_static_epoch_hash(epoch);
@@ -197,6 +201,26 @@ mod tests {
     #[tokio::test]
     async fn it_stops_at_initial_epoch_when_calculated_epoch_is_behind() {
         let base_time = time::OffsetDateTime::now_utc();
+        let mut ticker = RealTimeEpochTicker::new(Epoch(3), base_time, Epoch(0)).disable_ticks();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        for i in 0..=3 {
+            assert_eq!(
+                ticker.poll_tick(&mut cx),
+                Poll::Ready(Some(EpochTickerData {
+                    epoch: Epoch(i),
+                    epoch_hash: calc_static_epoch_hash(Epoch(i)),
+                    done_for_now: i == 3,
+                }))
+            );
+        }
+
+        assert_eq!(ticker.poll_tick(&mut cx), Poll::Pending);
+    }
+
+    #[tokio::test]
+    async fn it_stops_at_initial_epoch_when_ticks_disabled_and_base_time_is_in_the_past() {
+        let base_time = time::OffsetDateTime::now_utc() - time::Duration::seconds(1000);
         let mut ticker = RealTimeEpochTicker::new(Epoch(3), base_time, Epoch(0)).disable_ticks();
         let mut cx = Context::from_waker(Waker::noop());
 

@@ -28,3 +28,18 @@ export function resolveOnboardingView(params: {
   }
   return { kind: "loading" };
 }
+
+export function normalizeOnboardingAccountName(raw: string): string | null {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function formatOnboardingCreateError(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message.trim();
+  }
+  if (typeof error === "string" && error.trim()) {
+    return error.trim();
+  }
+  return "Unknown error";
+}

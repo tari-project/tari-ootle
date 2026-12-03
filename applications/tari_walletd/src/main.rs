@@ -30,7 +30,7 @@ use ootle_byte_type::ToByteType;
 use serde_json::json;
 use tari_common::initialize_logging;
 use tari_crypto::tari_utilities::ByteArray;
-use tari_ootle_app_utilities::configuration::load_configuration;
+use tari_ootle_app_utilities::{configuration::load_configuration, keypair::write_private_file};
 use tari_ootle_wallet_sdk::cipher_seed::CipherSeedRestore;
 use tari_ootle_walletd::{
     cli::{Cli, Subcommand},
@@ -266,26 +266,8 @@ async fn run(cli: Cli, config: ApplicationConfig) -> Result<(), anyhow::Error> {
 
 /// Writes private key JSON atomically with owner-only (`0o600`) permissions on Unix.
 fn write_private_json(path: &Path, json: &serde_json::Value) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).context("failed to create parent directory for key file")?;
-
-    let mut temp = tempfile::NamedTempFile::new_in(parent).context("failed to create temporary key file")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .context("failed to set owner-only permissions on key file")?;
-    }
-    serde_json::to_writer_pretty(temp.as_file_mut(), json).context("failed to encode key json to file")?;
-    temp.as_file().sync_all().context("failed to flush key file to disk")?;
-    temp.persist(path)
-        .map_err(|e| e.error)
-        .context("failed to persist key file")?;
-    Ok(())
+    let bytes = serde_json::to_vec_pretty(json).context("failed to encode key json")?;
+    write_private_file(path, &bytes).context("failed to write key file")
 }
 
 #[cfg(test)]

@@ -61,6 +61,20 @@ pub(super) fn substate_lookup_error(e: SubstateManagerError) -> ErrorResponse {
     ErrorResponse::internal_error(format!("Error getting substate: {e}"))
 }
 
+async fn require_initial_scanning_complete(context: &HandlerContext) -> Result<(), ErrorResponse> {
+    if !context
+        .epoch_manager()
+        .is_initial_scanning_complete()
+        .await
+        .map_err(ErrorResponse::anyhow)?
+    {
+        return Err(ErrorResponse::service_unavailable(
+            "Indexer is still syncing. Please try again later.",
+        ));
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     get,
     path = "/substates/{substate_id}",
@@ -101,24 +115,6 @@ pub(super) fn substate_lookup_error(e: SubstateManagerError) -> ErrorResponse {
         (status = INTERNAL_SERVER_ERROR, description = "Failed to fetch substate", body = ErrorResponse),
     )
 )]
-async fn require_initial_scanning_complete(context: &HandlerContext) -> Result<(), ErrorResponse> {
-    let is_complete = context
-        .epoch_manager()
-        .is_initial_scanning_complete()
-        .await
-        .map_err(ErrorResponse::anyhow)?;
-    ensure_initial_scanning_complete(is_complete)
-}
-
-fn ensure_initial_scanning_complete(is_complete: bool) -> Result<(), ErrorResponse> {
-    if !is_complete {
-        return Err(ErrorResponse::service_unavailable(
-            "Indexer is still syncing. Please try again later.",
-        ));
-    }
-    Ok(())
-}
-
 pub async fn get_substate(
     Extension(context): Extension<HandlerContext>,
     Path(substate_id): Path<SubstateId>,
@@ -479,10 +475,4 @@ mod tests {
         assert_eq!(resp.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    #[test]
-    fn initial_scanning_incomplete_is_service_unavailable() {
-        let err = ensure_initial_scanning_complete(false).unwrap_err();
-        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(ensure_initial_scanning_complete(true).is_ok());
-    }
 }

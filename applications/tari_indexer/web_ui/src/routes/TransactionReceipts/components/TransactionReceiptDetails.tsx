@@ -27,6 +27,7 @@ import { encodedByteLength, useDecoder } from "../../../utils/encoded";
 import { formatCurrency } from "../../../utils/helpers";
 import EventsContent from "../../Transaction/components/EventsContent";
 import FeeReceipt from "../../Transaction/components/FeeReceipt";
+import { getReceiptOutcomeChipProps } from "./receiptOutcome";
 import SubstateChanges from "./SubstateChanges";
 
 function TransactionReceiptDetails({ address }: { address: string }) {
@@ -77,14 +78,7 @@ function TransactionReceiptDetails({ address }: { address: string }) {
                     <TableRow>
                       <TableCell>Outcome</TableCell>
                       <DataTableCell>
-                        <Chip
-                          label={receipt.outcome}
-                          color={
-                            receipt.outcome === "Commit" || receipt.outcome === "FeeIntentCommit" ? "success" : "error"
-                          }
-                          size="small"
-                          variant="outlined"
-                        />
+                        <Chip {...getReceiptOutcomeChipProps(receipt.outcome)} size="small" variant="outlined" />
                       </DataTableCell>
                     </TableRow>
                     <TableRow>

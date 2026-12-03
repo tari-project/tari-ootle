@@ -170,9 +170,10 @@ impl WantList {
 /// Builds the `account_pk_hex → view-only secret` map the stealth resolver consumes.
 ///
 /// Zips `intent.inputs[i].owner_account_pk` with `secrets[i]` positionally; a length mismatch is an
-/// [`OotleSdkError::Validation`]. The map is keyed by the owner account public key's **lowercase
-/// hex** (matching [`WantItem::StealthUtxo::owner_account_pk`]), so the resolver can look up the
-/// right secret regardless of input ordering.
+/// [`OotleSdkError::Validation`]. Inputs sharing an `owner_account_pk` must carry the same secret; a
+/// mismatch is an [`OotleSdkError::Validation`]. The map is keyed by the owner account public key's
+/// **lowercase hex** (matching [`WantItem::StealthUtxo::owner_account_pk`]), so the resolver can look
+/// up the right secret regardless of input ordering.
 ///
 /// The "spend secret" is the account's **view-only secret key** — both the internal
 /// `decrypt_input_data` and [`StealthCryptoApi::decrypt_utxo_data`] derive the AEAD decryption key
@@ -190,7 +191,8 @@ pub fn spend_secrets_map(
     }
     let mut map = HashMap::with_capacity(intent.inputs.len());
     for (input, secret) in intent.inputs.iter().zip(secrets.iter()) {
-        match map.entry(input.owner_account_pk.to_hex()) {
+        let owner_pk = input.owner_account_pk.to_hex();
+        match map.entry(owner_pk) {
             Entry::Vacant(slot) => {
                 slot.insert(secret.clone());
             },
@@ -198,9 +200,10 @@ pub fn spend_secrets_map(
                 // Multiple UTXOs from the same account share its view secret; only conflicting secrets for the same
                 // owner public key are ambiguous and rejected.
                 if existing.get() != secret {
-                    return Err(OotleSdkError::Validation(
-                        "conflicting spend secrets supplied for the same owner_account_pk".to_string(),
-                    ));
+                    return Err(OotleSdkError::Validation(format!(
+                        "conflicting spend secrets supplied for owner_account_pk '{}'",
+                        existing.key()
+                    )));
                 }
             },
         }
@@ -883,6 +886,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(witnesses.len(), 2);
+        let seal_signer = seal.as_ref().expect("first input should become seal signer");
+        assert_eq!(seal_signer.account_pk_hex, owner1);
+        assert_eq!(req.len(), 1);
+        assert_eq!(req[0].account_pk_hex, owner2);
+        assert_ne!(seal_signer.public_nonce_bytes, req[0].public_nonce_bytes);
         let expected_mask = &f1.mask + &f2.mask;
         assert_eq!(mask.as_bytes(), expected_mask.as_bytes());
 
@@ -890,6 +898,7 @@ mod tests {
         let err = spend_secrets_map(&intent, &[view_secret, conflicting]).unwrap_err();
         assert_eq!(err.code(), "VALIDATION");
         assert!(err.to_string().contains("conflicting"));
+        assert!(err.to_string().contains(owner1));
     }
 
     #[test]

@@ -30,11 +30,9 @@ import MenuItem from "@mui/material/MenuItem";
 import Select from "@mui/material/Select";
 import TextField from "@mui/material/TextField";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { resolveFilterLabel } from "./searchFilterHelpers";
+import { FilterItemOption, resolveFilterLabel } from "./searchFilterHelpers";
 
-interface IFilterItems {
-  title: string;
-  value: string;
+interface IFilterItems extends FilterItemOption {
   filterFn: (value: string, row: any) => boolean;
 }
 
@@ -60,7 +58,7 @@ const TransactionFilter = ({
   const [formState, setFormState] = useState({ searchValue: "" });
   const [filterBy, setFilterBy] = useState(defaultSearch);
   const [showClearBtn, setShowClearBtn] = useState(false);
-  const isInitialMountRef = useRef(true);
+  const prevFilterByRef = useRef(filterBy);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
   const stateObjectRef = useRef(stateObject);
   const filterItemsRef = useRef(filterItems);
@@ -132,10 +130,10 @@ const TransactionFilter = ({
   // once selected filter, focus on input
 
   useEffect(() => {
-    if (isInitialMountRef.current) {
-      isInitialMountRef.current = false;
+    if (prevFilterByRef.current === filterBy) {
       return;
     }
+    prevFilterByRef.current = filterBy;
     if (filterBy !== "") {
       filterInputRef.current?.focus();
     }

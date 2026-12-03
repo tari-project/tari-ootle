@@ -133,7 +133,8 @@ const REAL_VECTORS: &[VectorCase] = &[
 ];
 
 /// The **resolved-path** vectors: `resolve_and_encode_public_transfer` over an intent with
-/// **no** explicit inputs, plus a fabricated fetched batch that resolves the 3-item want set. These
+/// **no** explicit inputs, plus a fabricated fetched batch that resolves the public-transfer want set
+/// (including the sender's `TARI_TOKEN` fee vault when present for non-XTR transfers). These
 /// lock the resolved seal/encode bytes — incl. the canonical resolved-input ordering and the u64
 /// boundary surviving resolution (`resolve_large_amount`).
 const RESOLVE_VECTORS: &[VectorCase] = &[
@@ -279,7 +280,8 @@ fn large_amount_fixture_seed() -> Fixture {
 //
 // These author the deterministic `input` for `resolve_and_encode_public_transfer`: an intent with NO
 // explicit inputs (so the resolved path runs) plus a fabricated `fetched` batch that satisfies the
-// 3-item public-transfer want set. The generator fills `expected`. The fixed addresses/keys reuse the
+// public-transfer want set (including the sender's `TARI_TOKEN` fee vault when present for non-XTR
+// transfers). The generator fills `expected`. The fixed addresses/keys reuse the
 // canonical low-scalar convention with distinct seeds.
 
 /// The from-account component the resolved vectors pay from.

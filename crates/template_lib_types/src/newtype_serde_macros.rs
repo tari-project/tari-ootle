@@ -151,27 +151,82 @@ mod tests {
             Ok(name)
         }
 
-        fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_u8(self, _: u8) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_u64(self, _: u64) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_f64(self, _: f64) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_char(self, _: char) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_str(self, _: &str) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_none(self) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_unit(self) -> Result<Self::Ok, Self::Error> { Err(TestError) }
-        fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> { Err(TestError) }
+        fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_u8(self, _: u8) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_u64(self, _: u64) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_f64(self, _: f64) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_char(self, _: char) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_str(self, _: &str) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> {
+            Err(TestError)
+        }
+
         fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<Self::Ok, Self::Error> {
             Err(TestError)
         }
+
         fn serialize_newtype_variant<T: ?Sized + Serialize>(
             self,
             _: &'static str,
@@ -181,8 +236,15 @@ mod tests {
         ) -> Result<Self::Ok, Self::Error> {
             Err(TestError)
         }
-        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> { Err(TestError) }
-        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> { Err(TestError) }
+
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+            Err(TestError)
+        }
+
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+            Err(TestError)
+        }
+
         fn serialize_tuple_struct(
             self,
             _: &'static str,
@@ -190,6 +252,7 @@ mod tests {
         ) -> Result<Self::SerializeTupleStruct, Self::Error> {
             Err(TestError)
         }
+
         fn serialize_tuple_variant(
             self,
             _: &'static str,
@@ -199,10 +262,15 @@ mod tests {
         ) -> Result<Self::SerializeTupleVariant, Self::Error> {
             Err(TestError)
         }
-        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> { Err(TestError) }
+
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+            Err(TestError)
+        }
+
         fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, Self::Error> {
             Err(TestError)
         }
+
         fn serialize_struct_variant(
             self,
             _: &'static str,
@@ -261,9 +329,7 @@ mod tests {
         }
     }
 
-    struct SeqDeserializer<'a>(&'a [&'a [u8]]);
-
-    impl<'de> Deserializer<'de> for SeqDeserializer<'de> {
+    impl<'de> Deserializer<'de> for SeqOfBytes<'de> {
         type Error = TestError;
 
         fn is_human_readable(&self) -> bool {
@@ -271,10 +337,7 @@ mod tests {
         }
 
         fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            visitor.visit_seq(SeqOfBytes {
-                items: self.0,
-                idx: 0,
-            })
+            visitor.visit_seq(self)
         }
 
         forward_to_deserialize_any! {
@@ -303,10 +366,10 @@ mod tests {
         let expected = ComponentAddress::new(ObjectKey::from_array(key_bytes));
 
         let one = [&key_bytes[..]];
-        let decoded = ComponentAddress::deserialize(SeqDeserializer(&one)).unwrap();
+        let decoded = ComponentAddress::deserialize(SeqOfBytes { items: &one, idx: 0 }).unwrap();
         assert_eq!(decoded, expected);
 
         let two = [&key_bytes[..], &key_bytes[..]];
-        assert!(ComponentAddress::deserialize(SeqDeserializer(&two)).is_err());
+        assert!(ComponentAddress::deserialize(SeqOfBytes { items: &two, idx: 0 }).is_err());
     }
 }

@@ -466,7 +466,7 @@ where
                 // > f voting power guarantees at least one honest committee member rejected the request.
                 let has_bad_request_quorum = bad_request_power > committee.max_failures();
                 let sg_err = if has_bad_request_quorum {
-                    sg_bad_request_err.or(sg_transient_err)
+                    sg_bad_request_err
                 } else {
                     sg_transient_err.or(sg_bad_request_err)
                 };

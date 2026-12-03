@@ -133,18 +133,20 @@ pub struct ActivityBucket {
 impl ActivityWindow {
     pub fn record(&mut self, now: SystemTime, versions: u64, transactions: u64) {
         let start = bucket_start(now);
-        match self.buckets.back_mut() {
-            Some(last) if last.start == start => {
-                last.versions += versions;
-                last.transactions += transactions;
+        match self.buckets.binary_search_by_key(&start, |b| b.start) {
+            Ok(idx) => {
+                let bucket = &mut self.buckets[idx];
+                bucket.versions += versions;
+                bucket.transactions += transactions;
             },
-            _ => self.buckets.push_back(ActivityBucket {
+            Err(idx) => self.buckets.insert(idx, ActivityBucket {
                 start,
                 versions,
                 transactions,
             }),
         }
-        self.expire(start);
+        let newest = self.buckets.back().map_or(start, |b| b.start);
+        self.expire(newest);
     }
 
     /// Every bucket of the window ending at `now`, oldest first, including those nothing was promoted in.
@@ -168,10 +170,11 @@ impl ActivityWindow {
 
     /// The versions promoted in the buckets of the last `span` ending at `now`.
     pub fn versions_within(&self, now: SystemTime, span: Duration) -> u64 {
-        let from = bucket_start(now).saturating_sub(span.as_secs().saturating_sub(ACTIVITY_BUCKET.as_secs()));
+        let last = bucket_start(now);
+        let from = last.saturating_sub(span.as_secs().saturating_sub(ACTIVITY_BUCKET.as_secs()));
         self.buckets
             .iter()
-            .filter(|b| b.start >= from)
+            .filter(|b| b.start >= from && b.start <= last)
             .map(|b| b.versions)
             .sum()
     }
@@ -375,6 +378,34 @@ mod tests {
         assert_eq!(window.versions_within(at(1_060), Duration::from_secs(20)), 3);
         assert_eq!(window.versions_within(at(1_060), Duration::from_secs(60)), 3);
         assert_eq!(window.versions_within(at(1_060), Duration::from_secs(70)), 7);
+    }
+
+    #[test]
+    fn activity_window_stays_sorted_and_merged_after_a_backward_clock_step() {
+        let mut window = ActivityWindow::default();
+        window.record(at(1_020), 3, 1);
+        window.record(at(1_010), 4, 2);
+        window.record(at(1_020), 5, 3);
+        window.record(at(1_030), 6, 4);
+
+        let buckets = window.buckets(at(1_030));
+        let len = buckets.len();
+        assert_eq!(buckets[len - 3], ActivityBucket {
+            start: 1_010,
+            versions: 4,
+            transactions: 2,
+        });
+        assert_eq!(buckets[len - 2], ActivityBucket {
+            start: 1_020,
+            versions: 8,
+            transactions: 4,
+        });
+        assert_eq!(buckets[len - 1], ActivityBucket {
+            start: 1_030,
+            versions: 6,
+            transactions: 4,
+        });
+        assert_eq!(window.versions_within(at(1_020), Duration::from_secs(20)), 12);
     }
 
     #[test]

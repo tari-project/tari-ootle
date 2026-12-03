@@ -55,16 +55,22 @@ use crate::{
 
 const LOG_TARGET: &str = "tari::ootle::wallet_daemon::json_rpc";
 
-pub async fn spawn_listener(
-    preferred_address: SocketAddr,
+/// Binds the JSON-RPC TCP listener at `preferred_address`, falling back to an OS-assigned port on the same IP if the
+/// preferred port is unavailable.
+pub async fn bind_listener(preferred_address: SocketAddr) -> anyhow::Result<tokio::net::TcpListener> {
+    try_bind_with_fallback(preferred_address).await
+}
+
+/// Serves the JSON-RPC (and optional Web UI) router on an already-bound `listener`.
+pub fn serve_listener(
+    listener: tokio::net::TcpListener,
     signaling_server_address: SocketAddr,
     context: HandlerContext,
 ) -> anyhow::Result<(SocketAddr, task::JoinHandle<anyhow::Result<()>>)> {
     let shutdown_signal = context.shutdown_signal().clone();
-    #[cfg(feature = "web_ui")]
-    let web_ui_origin = context.config().web_ui_origin();
-    let listener = try_bind_with_fallback(preferred_address).await?;
     let listen_addr = listener.local_addr()?;
+    #[cfg(feature = "web_ui")]
+    let web_ui_origin = context.config().web_ui_origin_for_port(listen_addr.port());
     let router = router(listen_addr, signaling_server_address, context);
     let server = axum::serve(listener, router);
     info!(target: LOG_TARGET, "🌐 JSON-RPC listening on {listen_addr}");
@@ -84,6 +90,15 @@ pub async fn spawn_listener(
     });
 
     Ok((listen_addr, task))
+}
+
+pub async fn spawn_listener(
+    preferred_address: SocketAddr,
+    signaling_server_address: SocketAddr,
+    context: HandlerContext,
+) -> anyhow::Result<(SocketAddr, task::JoinHandle<anyhow::Result<()>>)> {
+    let listener = bind_listener(preferred_address).await?;
+    serve_listener(listener, signaling_server_address, context)
 }
 
 fn router(listen_address: SocketAddr, signaling_server_address: SocketAddr, context: HandlerContext) -> Router {

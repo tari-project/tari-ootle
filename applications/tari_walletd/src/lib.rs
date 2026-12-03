@@ -91,7 +91,7 @@ pub fn install_default_crypto_provider() {
 
 #[allow(clippy::too_many_lines)]
 pub async fn run_tari_ootle_walletd(
-    config: ApplicationConfig,
+    mut config: ApplicationConfig,
     seed_words: Option<&SeedWords>,
     shutdown_signal: ShutdownSignal,
 ) -> Result<(), anyhow::Error> {
@@ -148,7 +148,7 @@ pub async fn run_tari_ootle_walletd(
         });
     }
 
-    let jrpc_address = config.ootle_wallet_daemon.json_rpc_address;
+    let jrpc_listener = bind_json_rpc_listener(&mut config.ootle_wallet_daemon).await?;
     let signaling_server_address = config.ootle_wallet_daemon.signaling_server_address;
 
     // webauthn
@@ -208,7 +208,7 @@ pub async fn run_tari_ootle_walletd(
         shutdown_signal.clone(),
     )
     .with_cookie_token(cookie);
-    let (_, listen_fut) = server::spawn_listener(jrpc_address, signaling_server_address, handlers).await?;
+    let (_, listen_fut) = server::serve_listener(jrpc_listener, signaling_server_address, handlers)?;
 
     if let Err(e) = fs::write(config.common.base_path.join("pid"), process::id().to_string()) {
         error!(
@@ -424,6 +424,14 @@ fn print_banner(sgr: &str, heading: &str, body: &str) {
     println!("\n{separator}\n{heading}\n{separator}\n\n{body}\n\n{separator}\n");
 }
 
+/// Binds the JSON-RPC listener and updates `config.json_rpc_address` to the actual bound address so WebAuthn's
+/// relying-party origin, host allow-list, and startup UI URLs reflect any port fallback or ephemeral `:0` bind.
+async fn bind_json_rpc_listener(config: &mut config::WalletDaemonConfig) -> anyhow::Result<tokio::net::TcpListener> {
+    let listener = server::bind_listener(config.json_rpc_address).await?;
+    config.json_rpc_address = listener.local_addr()?;
+    Ok(listener)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs, path::Path};
@@ -488,5 +496,61 @@ mod tests {
 
         assert_eq!(started.elapsed(), SHUTDOWN_DRAIN_TIMEOUT);
         assert_eq!(wal_len(temp.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn webauthn_origin_uses_bound_port_on_fallback_and_ephemeral_bind() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = open_store(temp.path());
+
+        // Case 1: preferred port is occupied, forcing fallback to an OS-assigned port.
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+        let mut cfg = config::WalletDaemonConfig {
+            authentication: WalletDaemonAuth::WebAuthn,
+            json_rpc_address: occupied_addr,
+            ..Default::default()
+        };
+        cfg.webauthn.rp_origin = None;
+
+        let _fallback_listener = bind_json_rpc_listener(&mut cfg).await.unwrap();
+        assert_ne!(cfg.json_rpc_address, occupied_addr);
+        assert_ne!(cfg.json_rpc_address.port(), 0);
+
+        let expected_origin = url::Url::parse(&format!("http://localhost:{}", cfg.json_rpc_address.port())).unwrap();
+        assert_eq!(cfg.web_ui_origin(), expected_origin);
+        let auth = create_authenticator(&cfg, store.clone()).unwrap();
+        assert_eq!(auth.webauthn().unwrap().get_allowed_origins(), &[expected_origin]);
+
+        // Case 2: ephemeral `:0` bind resolves to the assigned non-zero port.
+        let mut ephemeral_cfg = config::WalletDaemonConfig {
+            authentication: WalletDaemonAuth::WebAuthn,
+            json_rpc_address: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        };
+        ephemeral_cfg.webauthn.rp_origin = None;
+
+        let _ephemeral_listener = bind_json_rpc_listener(&mut ephemeral_cfg).await.unwrap();
+        assert_ne!(ephemeral_cfg.json_rpc_address.port(), 0);
+        let expected_ephemeral =
+            url::Url::parse(&format!("http://localhost:{}", ephemeral_cfg.json_rpc_address.port())).unwrap();
+        assert_eq!(ephemeral_cfg.web_ui_origin(), expected_ephemeral);
+        let auth = create_authenticator(&ephemeral_cfg, store.clone()).unwrap();
+        assert_eq!(auth.webauthn().unwrap().get_allowed_origins(), &[expected_ephemeral]);
+
+        // Case 3: an explicit rp_origin is preserved across fallback binding.
+        let explicit_origin = url::Url::parse("https://wallet.example.com").unwrap();
+        let mut explicit_cfg = config::WalletDaemonConfig {
+            authentication: WalletDaemonAuth::WebAuthn,
+            json_rpc_address: occupied_addr,
+            ..Default::default()
+        };
+        explicit_cfg.webauthn.rp_id = "wallet.example.com".to_string();
+        explicit_cfg.webauthn.rp_origin = Some(explicit_origin.clone());
+
+        let _explicit_listener = bind_json_rpc_listener(&mut explicit_cfg).await.unwrap();
+        assert_eq!(explicit_cfg.web_ui_origin(), explicit_origin);
+        let auth = create_authenticator(&explicit_cfg, store).unwrap();
+        assert_eq!(auth.webauthn().unwrap().get_allowed_origins(), &[explicit_origin]);
     }
 }

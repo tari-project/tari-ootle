@@ -24,7 +24,7 @@ export function isNftSelectDisabled(
 }
 
 export function toggleNftSelection(
-  prev: ReadonlyMap<string, NonFungibleToken>,
+  prev: Map<string, NonFungibleToken>,
   nft: NonFungibleToken,
 ): Map<string, NonFungibleToken> {
   const key = nftKey(nft);
@@ -34,12 +34,12 @@ export function toggleNftSelection(
     return next;
   }
   if (nft.is_burnt) {
-    return prev instanceof Map ? prev : new Map(prev);
+    return prev;
   }
   if (prev.size > 0) {
     const lockedResourceAddress = Array.from(prev.values())[0].resource_address;
     if (nft.resource_address !== lockedResourceAddress) {
-      return prev instanceof Map ? prev : new Map(prev);
+      return prev;
     }
   }
   const next = new Map(prev);

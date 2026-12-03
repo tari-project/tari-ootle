@@ -59,15 +59,14 @@ function NftCard({ nft, selected, selectDisabled, onToggleSelect }: NftItemProps
   const mutableData = convertCborValue(nft.mutable_data);
   const data = convertCborValue(nft.data);
   const imageUrl = getNftImageUrl(mutableData);
-  const checkboxDisabled = Boolean(selectDisabled) || nft.is_burnt;
 
   return (
     <Grid size={{ xs: 12, sm: 6, md: 4, lg: 3 }}>
-      <Card sx={{ position: "relative", opacity: checkboxDisabled ? 0.5 : 1 }}>
+      <Card sx={{ position: "relative", opacity: selectDisabled ? 0.5 : 1 }}>
         {onToggleSelect && (
           <Checkbox
             checked={!!selected}
-            disabled={checkboxDisabled}
+            disabled={selectDisabled}
             onChange={onToggleSelect}
             sx={{
               position: "absolute",
@@ -138,13 +137,12 @@ function NftRow({ nft, selected, selectDisabled, onToggleSelect }: NftItemProps)
   const data = convertCborValue(nft.data);
   const imageUrl = getNftImageUrl(mutableData);
   const metadata = extractNftMetadata(data);
-  const checkboxDisabled = Boolean(selectDisabled) || nft.is_burnt;
 
   return (
     <TableRow>
       {onToggleSelect && (
         <TableCell padding="checkbox">
-          <Checkbox checked={!!selected} disabled={checkboxDisabled} onChange={onToggleSelect} />
+          <Checkbox checked={!!selected} disabled={selectDisabled} onChange={onToggleSelect} />
         </TableCell>
       )}
       <DataTableCell>

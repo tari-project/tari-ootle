@@ -55,7 +55,6 @@ export interface NftListProps {
   onManualRefresh?: () => void;
 }
 
-
 function EmptyPlaceholder() {
   return (
     <Stack alignItems="center" justifyContent="center" sx={{ py: 8 }}>

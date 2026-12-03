@@ -7,6 +7,7 @@ use log::*;
 use tari_consensus_types::{ProposalCertificate, Vote};
 use tari_epoch_manager::EpochManagerReader;
 use tari_ootle_common_types::{Epoch, NodeHeight, ShardGroup, committee::Committee, optional::Optional};
+use tari_ootle_storage::consensus_models::FOREIGN_PROPOSAL_EPOCH_WINDOW;
 use tari_ootle_transaction::Network;
 
 use crate::{
@@ -751,34 +752,10 @@ fn msg_relative_view(
         HotstuffMessage::ForeignProposalNotification(_) => MessageRelativeView::Current,
         HotstuffMessage::ForeignProposalRequest(_) => MessageRelativeView::Current,
         HotstuffMessage::MissingTransactionsRequest(msg) => {
-            if current_epoch.checked_sub(Epoch(1)).is_some_and(|min| msg.epoch < min) {
-                return MessageRelativeView::Past {
-                    epoch: msg.epoch,
-                    height: NodeHeight::zero(),
-                };
-            }
-            if msg.epoch > current_epoch {
-                return MessageRelativeView::Future {
-                    epoch: msg.epoch,
-                    height: NodeHeight::zero(),
-                };
-            }
-            MessageRelativeView::Current
+            missing_transactions_relative_view(msg.epoch, current_epoch)
         },
         HotstuffMessage::MissingTransactionsResponse(msg) => {
-            if current_epoch.checked_sub(Epoch(1)).is_some_and(|min| msg.epoch < min) {
-                return MessageRelativeView::Past {
-                    epoch: msg.epoch,
-                    height: NodeHeight::zero(),
-                };
-            }
-            if msg.epoch > current_epoch {
-                return MessageRelativeView::Future {
-                    epoch: msg.epoch,
-                    height: NodeHeight::zero(),
-                };
-            }
-            MessageRelativeView::Current
+            missing_transactions_relative_view(msg.epoch, current_epoch)
         },
         HotstuffMessage::CatchUpSyncRequest(msg) => {
             if msg.epoch != current_epoch {
@@ -798,6 +775,25 @@ fn msg_relative_view(
         // Peers send catch-up blocks only inside pages.
         HotstuffMessage::CatchUpSyncResponse(_) => MessageRelativeView::Discard,
     }
+}
+
+/// Classifies missing-transaction requests and responses against the symmetric `FOREIGN_PROPOSAL_EPOCH_WINDOW`.
+fn missing_transactions_relative_view(msg_epoch: Epoch, current_epoch: Epoch) -> MessageRelativeView {
+    let min_epoch = Epoch(current_epoch.as_u64().saturating_sub(FOREIGN_PROPOSAL_EPOCH_WINDOW));
+    if msg_epoch < min_epoch {
+        return MessageRelativeView::Past {
+            epoch: msg_epoch,
+            height: NodeHeight::zero(),
+        };
+    }
+    let max_epoch = Epoch(current_epoch.as_u64().saturating_add(FOREIGN_PROPOSAL_EPOCH_WINDOW));
+    if msg_epoch > max_epoch {
+        return MessageRelativeView::Future {
+            epoch: msg_epoch,
+            height: NodeHeight::zero(),
+        };
+    }
+    MessageRelativeView::Current
 }
 
 #[cfg(test)]
@@ -1036,6 +1032,60 @@ mod tests {
             assert!(matches!(
                 msg_relative_view(&resp, current_epoch, NodeHeight(1), true),
                 MessageRelativeView::Current
+            ));
+        }
+
+        #[test]
+        fn missing_transactions_messages_within_the_foreign_proposal_epoch_window_are_current() {
+            use std::collections::HashSet;
+
+            use crate::messages::{MissingTransactionsRequest, MissingTransactionsResponse};
+
+            let current_epoch = Epoch(5);
+            let next_epoch = Epoch(6);
+            let beyond_next = Epoch(7);
+            let before_prev = Epoch(3);
+
+            let make_req = |epoch| {
+                HotstuffMessage::MissingTransactionsRequest(MissingTransactionsRequest {
+                    request_id: 1,
+                    epoch,
+                    block_id: BlockId::zero(),
+                    transactions: HashSet::new(),
+                })
+            };
+            let make_resp = |epoch| {
+                HotstuffMessage::MissingTransactionsResponse(MissingTransactionsResponse {
+                    request_id: 1,
+                    epoch,
+                    block_id: BlockId::zero(),
+                    transactions: vec![],
+                })
+            };
+
+            assert!(matches!(
+                msg_relative_view(&make_req(next_epoch), current_epoch, NodeHeight(1), true),
+                MessageRelativeView::Current
+            ));
+            assert!(matches!(
+                msg_relative_view(&make_resp(next_epoch), current_epoch, NodeHeight(1), true),
+                MessageRelativeView::Current
+            ));
+            assert!(matches!(
+                msg_relative_view(&make_req(beyond_next), current_epoch, NodeHeight(1), true),
+                MessageRelativeView::Future { epoch, .. } if epoch == beyond_next
+            ));
+            assert!(matches!(
+                msg_relative_view(&make_resp(beyond_next), current_epoch, NodeHeight(1), true),
+                MessageRelativeView::Future { epoch, .. } if epoch == beyond_next
+            ));
+            assert!(matches!(
+                msg_relative_view(&make_req(before_prev), current_epoch, NodeHeight(1), true),
+                MessageRelativeView::Past { epoch, .. } if epoch == before_prev
+            ));
+            assert!(matches!(
+                msg_relative_view(&make_resp(before_prev), current_epoch, NodeHeight(1), true),
+                MessageRelativeView::Past { epoch, .. } if epoch == before_prev
             ));
         }
     }

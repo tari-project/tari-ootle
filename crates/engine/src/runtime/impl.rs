@@ -1459,7 +1459,7 @@ impl<TStore: StateReader + Clone + 'static, TTemplateProvider: TemplateProvider<
         points: fn(u64, u64) -> u64,
     ) -> Result<(), EngineArgChargeError> {
         self.tracker.charge_native_execution(points(input.len() as u64, 0))?;
-        let affordable = self.tracker.native_execution_headroom() / per_item;
+                                let affordable = self.tracker.native_execution_headroom() / per_item;
         let counted = match tari_bor::count_data_items_bounded(input, max_depth, affordable) {
             Ok(counted) => counted,
             Err(tari_bor::ItemCountError { items_read, error }) => {
@@ -1489,7 +1489,8 @@ impl<TStore: StateReader + Clone + 'static, TTemplateProvider: TemplateProvider<
     fn charge_component_load(&self, address: ComponentAddress) -> Result<(), RuntimeError> {
         use tari_engine_types::limits::{NativeExecutionPoints, component_load_points};
 
-        let affordable = self.tracker.native_execution_headroom() / NativeExecutionPoints::PER_COMPONENT_STATE_ITEM;
+                                let affordable = self.tracker.native_execution_headroom() / NativeExecutionPoints::PER_COMPONENT_STATE_ITEM;
+
         let counted = self.tracker.write_with(|state_mut| {
             let component = state_mut.load_and_cache_component(address)?;
             Ok::<_, RuntimeError>(

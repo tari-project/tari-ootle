@@ -21,6 +21,7 @@ use tari_ootle_common_types::{
     SubstateAddress,
     SubstateRequirementRef,
     ToSubstateAddress,
+    VotePower,
     committee::Committee,
     displayable::Displayable,
     optional::Optional,
@@ -421,20 +422,26 @@ where
             all_members.insert(shard_group, committee);
         }
 
-        let committee_size = all_members.len();
-        if committee_size == 0 {
+        let total_validators: usize = all_members.values().map(|c| c.len()).sum();
+        if total_validators == 0 {
             return Err(NetworkClientError::NoCommitteeMembers);
         }
 
         let mut num_succeeded = 0;
-        let mut results = IndexMap::with_capacity(committee_size);
-        let mut last_error_sg = None;
+        let mut results = IndexMap::with_capacity(all_members.len());
+        let mut quorum_bad_request_sg = None;
+        let mut fallback_error_sg = None;
         for (shard_group, committee) in all_members {
+            let mut succeeded = false;
+            let mut bad_request_power = VotePower::default();
+            let mut sg_bad_request_err = None;
+            let mut sg_transient_err = None;
             for member in committee.shuffled() {
                 let client = self.client_provider.create_client(&member.address);
                 match callback(client).await {
                     Ok(ret) => {
                         num_succeeded += 1;
+                        succeeded = true;
                         results.insert(shard_group, Ok(ret));
                         break; // Move onto the next shard group
                     },
@@ -443,25 +450,44 @@ where
                             target: LOG_TARGET,
                             "Request failed for validator '{}': {}", member, err
                         );
-                        last_error_sg = Some(shard_group);
-                        results.insert(shard_group, Err(err));
+                        let is_bad_request = err
+                            .status()
+                            .is_some_and(|s| s.as_status_code() == RpcStatusCode::BadRequest);
+                        if is_bad_request {
+                            bad_request_power = bad_request_power.saturating_add(member.vote_power);
+                            sg_bad_request_err.get_or_insert(err);
+                        } else {
+                            sg_transient_err.get_or_insert(err);
+                        }
                     },
+                }
+            }
+            if !succeeded {
+                // > f voting power guarantees at least one honest committee member rejected the request.
+                let has_bad_request_quorum = bad_request_power > committee.max_failures();
+                let sg_err = if has_bad_request_quorum {
+                    sg_bad_request_err.or(sg_transient_err)
+                } else {
+                    sg_transient_err.or(sg_bad_request_err)
+                };
+                if let Some(err) = sg_err {
+                    if has_bad_request_quorum {
+                        quorum_bad_request_sg.get_or_insert(shard_group);
+                    } else {
+                        fallback_error_sg.get_or_insert(shard_group);
+                    }
+                    results.insert(shard_group, Err(err));
                 }
             }
         }
 
         if num_succeeded == 0 {
-            let mut last_error = None;
-
-            if let Some(sg) = last_error_sg {
-                let last = results.swap_remove(&sg).expect("shard group must exist");
-                match last {
-                    Ok(_) => {},
-                    Err(e) => last_error = Some(e),
-                }
-            }
+            let last_error = quorum_bad_request_sg
+                .or(fallback_error_sg)
+                .and_then(|sg| results.swap_remove(&sg))
+                .and_then(Result::err);
             return Err(NetworkClientError::AllValidatorsFailed {
-                committee_size,
+                committee_size: total_validators,
                 last_error,
             });
         }
@@ -553,9 +579,9 @@ pub enum NetworkClientError {
 }
 
 impl NetworkClientError {
-    /// Returns the rejection details when every involved validator failed and the last failure was a
-    /// BAD_REQUEST, i.e. the transaction was explicitly rejected as invalid (e.g. by mempool
-    /// validation) rather than failing for transient reasons.
+    /// Returns the rejection details when every involved validator failed and the selected failure is a
+    /// BAD_REQUEST (more than `f` voting power in a committee rejected the request as invalid, rather
+    /// than failing for transient reasons).
     pub fn validation_rejection_details(&self) -> Option<&str> {
         let NetworkClientError::AllValidatorsFailed {
             last_error: Some(rpc_err),
@@ -591,7 +617,6 @@ pub(crate) mod tests {
     use tari_ootle_common_types::{
         SubstateRequirementRef,
         ValidatorSetHash,
-        VotePower,
         committee::{CommitteeInfo, CommitteeMember},
     };
     use tari_ootle_light_client::test_fixtures::{
@@ -1376,5 +1401,58 @@ pub(crate) mod tests {
             .unwrap();
         assert!(is_abort(&status));
         assert_eq!(client.epoch_manager.signing_lookups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn try_with_committee_classifies_bad_request_by_voting_power_regardless_of_shuffle() {
+        const ROUNDS: usize = 20;
+        let substate = SubstateAddress::from_substate_id(
+            &SubstateId::ClaimedOutputTombstone(ClaimedOutputTombstoneAddress::from_bytes(&[1; 32]).unwrap()),
+            SubstateVersion::ZERO,
+        );
+
+        // 4-member committee (max_failures = 1): 3 BadRequest (> f) + 1 transport failure always yields BadRequest.
+        for _ in 0..ROUNDS {
+            let (client, _) = network(vec![Answer::Unreachable; 4]);
+            let err = client
+                .try_with_committee([substate], |member| async move {
+                    if member.address == "vn0" {
+                        Err::<(), _>(ValidatorNodeRpcClientError::InvalidResponse(anyhow::anyhow!(
+                            "unreachable"
+                        )))
+                    } else {
+                        Err(RpcStatus::bad_request("expired").into())
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                NetworkClientError::AllValidatorsFailed { committee_size: 4, .. }
+            ));
+            assert_eq!(err.validation_rejection_details(), Some("expired"));
+        }
+
+        // 4-member committee (max_failures = 1): 1 BadRequest (<= f) + 3 transport failures never yields BadRequest.
+        for _ in 0..ROUNDS {
+            let (client, _) = network(vec![Answer::Unreachable; 4]);
+            let err = client
+                .try_with_committee([substate], |member| async move {
+                    if member.address == "vn0" {
+                        Err::<(), _>(RpcStatus::bad_request("forged").into())
+                    } else {
+                        Err(ValidatorNodeRpcClientError::InvalidResponse(anyhow::anyhow!(
+                            "unreachable"
+                        )))
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                NetworkClientError::AllValidatorsFailed { committee_size: 4, .. }
+            ));
+            assert_eq!(err.validation_rejection_details(), None);
+        }
     }
 }

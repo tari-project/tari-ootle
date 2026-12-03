@@ -20,8 +20,7 @@ export function formatResourceBalance(
     isLoading: boolean;
   },
 ): { formattedBalance: string; symbol: string } {
-  const targetResource = resourceAddress || XTR_RESOURCE;
-  const balanceObj = balances?.find((b) => b.resource_address === targetResource);
+  const balanceObj = balances?.find((b) => b.resource_address === resourceAddress);
   const symbol = balanceObj?.token_symbol || "";
 
   if (isLoading && !balances) {

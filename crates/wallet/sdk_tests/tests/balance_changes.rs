@@ -556,3 +556,59 @@ fn replayed_transaction_cannot_update_a_vault_without_a_new_history_row() {
         2
     );
 }
+
+#[test]
+fn value_preserving_vault_update_advances_vault_version_monotonically() {
+    let test = Test::new();
+    let accounts = test.sdk().accounts_api();
+    let vault = Test::test_vault_address();
+
+    assert!(
+        !accounts
+            .update_vault_balance_and_record_change(
+                vault,
+                SubstateVersion::new(2),
+                Amount::zero(),
+                Amount::zero(),
+                BalanceChangeSource::Sync,
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        accounts.get_vault(&vault).unwrap().vault_version,
+        SubstateVersion::new(2)
+    );
+    assert_eq!(
+        accounts
+            .get_balance_changes(&Test::test_account_address(), 0, 10, None, None, None)
+            .unwrap()
+            .total,
+        0
+    );
+
+    // Older versions must not regress `vault_version` or overwrite balances, whether balances match or differ.
+    for (revealed, confidential) in [(Amount::zero(), Amount::zero()), (Amount::from(99u64), Amount::from(50u64))] {
+        assert!(
+            !accounts
+                .update_vault_balance_and_record_change(
+                    vault,
+                    SubstateVersion::new(1),
+                    revealed,
+                    confidential,
+                    BalanceChangeSource::Sync,
+                )
+                .unwrap()
+        );
+        let stored = accounts.get_vault(&vault).unwrap();
+        assert_eq!(stored.vault_version, SubstateVersion::new(2));
+        assert_eq!(stored.revealed_balance, Amount::zero());
+        assert_eq!(stored.confidential_balance, Amount::zero());
+    }
+    assert_eq!(
+        accounts
+            .get_balance_changes(&Test::test_account_address(), 0, 10, None, None, None)
+            .unwrap()
+            .total,
+        0
+    );
+}

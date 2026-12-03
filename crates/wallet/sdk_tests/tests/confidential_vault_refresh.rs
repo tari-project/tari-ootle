@@ -430,3 +430,63 @@ async fn a_recalled_output_returned_to_the_vault_becomes_unspent_again() {
     assert_eq!(locked[0].commitment, c1);
     test.sdk().locks_api().release_lock(lock_id).unwrap();
 }
+
+#[tokio::test]
+async fn a_value_preserving_confidential_split_advances_vault_version_against_stale_refreshes() {
+    let (sets, network, test) = verifying_wallet().await;
+    let vault = vault_id(1);
+    let view_key = account_view_key(&test);
+    let (c1, out1) = confidential_output(&test, &view_key, 200);
+    let (c2, out2) = confidential_output(&test, &view_key, 123);
+    let (c3, out3) = confidential_output(&test, &view_key, 77);
+
+    serve_proven_at(
+        &sets,
+        &network,
+        account_address().into(),
+        VERSION,
+        account_value(&[vault]),
+    );
+    serve_proven_at(&sets, &network, vault.into(), VERSION, confidential_vault_value(&[c1]));
+    serve_proven_at(&sets, &network, output_id(c1), SubstateVersion::ZERO, out1);
+    serve_proven_at(&sets, &network, output_id(c2), SubstateVersion::ZERO, out2);
+    serve_proven_at(&sets, &network, output_id(c3), SubstateVersion::ZERO, out3);
+
+    assert!(scanner(&test).refresh_account(account_address()).await.unwrap());
+    assert_eq!(confidential_balance(&test, &vault), Amount::from(200u64));
+    assert_eq!(output_status(&test, c1), Some(OutputStatus::Unspent));
+
+    // A value-preserving confidential split at `VERSION + 1` keeps the balance at 200 while replacing `c1`
+    // with `c2` and `c3`.
+    let v_split = SubstateVersion::new(VERSION.as_u64() + 1);
+    let mut split_diff = SubstateDiff::new();
+    split_diff.up(vault.into(), Substate::new(v_split, confidential_vault_value(&[c2, c3])));
+    scanner(&test)
+        .process_result(TransactionId::default(), &split_diff, None)
+        .await
+        .unwrap();
+
+    assert_eq!(confidential_balance(&test, &vault), Amount::from(200u64));
+    assert_eq!(output_status(&test, c1), Some(OutputStatus::Spent));
+    assert_eq!(output_status(&test, c2), Some(OutputStatus::Unspent));
+    assert_eq!(output_status(&test, c3), Some(OutputStatus::Unspent));
+    assert_eq!(test.sdk().accounts_api().get_vault(&vault).unwrap().vault_version, v_split);
+
+    // A lagging indexer serving `VERSION` (`[c1]`) must not mark live `c2`/`c3` as spent or resurrect `c1`.
+    serve_proven_at(&sets, &network, vault.into(), VERSION, confidential_vault_value(&[c1]));
+    assert!(!scanner(&test).refresh_account(account_address()).await.unwrap());
+    assert_eq!(output_status(&test, c1), Some(OutputStatus::Spent));
+    assert_eq!(output_status(&test, c2), Some(OutputStatus::Unspent));
+    assert_eq!(output_status(&test, c3), Some(OutputStatus::Unspent));
+
+    // Likewise, an out-of-order stale transaction diff at `VERSION` must not reconcile over `v_split`.
+    let mut stale_diff = SubstateDiff::new();
+    stale_diff.up(vault.into(), Substate::new(VERSION, confidential_vault_value(&[c1])));
+    scanner(&test)
+        .process_result(TransactionId::default(), &stale_diff, None)
+        .await
+        .unwrap();
+    assert_eq!(output_status(&test, c1), Some(OutputStatus::Spent));
+    assert_eq!(output_status(&test, c2), Some(OutputStatus::Unspent));
+    assert_eq!(output_status(&test, c3), Some(OutputStatus::Unspent));
+}

@@ -15,6 +15,7 @@ export type VaultContainerDetails =
       kind: "NonFungible";
       address: string;
       tokenIds: NonFungibleId[];
+      lockedTokenIds: NonFungibleId[];
     };
 
 function nonZeroAmount(value: string | number | bigint | null | undefined): string | null {
@@ -64,6 +65,7 @@ export function extractVaultContainerDetails(
       kind: "NonFungible",
       address: container.NonFungible.address,
       tokenIds: container.NonFungible.token_ids ?? [],
+      lockedTokenIds: container.NonFungible.locked_token_ids ?? [],
     };
   }
   return null;

@@ -155,6 +155,24 @@ function renderSubstateDetails(substate: any) {
                       </Box>
                     </Box>
                   )}
+                  {containerDetails.lockedTokenIds.length > 0 && (
+                    <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                      <Typography variant="body2" color="text.secondary">
+                        Locked Token IDs:
+                      </Typography>
+                      <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5 }}>
+                        {containerDetails.lockedTokenIds.map((token, index) => (
+                          <Chip
+                            key={index}
+                            label={nftIdToString(token)}
+                            size="small"
+                            color="warning"
+                            variant="outlined"
+                          />
+                        ))}
+                      </Box>
+                    </Box>
+                  )}
                 </Box>
               ) : (
                 <Box sx={{ display: "flex", flexDirection: "column", gap: 1 }}>

@@ -91,7 +91,7 @@ impl ValidatorCommitteeRpcPool {
                     last_error: last_error.as_ref().map(|e| e.to_string()),
                 });
             };
-            let result = self.session_for_peer(member.address, kind).await;
+            let result = Self::session_for_peer(&self.pool, member.address, kind).await;
             match result {
                 Ok(session) => return Ok(session),
                 Err(err) => {
@@ -107,14 +107,14 @@ impl ValidatorCommitteeRpcPool {
     }
 
     async fn session_for_peer(
-        &self,
+        pool: &RpcMultiPool<TariMessagingSpec>,
         address: PeerAddress,
         kind: SessionKind,
     ) -> Result<ValidatorRpcSession, ValidatorCommitteeClientError> {
         let peer_id = address.to_peer_id();
         let client = match kind {
-            SessionKind::Pooled => self.pool.get_or_connect(&peer_id).await?,
-            SessionKind::Dedicated => self.pool.connect_unpooled(&peer_id).await?,
+            SessionKind::Pooled => pool.get_or_connect(&peer_id).await?,
+            SessionKind::Dedicated => pool.connect_unpooled(&peer_id).await?,
         };
         Ok(ValidatorRpcSession {
             peer_address: address,
@@ -122,10 +122,10 @@ impl ValidatorCommitteeRpcPool {
         })
     }
 
-    /// Attempts to execute the provided callback with a session for a random committee member.
-    /// If the callback succeeds, it returns the response.
-    /// If the callback fails, it will try with another random member until all members have been attempted.
-    /// If all members fail, it returns an error with the last error encountered.
+    /// Executes `callback` against random committee members until one succeeds or the committee is
+    /// exhausted. Members already recorded in `failed_peers` for the current epoch are skipped,
+    /// connection and callback failures are recorded for the rest of the epoch, and the failed-peer
+    /// set is cleared once every member has failed so a later retry round can start fresh.
     pub async fn try_with_random_members<F, T, E, TFut>(
         &mut self,
         callback: F,
@@ -136,58 +136,87 @@ impl ValidatorCommitteeRpcPool {
         T: 'static,
         E: Display + 'static,
     {
-        let mut attempted = HashSet::new();
         let epoch = self.epoch_manager.get_current_epoch();
-        let mut last_error = None;
-        loop {
-            let Some(vn) = self
-                .epoch_manager
-                .get_random_committee_member(epoch, Some(self.shard_group), attempted.clone())
-                .await
-                .optional()?
-            else {
+        let shard_group = self.shard_group;
+        let epoch_manager = &self.epoch_manager;
+        let pool = &self.pool;
+        try_with_random_members_using(
+            &mut self.failed_peers,
+            epoch,
+            |excluded| async move {
+                epoch_manager
+                    .get_random_committee_member(epoch, Some(shard_group), excluded)
+                    .await
+                    .optional()
+                    .map_err(ValidatorCommitteeClientError::from)
+                    .map(|maybe_vn| maybe_vn.map(|vn| vn.address))
+            },
+            |address| Self::session_for_peer(pool, address, SessionKind::Pooled),
+            callback,
+        )
+        .await
+    }
+}
+
+/// Core retry loop for [`ValidatorCommitteeRpcPool::try_with_random_members`], parameterized over
+/// member selection and session opening for unit testing.
+async fn try_with_random_members_using<TSession, TSelect, TSelectFut, TOpen, TOpenFut, F, T, E, TFut>(
+    failed_peers: &mut FailedPeers,
+    epoch: Epoch,
+    mut select_member: TSelect,
+    mut open_session: TOpen,
+    callback: F,
+) -> Result<T, ValidatorCommitteeClientError>
+where
+    TSelect: FnMut(HashSet<PeerAddress>) -> TSelectFut,
+    TSelectFut: Future<Output = Result<Option<PeerAddress>, ValidatorCommitteeClientError>>,
+    TOpen: FnMut(PeerAddress) -> TOpenFut,
+    TOpenFut: Future<Output = Result<TSession, ValidatorCommitteeClientError>>,
+    F: Fn(TSession) -> TFut,
+    TFut: Future<Output = Result<T, E>>,
+    E: Display,
+{
+    let mut last_error = None;
+    loop {
+        let Some(address) = select_member(failed_peers.at(epoch).clone()).await? else {
+            let committee_size = failed_peers.at(epoch).len();
+            warn!(
+                target: LOG_TARGET,
+                "All {} committee members have been attempted and failed.", committee_size
+            );
+            failed_peers.clear();
+            return Err(ValidatorCommitteeClientError::AllValidatorsFailed {
+                committee_size,
+                last_error,
+            });
+        };
+
+        let session = match open_session(address).await {
+            Ok(session) => session,
+            Err(err) => {
                 warn!(
                     target: LOG_TARGET,
-                    "All {} committee members have been attempted and failed.", attempted.len()
+                    "Failed to create session for validator '{}': {}", address, err
                 );
-                // No more committee members to try
-                break;
-            };
+                last_error = Some(err.to_string());
+                failed_peers.at(epoch).insert(address);
+                continue;
+            },
+        };
 
-            let session = match self.session_for_peer(vn.address, SessionKind::Pooled).await {
-                Ok(session) => session,
-                Err(err) => {
-                    warn!(
-                        target: LOG_TARGET,
-                        "Failed to create session for validator '{}': {}", vn, err
-                    );
-                    last_error = Some(err.to_string());
-                    attempted.insert(vn.address);
-                    self.failed_peers.at(epoch).insert(vn.address);
-                    continue; // Skip this member and try the next one
-                },
-            };
-
-            match callback(session).await {
-                Ok(ret) => {
-                    return Ok(ret);
-                },
-                Err(err) => {
-                    warn!(
-                        target: LOG_TARGET,
-                        "Request failed for validator '{}': {}", vn, err
-                    );
-                    last_error = Some(err.to_string());
-                },
-            }
-
-            attempted.insert(vn.address);
+        match callback(session).await {
+            Ok(ret) => {
+                return Ok(ret);
+            },
+            Err(err) => {
+                warn!(
+                    target: LOG_TARGET,
+                    "Request failed for validator '{}': {}", address, err
+                );
+                last_error = Some(err.to_string());
+                failed_peers.at(epoch).insert(address);
+            },
         }
-
-        Err(ValidatorCommitteeClientError::AllValidatorsFailed {
-            committee_size: attempted.len(),
-            last_error,
-        })
     }
 }
 
@@ -197,9 +226,10 @@ enum SessionKind {
     Dedicated,
 }
 
-/// Committee members that failed to connect, excluded from selection for the rest of the epoch they
-/// failed in. Scoping the exclusion to an epoch lets a validator that was briefly unreachable (e.g.
-/// restarting) back into selection once the epoch moves on.
+/// Committee members that failed to connect or returned a request error (including transient RPC
+/// errors), excluded from selection for the rest of the epoch they failed in unless every member
+/// fails and the set is cleared. Scoping the exclusion to an epoch lets a validator that was
+/// briefly unreachable (e.g. restarting or catching up) back into selection once the epoch moves on.
 #[derive(Debug, Clone, Default)]
 struct FailedPeers {
     epoch: Epoch,
@@ -300,5 +330,104 @@ mod tests {
         assert!(failed.at(Epoch(6)).is_empty());
         failed.at(Epoch(6)).insert(peer(2));
         assert_eq!(*failed.at(Epoch(6)), HashSet::from([peer(2)]));
+    }
+
+    #[tokio::test]
+    async fn try_with_random_members_skips_previously_failed_peers() {
+        let committee = [peer(1), peer(2)];
+        let mut failed = FailedPeers::default();
+        failed.at(Epoch(5)).insert(peer(1));
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let res = try_with_random_members_using(
+            &mut failed,
+            Epoch(5),
+            |excluded| async move { Ok(committee.into_iter().find(|p| !excluded.contains(p))) },
+            |addr| async move { Ok(addr) },
+            move |addr| {
+                let seen_cb = seen_cb.clone();
+                async move {
+                    seen_cb.lock().unwrap().push(addr);
+                    Ok::<_, &'static str>(addr)
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res, peer(2));
+        assert_eq!(*seen.lock().unwrap(), vec![peer(2)]);
+        assert_eq!(*failed.at(Epoch(5)), HashSet::from([peer(1)]));
+    }
+
+    #[tokio::test]
+    async fn try_with_random_members_excludes_peers_whose_callback_failed() {
+        let committee = [peer(1), peer(2)];
+        let mut failed = FailedPeers::default();
+
+        let first = try_with_random_members_using(
+            &mut failed,
+            Epoch(5),
+            |excluded| async move { Ok(committee.into_iter().find(|p| !excluded.contains(p))) },
+            |addr| async move { Ok(addr) },
+            |addr| async move {
+                if addr == peer(1) {
+                    Err("forged proof")
+                } else {
+                    Ok(addr)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, peer(2));
+        assert!(failed.at(Epoch(5)).contains(&peer(1)));
+
+        // Subsequent round in the same epoch does not re-select peer(1).
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let second = try_with_random_members_using(
+            &mut failed,
+            Epoch(5),
+            |excluded| async move { Ok(committee.into_iter().find(|p| !excluded.contains(p))) },
+            |addr| async move { Ok(addr) },
+            move |addr| {
+                let seen_cb = seen_cb.clone();
+                async move {
+                    seen_cb.lock().unwrap().push(addr);
+                    Ok::<_, &'static str>(addr)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second, peer(2));
+        assert_eq!(*seen.lock().unwrap(), vec![peer(2)]);
+    }
+
+    #[tokio::test]
+    async fn try_with_random_members_clears_failed_peers_when_all_members_fail() {
+        let committee = [peer(1), peer(2)];
+        let mut failed = FailedPeers::default();
+
+        let err = try_with_random_members_using(
+            &mut failed,
+            Epoch(5),
+            |excluded| async move { Ok(committee.into_iter().find(|p| !excluded.contains(p))) },
+            |addr| async move { Ok(addr) },
+            |_| async move { Err::<(), _>("rpc failed") },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            ValidatorCommitteeClientError::AllValidatorsFailed {
+                committee_size: 2,
+                last_error: Some(ref msg),
+            } if msg == "rpc failed"
+        ));
+        assert!(failed.at(Epoch(5)).is_empty());
     }
 }

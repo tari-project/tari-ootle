@@ -22,7 +22,7 @@
 
 mod exit_signals;
 
-use std::{fs, panic, process};
+use std::{fs, panic, path::Path, process};
 
 use anyhow::Context;
 use log::*;
@@ -122,13 +122,7 @@ async fn main() -> Result<(), anyhow::Error> {
             });
             match output_path {
                 Some(path) => {
-                    let mut file = fs::File::options()
-                        .create(true)
-                        .write(true)
-                        .truncate(true)
-                        .open(path)
-                        .context("failed to open file for writing")?;
-                    serde_json::to_writer_pretty(&mut file, &json).context("failed to encode key json to file")?;
+                    write_private_json(path, &json)?;
                     println!("Key written to {}", path.display());
                 },
                 None => {
@@ -159,13 +153,7 @@ async fn main() -> Result<(), anyhow::Error> {
             });
             match output_path {
                 Some(path) => {
-                    let mut file = fs::File::options()
-                        .create(true)
-                        .write(true)
-                        .truncate(true)
-                        .open(path)
-                        .context("failed to open file for writing")?;
-                    serde_json::to_writer_pretty(&mut file, &json).context("failed to encode key json to file")?;
+                    write_private_json(path, &json)?;
                     println!("Key written to {}", path.display());
                 },
                 None => {
@@ -276,13 +264,72 @@ async fn run(cli: Cli, config: ApplicationConfig) -> Result<(), anyhow::Error> {
     run_tari_ootle_walletd(config, cli.wallet_restore.seed_words.as_ref(), shutdown_signal).await
 }
 
+/// Writes private key JSON atomically with owner-only (`0o600`) permissions on Unix.
+fn write_private_json(path: &Path, json: &serde_json::Value) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).context("failed to create parent directory for key file")?;
+
+    let mut temp = tempfile::NamedTempFile::new_in(parent).context("failed to create temporary key file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .context("failed to set owner-only permissions on key file")?;
+    }
+    serde_json::to_writer_pretty(temp.as_file_mut(), json).context("failed to encode key json to file")?;
+    temp.as_file().sync_all().context("failed to flush key file to disk")?;
+    temp.persist(path)
+        .map_err(|e| e.error)
+        .context("failed to persist key file")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn log4rs_sample_config_builds_with_enabled_features() {
         let log_dir = tempfile::tempdir().unwrap();
         let yaml = include_str!("../log4rs_sample.yml").replace("{{log_dir}}", log_dir.path().to_str().unwrap());
         let config: log4rs::config::RawConfig = serde_saphyr::from_str(&yaml).unwrap();
         log4rs::config::create_raw_config(config).unwrap();
+    }
+
+    #[test]
+    fn write_private_json_writes_atomically_with_owner_only_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("keys").join("view_key.json");
+        let payload = json!({ "view_only_private_key": "deadbeef" });
+
+        write_private_json(&nested, &payload).unwrap();
+        let written: serde_json::Value = serde_json::from_str(&fs::read_to_string(&nested).unwrap()).unwrap();
+        assert_eq!(written, payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Overwriting a pre-existing world-readable file replaces it atomically with 0o600 permissions.
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0o644)).unwrap();
+            let updated = json!({ "view_only_private_key": "cafebabe" });
+            write_private_json(&nested, &updated).unwrap();
+            let updated_mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(updated_mode, 0o600);
+            let reread: serde_json::Value = serde_json::from_str(&fs::read_to_string(&nested).unwrap()).unwrap();
+            assert_eq!(reread, updated);
+        }
+
+        let entries: Vec<_> = fs::read_dir(dir.path().join("keys"))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(entries.len(), 1);
     }
 }

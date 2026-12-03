@@ -88,6 +88,15 @@ fn select_bounded<A: Into<Amount>, K: Clone>(
     max_inputs: usize,
     max_states: usize,
 ) -> Option<SelectionResult<'_, K>> {
+    select_bounded_with_stats(inputs, target, max_inputs, max_states).0
+}
+
+fn select_bounded_with_stats<A: Into<Amount>, K: Clone>(
+    inputs: &[KeyedInput<K>],
+    target: A,
+    max_inputs: usize,
+    max_states: usize,
+) -> (Option<SelectionResult<'_, K>>, usize) {
     // Sort descending to improve pruning efficiency
     // Collect references to avoid cloning keys/values unnecessarily
     let mut items = inputs.iter().collect::<Vec<_>>();
@@ -105,7 +114,7 @@ fn select_bounded<A: Into<Amount>, K: Clone>(
         .map(|i| Amount::from(i.value))
         .sum::<Amount>();
     if max_achievable < target {
-        return None;
+        return (None, 0);
     }
 
     // `remaining_sums[i]` totals `items[i..]`, so that a state's upper bound costs one lookup and the search's cost
@@ -140,20 +149,12 @@ fn select_bounded<A: Into<Amount>, K: Clone>(
 
         // if total already meets or exceeds target → potential solution
         if target <= state.total {
-            match best_sum {
-                Some(best) if state.total < best => {
-                    best_sum = Some(state.total);
-                    best_keys = state.selected;
-                    let change = state.total - target;
-                    if change == 0 {
-                        break; // optimal solution found
-                    }
-                },
-                None => {
-                    best_sum = Some(state.total);
-                    best_keys = state.selected;
-                },
-                _ => {},
+            if best_sum.is_none_or(|best| state.total < best) {
+                best_sum = Some(state.total);
+                best_keys = state.selected;
+                if state.total == target {
+                    break; // optimal solution found
+                }
             }
             continue;
         }
@@ -185,7 +186,7 @@ fn select_bounded<A: Into<Amount>, K: Clone>(
         }
     }
 
-    match best_sum {
+    let result = match best_sum {
         Some(total_value) => Some(SelectionResult {
             total_value,
             selected_keys: best_keys,
@@ -193,7 +194,8 @@ fn select_bounded<A: Into<Amount>, K: Clone>(
         // The search ran out of states before it reached any solution. The largest-first selection is one whenever
         // the target is reachable at all, which the check above has established it is.
         None => take_largest_first(&items, target, max_inputs),
-    }
+    };
+    (result, states_explored)
 }
 
 /// The target reached with the fewest of the largest inputs, or `None` if `max_inputs` of them do not reach it.
@@ -525,5 +527,23 @@ mod tests {
         assert!(select_bounded(&inputs, 40_500u64, 40, 0).is_none());
         // ...and exactly `max_inputs` of them do reach it
         assert!(select(&inputs, 40_000u64, 40).is_some());
+    }
+
+    #[test]
+    fn it_stops_immediately_when_the_first_solution_is_an_exact_match() {
+        let equal_inputs: Vec<KeyedInput<usize>> = (0..80).map(|i| KeyedInput { key: i, value: 1000 }).collect();
+        let (result, states_explored) = select_bounded_with_stats(&equal_inputs, 40_000u64, 1000, MAX_SEARCH_STATES);
+        let result = result.unwrap();
+        assert_eq!(result.total_value, 40_000);
+        assert_eq!(result.selected_keys.len(), 40);
+        assert_eq!(states_explored, 41);
+
+        let mut single_exact: Vec<KeyedInput<usize>> = vec![KeyedInput { key: 0, value: 500 }];
+        single_exact.extend((1..40).map(|i| KeyedInput { key: i, value: 100 }));
+        let (result, states_explored) = select_bounded_with_stats(&single_exact, 500u64, 1000, MAX_SEARCH_STATES);
+        let result = result.unwrap();
+        assert_eq!(result.total_value, 500);
+        assert_eq!(result.selected_keys.len(), 1);
+        assert_eq!(states_explored, 2);
     }
 }

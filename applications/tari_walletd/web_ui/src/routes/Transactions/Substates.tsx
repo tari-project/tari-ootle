@@ -37,6 +37,7 @@ import {
 import { nftIdToString } from "@utils/helpers";
 import { useState } from "react";
 import { IoArrowDownCircle, IoArrowUpCircle } from "react-icons/io5";
+import { extractVaultContainerDetails } from "./vaultDetailsHelpers";
 
 interface SubstateRowDataProps {
   id: SubstateId;
@@ -123,55 +124,76 @@ function renderSubstateDetails(substate: any) {
 
   if (substateObj?.Vault) {
     const vault = substateObj.Vault;
+    const containerDetails = extractVaultContainerDetails(vault.resource_container);
     return (
       <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
         <Typography variant="subtitle2">Vault Details</Typography>
 
-        {vault.resource_container && (
+        {containerDetails && (
           <Box>
             <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-              Resource Container:
+              Resource Container ({containerDetails.kind}):
             </Typography>
             <Box sx={{ pl: 2 }}>
-              {vault.resource_container.Confidential && (
+              {containerDetails.kind === "NonFungible" ? (
                 <Box sx={{ display: "flex", flexDirection: "column", gap: 1 }}>
                   <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
                     <Typography variant="body2" color="text.secondary">
                       Address:
                     </Typography>
-                    <CopyAddress address={vault.resource_container.Confidential.address} />
+                    <CopyAddress address={containerDetails.address} />
                   </Box>
-                  <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-                    <Typography variant="body2" color="text.secondary">
-                      Revealed Amount:
-                    </Typography>
-                    <Chip
-                      label={vault.resource_container.Confidential.revealed_amount}
-                      size="small"
-                      color="success"
-                      variant="outlined"
-                    />
-                  </Box>
-                </Box>
-              )}
-              {vault.resource_container.NonFungible && (
-                <Box sx={{ display: "flex", flexDirection: "column", gap: 1 }}>
-                  <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-                    <Typography variant="body2" color="text.secondary">
-                      Address:
-                    </Typography>
-                    <CopyAddress address={vault.resource_container.NonFungible.address} />
-                  </Box>
-                  {vault.resource_container.NonFungible.token_ids && (
+                  {containerDetails.tokenIds.length > 0 && (
                     <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
                       <Typography variant="body2" color="text.secondary">
                         Token IDs:
                       </Typography>
                       <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5 }}>
-                        {vault.resource_container.NonFungible.token_ids.map((token: any, index: number) => (
+                        {containerDetails.tokenIds.map((token, index) => (
                           <Chip key={index} label={nftIdToString(token)} size="small" color="info" variant="outlined" />
                         ))}
                       </Box>
+                    </Box>
+                  )}
+                  {containerDetails.lockedTokenIds.length > 0 && (
+                    <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                      <Typography variant="body2" color="text.secondary">
+                        Locked Token IDs:
+                      </Typography>
+                      <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5 }}>
+                        {containerDetails.lockedTokenIds.map((token, index) => (
+                          <Chip
+                            key={index}
+                            label={nftIdToString(token)}
+                            size="small"
+                            color="warning"
+                            variant="outlined"
+                          />
+                        ))}
+                      </Box>
+                    </Box>
+                  )}
+                </Box>
+              ) : (
+                <Box sx={{ display: "flex", flexDirection: "column", gap: 1 }}>
+                  <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                    <Typography variant="body2" color="text.secondary">
+                      Address:
+                    </Typography>
+                    <CopyAddress address={containerDetails.address} />
+                  </Box>
+                  <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                    <Typography variant="body2" color="text.secondary">
+                      {containerDetails.amountLabel}:
+                    </Typography>
+                    <Chip label={containerDetails.amount} size="small" color="success" variant="outlined" />
+                  </Box>
+                  {containerDetails.lockedAmount && (
+                    <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                      <Typography variant="body2" color="text.secondary">
+                        Locked Amount:
+                      </Typography>
+                      <Chip label={containerDetails.lockedAmount} size="small" color="warning" variant="outlined" />
                     </Box>
                   )}
                 </Box>

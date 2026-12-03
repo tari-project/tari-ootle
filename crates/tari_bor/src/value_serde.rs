@@ -31,8 +31,8 @@
 //! | `Map(m)` with a non-text or reserved key | `{ "@cbor": "map", "entries": [[k, v], ...] }` |
 //! | `Tag(t, v)` | `{ "@cbor": "tag", "tag": N, "value": v }` |
 //!
-//! The reserved keys are `"@cbor"` and `"$serde_json::private::Number"`, the two first keys the
-//! decoder reads as a special form.
+//! The reserved keys are `"@cbor"` and `"$serde_json::private::Number"`, which the decoder reads as
+//! a special form regardless of key position.
 //!
 //! Deserialisation accepts either the natural form (where unambiguous) or the sentinel
 //! form. Hex strings without the sentinel envelope are NOT decoded as bytes — only the
@@ -129,8 +129,7 @@ impl Serialize for Value {
     }
 }
 
-/// The decoder reads an object whose first key is reserved as a special form, and any key may come
-/// first once the JSON passes through a key-sorting map such as `serde_json::Value`. A map holding a
+/// Any object holding a reserved key in any position is decoded as a special form. A map holding a
 /// reserved key anywhere therefore goes through the `@cbor:map` envelope.
 fn is_native_object_key(key: &Value) -> bool {
     matches!(key, Value::Text(k) if k != SENTINEL_KEY && k != JSON_NUMBER_SENTINEL)
@@ -239,9 +238,9 @@ impl<'de> Visitor<'de> for ValueVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        // Pull the first key. If it's a reserved text sentinel, decode the special form; otherwise
-        // collect entries directly (supporting both text-keyed JSON objects and arbitrary-keyed CBOR
-        // maps via `serde_codec`).
+        // Pull the first key. If it's a reserved text sentinel, stream the special form directly;
+        // otherwise collect entries (supporting both text-keyed JSON objects and arbitrary-keyed CBOR
+        // maps via `serde_codec`), and decode or reject if a reserved key appears later in the map.
         let entry_seed = ValueSeed { depth: self.depth + 1 };
         let Some(first_key) = map.next_key_seed(entry_seed)? else {
             return Ok(Value::Map(Vec::new()));
@@ -270,8 +269,25 @@ impl<'de> Visitor<'de> for ValueVisitor {
         let first_value = map.next_value_seed(entry_seed)?;
         let mut entries: Vec<(Value, Value)> = Vec::with_capacity(cautious_capacity(map.size_hint()) + 1);
         entries.push((first_key, first_value));
+        let mut sentinel_count = 0usize;
         while let Some((k, v)) = map.next_entry_seed(entry_seed, entry_seed)? {
+            if let Value::Text(ref key_str) = k {
+                if key_str == JSON_NUMBER_SENTINEL {
+                    return Err(de::Error::custom(
+                        "unexpected extra key in $serde_json::private::Number sentinel",
+                    ));
+                }
+                if key_str == SENTINEL_KEY {
+                    sentinel_count += 1;
+                    if sentinel_count > 1 {
+                        return Err(de::Error::custom("duplicate @cbor sentinel key"));
+                    }
+                }
+            }
             entries.push((k, v));
+        }
+        if sentinel_count == 1 {
+            return decode_sentinel_from_entries::<A::Error>(entries);
         }
         Ok(Value::Map(entries))
     }
@@ -283,11 +299,24 @@ fn cautious_capacity(hint: Option<usize>) -> usize {
     hint.unwrap_or(0).min(crate::adapters::MAX_PREALLOC as usize)
 }
 
+fn reject_extra_reserved_key<E: de::Error>(key: &str) -> Result<(), E> {
+    if key == SENTINEL_KEY {
+        return Err(de::Error::custom("duplicate @cbor sentinel key"));
+    }
+    if key == JSON_NUMBER_SENTINEL {
+        return Err(de::Error::custom(
+            "unexpected extra key in $serde_json::private::Number sentinel",
+        ));
+    }
+    Ok(())
+}
+
 fn decode_sentinel<'de, A: MapAccess<'de>>(kind: &str, map: &mut A, depth: usize) -> Result<Value, A::Error> {
     match kind {
         SENTINEL_BYTES => {
             let mut hex_value: Option<String> = None;
             while let Some(k) = map.next_key::<String>()? {
+                reject_extra_reserved_key::<A::Error>(&k)?;
                 if k == "hex" {
                     hex_value = Some(map.next_value()?);
                 } else {
@@ -300,6 +329,7 @@ fn decode_sentinel<'de, A: MapAccess<'de>>(kind: &str, map: &mut A, depth: usize
         SENTINEL_INT => {
             let mut value_str: Option<String> = None;
             while let Some(k) = map.next_key::<String>()? {
+                reject_extra_reserved_key::<A::Error>(&k)?;
                 if k == "value" {
                     value_str = Some(map.next_value()?);
                 } else {
@@ -313,6 +343,7 @@ fn decode_sentinel<'de, A: MapAccess<'de>>(kind: &str, map: &mut A, depth: usize
         SENTINEL_MAP => {
             let mut entries: Option<Vec<(Value, Value)>> = None;
             while let Some(k) = map.next_key::<String>()? {
+                reject_extra_reserved_key::<A::Error>(&k)?;
                 if k == "entries" {
                     entries = Some(map.next_value_seed(MapEntriesSeed { entry_depth: depth + 1 })?);
                 } else {
@@ -327,12 +358,109 @@ fn decode_sentinel<'de, A: MapAccess<'de>>(kind: &str, map: &mut A, depth: usize
             let mut tag: Option<u64> = None;
             let mut value: Option<Value> = None;
             while let Some(k) = map.next_key::<String>()? {
+                reject_extra_reserved_key::<A::Error>(&k)?;
                 match k.as_str() {
                     "tag" => tag = Some(map.next_value()?),
                     "value" => value = Some(map.next_value_seed(ValueSeed { depth: depth + 1 })?),
                     _ => {
                         map.next_value_seed(BoundedIgnoredAny { depth: depth + 1 })?;
                     },
+                }
+            }
+            let tag = tag.ok_or_else(|| de::Error::custom("missing 'tag' in @cbor:tag"))?;
+            let value = value.ok_or_else(|| de::Error::custom("missing 'value' in @cbor:tag"))?;
+            Ok(Value::Tag(tag, Box::new(value)))
+        },
+        other => Err(de::Error::custom(format!("unknown @cbor sentinel kind: {other}"))),
+    }
+}
+
+/// Decodes a `@cbor` sentinel object whose `"@cbor"` key did not appear first in the input map.
+fn decode_sentinel_from_entries<E: de::Error>(entries: Vec<(Value, Value)>) -> Result<Value, E> {
+    let mut kind: Option<String> = None;
+    let mut fields: Vec<(String, Value)> = Vec::with_capacity(entries.len().saturating_sub(1));
+    for (k, v) in entries {
+        let Value::Text(key_str) = k else {
+            return Err(de::Error::custom("non-string key in @cbor sentinel"));
+        };
+        if key_str == SENTINEL_KEY {
+            let Value::Text(s) = v else {
+                return Err(de::Error::custom("expected string for @cbor sentinel kind"));
+            };
+            kind = Some(s);
+        } else {
+            fields.push((key_str, v));
+        }
+    }
+
+    let kind = kind.ok_or_else(|| de::Error::custom("missing '@cbor' sentinel key"))?;
+    match kind.as_str() {
+        SENTINEL_BYTES => {
+            let mut hex_value: Option<String> = None;
+            for (k, v) in fields {
+                if k == "hex" {
+                    let Value::Text(s) = v else {
+                        return Err(de::Error::custom("expected string for 'hex' in @cbor:bytes"));
+                    };
+                    hex_value = Some(s);
+                }
+            }
+            let hex = hex_value.ok_or_else(|| de::Error::custom("missing 'hex' in @cbor:bytes"))?;
+            decode_hex(&hex).map(Value::Bytes).map_err(de::Error::custom)
+        },
+        SENTINEL_INT => {
+            let mut value_str: Option<String> = None;
+            for (k, v) in fields {
+                if k == "value" {
+                    let Value::Text(s) = v else {
+                        return Err(de::Error::custom("expected string for 'value' in @cbor:int"));
+                    };
+                    value_str = Some(s);
+                }
+            }
+            let s = value_str.ok_or_else(|| de::Error::custom("missing 'value' in @cbor:int"))?;
+            let i = s.parse::<i128>().map_err(de::Error::custom)?;
+            Value::integer(i).ok_or_else(|| de::Error::custom("Value::Integer out of CBOR range"))
+        },
+        SENTINEL_MAP => {
+            let mut map_entries: Option<Vec<(Value, Value)>> = None;
+            for (k, v) in fields {
+                if k == "entries" {
+                    let Value::Array(items) = v else {
+                        return Err(de::Error::custom("expected array for 'entries' in @cbor:map"));
+                    };
+                    let mut pairs = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Value::Array(pair) = item else {
+                            return Err(de::Error::custom("expected [key, value] pair in @cbor:map entries"));
+                        };
+                        let [pk, pv]: [Value; 2] = pair
+                            .try_into()
+                            .map_err(|_| de::Error::custom("expected [key, value] pair in @cbor:map entries"))?;
+                        pairs.push((pk, pv));
+                    }
+                    map_entries = Some(pairs);
+                }
+            }
+            map_entries
+                .map(Value::Map)
+                .ok_or_else(|| de::Error::custom("missing 'entries' in @cbor:map"))
+        },
+        SENTINEL_TAG => {
+            let mut tag: Option<u64> = None;
+            let mut value: Option<Value> = None;
+            for (k, v) in fields {
+                match k.as_str() {
+                    "tag" => {
+                        let Value::Integer(n) = v else {
+                            return Err(de::Error::custom("expected u64 for 'tag' in @cbor:tag"));
+                        };
+                        let t = u64::try_from(n)
+                            .map_err(|_| de::Error::custom("expected non-negative u64 for 'tag' in @cbor:tag"))?;
+                        tag = Some(t);
+                    },
+                    "value" => value = Some(v),
+                    _ => {},
                 }
             }
             let tag = tag.ok_or_else(|| de::Error::custom("missing 'tag' in @cbor:tag"))?;
@@ -980,5 +1108,41 @@ mod tests {
                 (Value::Bytes(vec![1, 2]), Value::Bool(true)),
             ])
         );
+    }
+
+    #[test]
+    fn sentinel_objects_with_reordered_keys_decode_identically() {
+        assert_eq!(
+            serde_json::from_str::<Value>(r#"{"hex":"deadbeef","@cbor":"bytes"}"#).unwrap(),
+            Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef])
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(r#"{"value":"18446744073709551615","@cbor":"int"}"#).unwrap(),
+            Value::Integer(i128::from(u64::MAX))
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(r#"{"entries":[[0,"zero"]],"@cbor":"map"}"#).unwrap(),
+            Value::Map(vec![(Value::Integer(0), Value::Text("zero".into()))])
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(r#"{"tag":42,"value":"inner","@cbor":"tag"}"#).unwrap(),
+            Value::Tag(42, Box::new(Value::Text("inner".into())))
+        );
+
+        for invalid in [
+            r#"{"extra":1,"$serde_json::private::Number":"42"}"#,
+            r#"{"hex":"deadbeef","@cbor":"unknown"}"#,
+            r#"{"tag":-1,"value":"x","@cbor":"tag"}"#,
+            r#"{"entries":[[1,2,3]],"@cbor":"map"}"#,
+            r#"{"hex":"deadbeef","@cbor":"bytes","@cbor":"int"}"#,
+            r#"{"@cbor":"bytes","hex":"deadbeef","@cbor":"int"}"#,
+            r#"{"hex":"deadbeef","@cbor":"bytes","$serde_json::private::Number":"1"}"#,
+            r#"{"@cbor":"bytes","hex":"deadbeef","$serde_json::private::Number":"1"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Value>(invalid).is_err(),
+                "expected error for {invalid}"
+            );
+        }
     }
 }

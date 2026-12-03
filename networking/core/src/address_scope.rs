@@ -190,5 +190,9 @@ mod tests {
             addr("/ip6/::ffff:192.168.1.5/tcp/50123"),
             addr("/ip6/::ffff:51.68.1.2/tcp/50123"),
         ]);
+        assert_eq!(dialable(&listen_addrs, "/ip6/::ffff:192.168.1.5/tcp/40000"), vec![
+            addr("/ip6/::ffff:192.168.1.5/tcp/50123"),
+            addr("/ip6/::ffff:51.68.1.2/tcp/50123"),
+        ]);
     }
 }

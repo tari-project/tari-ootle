@@ -35,12 +35,12 @@ import TablePagination from "@mui/material/TablePagination";
 import TableRow from "@mui/material/TableRow";
 import Typography from "@mui/material/Typography";
 import type { ListNftsResponse, NonFungibleToken } from "@tari-project/ootle-ts-bindings";
-import { nftIdToString } from "@utils/helpers";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { IoApps, IoList } from "react-icons/io5";
 import ClaimNftsButton from "./components/ClaimNftsButton";
 import { NftCard, NftRow } from "./components/NftParts";
 import { TransferNftDialog } from "./components/SendNft";
+import { isNftSelectDisabled, nftKey, pruneNftSelections, toggleNftSelection } from "./nftListHelpers";
 
 export interface NftListProps {
   nftsListIsError: boolean;
@@ -55,9 +55,6 @@ export interface NftListProps {
   onManualRefresh?: () => void;
 }
 
-function nftKey(nft: NonFungibleToken): string {
-  return `${nft.resource_address}:${nftIdToString(nft.nft_id)}`;
-}
 
 function EmptyPlaceholder() {
   return (
@@ -168,41 +165,17 @@ export default function NFTList(props: NftListProps) {
   const clampedPage = Math.min(page, maxPage);
 
   const toggleSelect = useCallback((nft: NonFungibleToken) => {
-    setSelectedMap((prev) => {
-      const key = nftKey(nft);
-      const next = new Map(prev);
-      next.has(key) ? next.delete(key) : next.set(key, nft);
-      return next;
-    });
+    setSelectedMap((prev) => toggleNftSelection(prev, nft));
   }, []);
 
   const isSelectDisabled = useCallback(
-    (nft: NonFungibleToken) => {
-      return (
-        lockedResourceAddress !== null &&
-        !selectedMap.has(nftKey(nft)) &&
-        nft.resource_address !== lockedResourceAddress
-      );
-    },
+    (nft: NonFungibleToken) => isNftSelectDisabled(nft, lockedResourceAddress, selectedMap),
     [lockedResourceAddress, selectedMap],
   );
 
-  // Prune selections that are no longer in the displayed NFT list
+  // Prune selections that are no longer in the displayed NFT list or have been burnt
   useEffect(() => {
-    setSelectedMap((prev) => {
-      if (prev.size === 0) return prev;
-      const currentKeys = new Set(displayedNfts.map(nftKey));
-      let changed = false;
-      const next = new Map<string, NonFungibleToken>();
-      for (const [key, nft] of prev) {
-        if (currentKeys.has(key)) {
-          next.set(key, nft);
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
+    setSelectedMap((prev) => pruneNftSelections(prev, displayedNfts));
   }, [displayedNfts]);
 
   const selectedNfts = useMemo(() => Array.from(selectedMap.values()), [selectedMap]);

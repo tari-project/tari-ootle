@@ -50,17 +50,25 @@ impl LayerOneTransactionService {
         Ok(new_files)
     }
 
-    /// Processes any new files in the watched directory.
-    /// This should be called repeatedly to check for and process new transaction files.
-    /// NOTE: that the future returns Poll::Ready(Ok(vec![])) if there are no new files to process,
-    /// not Poll:Pending so calling repeatedly in a loop without sleeping could lead to high CPU usage/blocking tokio
-    /// tasks. If a file is successfully processed, it will be renamed to have a `.processed` extension.
-    /// If processing fails, it will be renamed to have a `.failed` extension.
-    /// Returns a vector of tuples containing the transaction and its ID.
-    pub async fn process_any(&mut self) -> anyhow::Result<Vec<(LayerOneTransactionDef<serde_json::Value>, u64)>> {
+    /// Processes every new `.json` file in the watched directories.
+    ///
+    /// Every file in the batch is attempted: a file that succeeds is renamed to `.json.processed` and
+    /// recorded in [`ProcessBatchResult::processed`], while a file that fails to decode or submit is
+    /// renamed to `.json.failed` and recorded in [`ProcessBatchResult::failed`] without stopping the
+    /// remaining files. Filesystem errors from scanning or renaming propagate directly.
+    ///
+    /// NOTE: the future returns `Poll::Ready(Ok(_))` when no new files exist (not `Poll::Pending`), so
+    /// callers polling in a loop should sleep between calls.
+    pub async fn process_any(&mut self) -> anyhow::Result<ProcessBatchResult> {
         let new_files = self.find_new_transaction_files().await?;
         process_files(new_files, &mut self.submitter).await
     }
+}
+
+/// Outcome of a single [`LayerOneTransactionService::process_any`] pass.
+pub struct ProcessBatchResult {
+    pub processed: Vec<(LayerOneTransactionDef<serde_json::Value>, u64)>,
+    pub failed: Vec<(PathBuf, anyhow::Error)>,
 }
 
 trait TransactionSubmitter {
@@ -82,8 +90,9 @@ impl TransactionSubmitter for submitter::LayerOneTransactionSubmitter {
 async fn process_files<S: TransactionSubmitter>(
     new_files: Vec<PathBuf>,
     submitter: &mut S,
-) -> anyhow::Result<Vec<(LayerOneTransactionDef<serde_json::Value>, u64)>> {
+) -> anyhow::Result<ProcessBatchResult> {
     let mut processed = vec![];
+    let mut failed = vec![];
 
     for path in new_files {
         log::info!("Processing file: {}", path.display());
@@ -92,6 +101,7 @@ async fn process_files<S: TransactionSubmitter>(
             Err(err) => {
                 log::error!("Failed to decode transaction file {}: {}", path.display(), err);
                 fs::rename(&path, path.with_extension("json.failed")).await?;
+                failed.push((path, err));
                 continue;
             },
         };
@@ -104,12 +114,13 @@ async fn process_files<S: TransactionSubmitter>(
             Err(err) => {
                 log::error!("Failed to submit transaction: {}", err);
                 fs::rename(&path, path.with_extension("json.failed")).await?;
+                failed.push((path, err));
                 continue;
             },
         }
     }
 
-    Ok(processed)
+    Ok(ProcessBatchResult { processed, failed })
 }
 
 async fn decode_json_file<P: AsRef<Path>, T: DeserializeOwned>(path: P) -> anyhow::Result<T> {
@@ -133,7 +144,9 @@ mod tests {
             &mut self,
             transaction_def: LayerOneTransactionDef<serde_json::Value>,
         ) -> anyhow::Result<u64> {
-            if self.fail_on_payload == transaction_def.payload.as_u64() {
+            if let Some(fail) = self.fail_on_payload &&
+                transaction_def.payload.as_u64() == Some(fail)
+            {
                 anyhow::bail!("simulated submission failure");
             }
             let id = self.next_tx_id;
@@ -160,13 +173,15 @@ mod tests {
             fail_on_payload: None,
             next_tx_id: 100,
         };
-        let processed = process_files(vec![f1.clone(), f2.clone(), f3.clone()], &mut submitter)
+        let batch = process_files(vec![f1.clone(), f2.clone(), f3.clone()], &mut submitter)
             .await
             .unwrap();
 
-        assert_eq!(processed.len(), 2);
-        assert_eq!(processed[0].1, 100);
-        assert_eq!(processed[1].1, 101);
+        assert_eq!(batch.processed.len(), 2);
+        assert_eq!(batch.processed[0].1, 100);
+        assert_eq!(batch.processed[1].1, 101);
+        assert_eq!(batch.failed.len(), 1);
+        assert_eq!(batch.failed[0].0, f2);
         assert!(f1.with_extension("json.processed").exists());
         assert!(f2.with_extension("json.failed").exists());
         assert!(f3.with_extension("json.processed").exists());
@@ -186,15 +201,17 @@ mod tests {
             fail_on_payload: Some(2),
             next_tx_id: 200,
         };
-        let processed = process_files(vec![f1.clone(), f2.clone(), f3.clone()], &mut submitter)
+        let batch = process_files(vec![f1.clone(), f2.clone(), f3.clone()], &mut submitter)
             .await
             .unwrap();
 
-        assert_eq!(processed.len(), 2);
-        assert_eq!(processed[0].0.payload, serde_json::json!(1));
-        assert_eq!(processed[0].1, 200);
-        assert_eq!(processed[1].0.payload, serde_json::json!(3));
-        assert_eq!(processed[1].1, 201);
+        assert_eq!(batch.processed.len(), 2);
+        assert_eq!(batch.processed[0].0.payload, serde_json::json!(1));
+        assert_eq!(batch.processed[0].1, 200);
+        assert_eq!(batch.processed[1].0.payload, serde_json::json!(3));
+        assert_eq!(batch.processed[1].1, 201);
+        assert_eq!(batch.failed.len(), 1);
+        assert_eq!(batch.failed[0].0, f2);
         assert!(f1.with_extension("json.processed").exists());
         assert!(f2.with_extension("json.failed").exists());
         assert!(f3.with_extension("json.processed").exists());

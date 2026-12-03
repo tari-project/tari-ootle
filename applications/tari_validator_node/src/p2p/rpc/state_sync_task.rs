@@ -6,7 +6,7 @@ use std::{num::NonZeroUsize, sync::Arc};
 use log::*;
 use tari_consensus::hotstuff::{HotstuffEvent, commit_proofs::state_version_commit_proof};
 use tari_engine_types::published_template::MAX_TEMPLATE_BLOB_WIRE_BYTES;
-use tari_epoch_manager::{EpochManagerReader, service::EpochManagerHandle};
+use tari_epoch_manager::{EpochManagerError, EpochManagerReader, service::EpochManagerHandle};
 use tari_ootle_common_types::{
     Epoch,
     NumPreshards,
@@ -241,6 +241,24 @@ impl TipAuthority {
     }
 }
 
+/// Returns the epoch a tip marker is authorised at, advancing with an observed `EpochChanged`
+/// event even before the pacemaker updates `current_view`, and never regressing below the
+/// current warrant.
+fn effective_tip_epoch(consensus_epoch: Epoch, observed_epoch: Option<Epoch>, authority_epoch: Epoch) -> Epoch {
+    consensus_epoch
+        .max(authority_epoch)
+        .max(observed_epoch.unwrap_or_else(Epoch::zero))
+}
+
+/// Resolves a local committee lookup for a tip warrant refresh, reporting an unregistered or
+/// missing epoch as `Unavailable` so peers reconnect to an active committee member.
+fn committee_info_for_tip(result: Result<CommitteeInfo, EpochManagerError>) -> Result<CommitteeInfo, RpcStatus> {
+    result
+        .optional()
+        .map_err(RpcStatus::log_internal_error(LOG_TARGET))?
+        .ok_or_else(|| RpcStatus::unavailable(CONSENSUS_NOT_RUNNING))
+}
+
 /// A stream's share of the node-wide state transfer budget, which bounds the memory unsent state sync messages take.
 ///
 /// It is held from the request until the stream's last message has been taken from the channel, and is given back
@@ -420,12 +438,21 @@ impl<TStateStore: StateStore> StateSyncTask<TStateStore> {
                     return Err(());
                 },
             };
-            let force_marker = match event {
-                Ok(HotstuffEvent::BlockCommitted { .. }) => false,
-                Ok(HotstuffEvent::EpochChanged { .. }) => true,
+            let (force_marker, observed_epoch) = match event {
+                Ok(HotstuffEvent::BlockCommitted { .. }) => (false, None),
+                Ok(HotstuffEvent::EpochChanged {
+                    epoch,
+                    registered_shard_group,
+                }) => {
+                    if registered_shard_group.is_none() && self.tip_authority.is_some() {
+                        self.send(Err(RpcStatus::unavailable(CONSENSUS_NOT_RUNNING))).await?;
+                        return Err(());
+                    }
+                    (true, Some(epoch))
+                },
                 Ok(_) => continue,
                 // Dropped events are only ever commits or an epoch change, both answered by a pass.
-                Err(broadcast::error::RecvError::Lagged(_)) => true,
+                Err(broadcast::error::RecvError::Lagged(_)) => (true, None),
                 Err(broadcast::error::RecvError::Closed) => {
                     debug!(target: LOG_TARGET, "🌍 Consensus stopped. Ending followed stream");
                     return Ok(());
@@ -433,17 +460,22 @@ impl<TStateStore: StateStore> StateSyncTask<TStateStore> {
             };
             self.acquire_transfer().await?;
             for cursor in cursors.iter_mut() {
-                self.follow_shard(cursor, force_marker).await?;
+                self.follow_shard(cursor, force_marker, observed_epoch).await?;
             }
         }
     }
 
-    async fn follow_shard(&mut self, cursor: &mut ShardCursor, force_marker: bool) -> Result<(), ()> {
+    async fn follow_shard(
+        &mut self,
+        cursor: &mut ShardCursor,
+        force_marker: bool,
+        observed_epoch: Option<Epoch>,
+    ) -> Result<(), ()> {
         let tip_at_start = self.snapshot_tip(cursor.shard).await?;
         if !cursor.is_behind(tip_at_start) && !force_marker {
             return Ok(());
         }
-        self.stream_shard(cursor, tip_at_start, false).await
+        self.stream_shard(cursor, tip_at_start, false, observed_epoch).await
     }
 
     async fn run_for_shard(&mut self, cursor: &mut ShardCursor, is_final: bool) -> Result<(), ()> {
@@ -456,7 +488,7 @@ impl<TStateStore: StateStore> StateSyncTask<TStateStore> {
         } else {
             None
         };
-        self.stream_shard(cursor, tip_at_start, is_final).await
+        self.stream_shard(cursor, tip_at_start, is_final, None).await
     }
 
     async fn snapshot_tip(&mut self, shard: Shard) -> Result<Option<Version>, ()> {
@@ -477,6 +509,7 @@ impl<TStateStore: StateStore> StateSyncTask<TStateStore> {
         cursor: &mut ShardCursor,
         tip_at_start: Option<Version>,
         is_final: bool,
+        observed_epoch: Option<Epoch>,
     ) -> Result<(), ()> {
         let shard = cursor.shard;
         let mut current_state_version = cursor.start_state_version;
@@ -565,7 +598,7 @@ impl<TStateStore: StateStore> StateSyncTask<TStateStore> {
         }
 
         let synced_to_version = self
-            .send_complete(cursor, tip_at_start, last_sent_version, is_final)
+            .send_complete(cursor, tip_at_start, last_sent_version, is_final, observed_epoch)
             .await?;
         cursor.advance_past(synced_to_version);
         Ok(())
@@ -596,8 +629,9 @@ impl<TStateStore: StateStore> StateSyncTask<TStateStore> {
         tip_at_start: Option<Version>,
         last_sent_version: Option<Version>,
         is_final: bool,
+        observed_epoch: Option<Epoch>,
     ) -> Result<Version, ()> {
-        let epoch = match self.authorise_tip(cursor.shard).await {
+        let epoch = match self.authorise_tip(cursor.shard, observed_epoch).await {
             Ok(epoch) => epoch,
             Err(status) => {
                 self.send(Err(status)).await?;
@@ -634,10 +668,10 @@ impl<TStateStore: StateStore> StateSyncTask<TStateStore> {
     /// shards - and a stream can outlive it. When the epoch moves on beneath the stream the warrant is
     /// re-established at the new epoch, and every shard is checked against it, since a boundary can
     /// leave the committee holding some of the streamed shards and not others.
-    async fn authorise_tip(&mut self, shard: Shard) -> Result<Epoch, RpcStatus> {
-        let epoch = self.consensus.current_epoch();
+    async fn authorise_tip(&mut self, shard: Shard, observed_epoch: Option<Epoch>) -> Result<Epoch, RpcStatus> {
+        let consensus_epoch = self.consensus.current_epoch();
         let Some(mut authority) = self.tip_authority.as_ref() else {
-            return Ok(epoch);
+            return Ok(consensus_epoch.max(observed_epoch.unwrap_or_else(Epoch::zero)));
         };
 
         // Only a node participating in consensus is receiving the transitions it is claiming to be
@@ -646,12 +680,9 @@ impl<TStateStore: StateStore> StateSyncTask<TStateStore> {
             return Err(RpcStatus::unavailable(CONSENSUS_NOT_RUNNING));
         }
 
+        let epoch = effective_tip_epoch(consensus_epoch, observed_epoch, authority.epoch);
         if authority.is_stale_at(epoch) {
-            let committee_info = self
-                .epoch_manager
-                .get_local_committee_info(epoch)
-                .await
-                .map_err(RpcStatus::log_internal_error(LOG_TARGET))?;
+            let committee_info = committee_info_for_tip(self.epoch_manager.get_local_committee_info(epoch).await)?;
             authority = self.tip_authority.insert(TipAuthority::new(epoch, committee_info));
         }
 
@@ -1706,5 +1737,57 @@ mod tests {
             response.unwrap().unwrap().response,
             Some(rpc::sync_state_response::Response::Complete(_))
         ));
+    }
+
+    #[test]
+    fn effective_tip_epoch_advances_on_epoch_changed_and_never_regresses() {
+        assert_eq!(effective_tip_epoch(Epoch(1), Some(Epoch(2)), Epoch(1)), Epoch(2));
+        assert_eq!(effective_tip_epoch(Epoch(1), None, Epoch(2)), Epoch(2));
+        assert_eq!(effective_tip_epoch(Epoch(3), Some(Epoch(2)), Epoch(2)), Epoch(3));
+    }
+
+    #[test]
+    fn an_unregistered_committee_lookup_at_epoch_boundary_is_unavailable_not_general() {
+        let err = committee_info_for_tip(Err(EpochManagerError::ValidatorNodeNotRegistered {
+            address: "vn".to_string(),
+            epoch: Epoch(2),
+        }))
+        .unwrap_err();
+        assert!(err.is_unavailable(), "{err}");
+        assert_eq!(err.details(), CONSENSUS_NOT_RUNNING);
+
+        let err = committee_info_for_tip(Err(EpochManagerError::SendError)).unwrap_err();
+        assert_eq!(err.as_status_code(), tari_rpc_framework::RpcStatusCode::General);
+    }
+
+    #[tokio::test]
+    async fn a_followed_stream_ends_as_unavailable_when_the_node_rotates_out_at_epoch_change() {
+        let (store, _dir) = store_with_history(1);
+        let pool = Arc::new(Semaphore::new(1));
+        let (events, mut rx) = broadcast::channel(16);
+        let (sender, mut receiver) = mpsc::channel(1);
+        let mut task = transfer_task(store, sender, &events, transfer_from(&pool), true);
+        task.tip_authority = Some(TipAuthority::new(Epoch(1), committee_info(1, 32)));
+        let mut cursors = std::mem::take(&mut task.cursors);
+
+        let handle = tokio::spawn(async move { task.follow_tip(&mut cursors, &mut rx).await });
+        until_available(&pool, "a followed stream at the tip kept its permit").await;
+
+        events
+            .send(HotstuffEvent::EpochChanged {
+                epoch: Epoch(2),
+                registered_shard_group: None,
+            })
+            .unwrap();
+
+        let status = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("a followed stream did not terminate after rotating out")
+            .expect("stream closed without status")
+            .unwrap_err();
+        assert!(status.is_unavailable(), "{status}");
+        assert_eq!(status.details(), CONSENSUS_NOT_RUNNING);
+        assert!(handle.await.unwrap().is_err());
+        assert_eq!(pool.available_permits(), 1);
     }
 }

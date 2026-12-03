@@ -31,8 +31,8 @@
 //! | `Map(m)` with a non-text or reserved key | `{ "@cbor": "map", "entries": [[k, v], ...] }` |
 //! | `Tag(t, v)` | `{ "@cbor": "tag", "tag": N, "value": v }` |
 //!
-//! The reserved keys are `"@cbor"` and `"$serde_json::private::Number"`, the two first keys the
-//! decoder reads as a special form.
+//! The reserved keys are `"@cbor"` and `"$serde_json::private::Number"`, which the decoder reads as
+//! a special form regardless of key position.
 //!
 //! Deserialisation accepts either the natural form (where unambiguous) or the sentinel
 //! form. Hex strings without the sentinel envelope are NOT decoded as bytes — only the
@@ -238,9 +238,9 @@ impl<'de> Visitor<'de> for ValueVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        // Pull the first key. If it's a reserved text sentinel, decode the special form; otherwise
-        // collect entries directly (supporting both text-keyed JSON objects and arbitrary-keyed CBOR
-        // maps via `serde_codec`).
+        // Pull the first key. If it's a reserved text sentinel, stream the special form directly;
+        // otherwise collect entries (supporting both text-keyed JSON objects and arbitrary-keyed CBOR
+        // maps via `serde_codec`), and decode or reject if a reserved key appears later in the map.
         let entry_seed = ValueSeed { depth: self.depth + 1 };
         let Some(first_key) = map.next_key_seed(entry_seed)? else {
             return Ok(Value::Map(Vec::new()));
@@ -299,11 +299,24 @@ fn cautious_capacity(hint: Option<usize>) -> usize {
     hint.unwrap_or(0).min(crate::adapters::MAX_PREALLOC as usize)
 }
 
+fn reject_extra_reserved_key<E: de::Error>(key: &str) -> Result<(), E> {
+    if key == SENTINEL_KEY {
+        return Err(de::Error::custom("duplicate @cbor sentinel key"));
+    }
+    if key == JSON_NUMBER_SENTINEL {
+        return Err(de::Error::custom(
+            "unexpected extra key in $serde_json::private::Number sentinel",
+        ));
+    }
+    Ok(())
+}
+
 fn decode_sentinel<'de, A: MapAccess<'de>>(kind: &str, map: &mut A, depth: usize) -> Result<Value, A::Error> {
     match kind {
         SENTINEL_BYTES => {
             let mut hex_value: Option<String> = None;
             while let Some(k) = map.next_key::<String>()? {
+                reject_extra_reserved_key::<A::Error>(&k)?;
                 if k == "hex" {
                     hex_value = Some(map.next_value()?);
                 } else {
@@ -316,6 +329,7 @@ fn decode_sentinel<'de, A: MapAccess<'de>>(kind: &str, map: &mut A, depth: usize
         SENTINEL_INT => {
             let mut value_str: Option<String> = None;
             while let Some(k) = map.next_key::<String>()? {
+                reject_extra_reserved_key::<A::Error>(&k)?;
                 if k == "value" {
                     value_str = Some(map.next_value()?);
                 } else {
@@ -329,6 +343,7 @@ fn decode_sentinel<'de, A: MapAccess<'de>>(kind: &str, map: &mut A, depth: usize
         SENTINEL_MAP => {
             let mut entries: Option<Vec<(Value, Value)>> = None;
             while let Some(k) = map.next_key::<String>()? {
+                reject_extra_reserved_key::<A::Error>(&k)?;
                 if k == "entries" {
                     entries = Some(map.next_value_seed(MapEntriesSeed { entry_depth: depth + 1 })?);
                 } else {
@@ -343,6 +358,7 @@ fn decode_sentinel<'de, A: MapAccess<'de>>(kind: &str, map: &mut A, depth: usize
             let mut tag: Option<u64> = None;
             let mut value: Option<Value> = None;
             while let Some(k) = map.next_key::<String>()? {
+                reject_extra_reserved_key::<A::Error>(&k)?;
                 match k.as_str() {
                     "tag" => tag = Some(map.next_value()?),
                     "value" => value = Some(map.next_value_seed(ValueSeed { depth: depth + 1 })?),
@@ -1118,7 +1134,10 @@ mod tests {
             r#"{"hex":"deadbeef","@cbor":"unknown"}"#,
             r#"{"tag":-1,"value":"x","@cbor":"tag"}"#,
             r#"{"entries":[[1,2,3]],"@cbor":"map"}"#,
-            r#"{"hex":"deadbeef","@cbor":"bytes","@cbor":"bytes"}"#,
+            r#"{"hex":"deadbeef","@cbor":"bytes","@cbor":"int"}"#,
+            r#"{"@cbor":"bytes","hex":"deadbeef","@cbor":"int"}"#,
+            r#"{"hex":"deadbeef","@cbor":"bytes","$serde_json::private::Number":"1"}"#,
+            r#"{"@cbor":"bytes","hex":"deadbeef","$serde_json::private::Number":"1"}"#,
         ] {
             assert!(
                 serde_json::from_str::<Value>(invalid).is_err(),

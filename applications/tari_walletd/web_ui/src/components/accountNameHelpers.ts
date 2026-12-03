@@ -16,3 +16,24 @@ export function runIfAccountActive(targetAccount: string, activeAccount: string 
   callback();
   return true;
 }
+
+export function formatRenameError(error: unknown): string {
+  let raw = "";
+  if (typeof error === "string") {
+    raw = error.trim();
+  } else if (error && typeof error === "object") {
+    const record = error as { message?: unknown; description?: unknown };
+    if (typeof record.message === "string" && record.message.trim()) {
+      raw = record.message.trim();
+    } else if (typeof record.description === "string" && record.description.trim()) {
+      raw = record.description.trim();
+    }
+  }
+  if (!raw) {
+    return "Failed to rename account";
+  }
+  if (/unique constraint failed|already exists/i.test(raw)) {
+    return "An account with this name already exists";
+  }
+  return raw;
+}

@@ -475,19 +475,31 @@ fn public_transfer_want_set(
     recipient_component: ComponentAddress,
     resource: ResourceAddress,
 ) -> WantList {
-    WantList(vec![
+    let mut wants = vec![
         // The from-component itself — the fee + withdraw instructions call it, so it must be a
         // declared input (this path uses no auto-fill).
         WantItem::SpecificSubstate {
             substate_id: from_component.to_string(),
             required: true,
         },
-        // The from-vault we pay from — must exist.
+        // The from-vault we withdraw from — must exist.
         WantItem::VaultForResource {
             component_address: from_component.to_string(),
             resource_address: resource.to_string(),
             required: true,
         },
+    ];
+    if resource != TARI_TOKEN {
+        // `pay_fee_from_component` withdraws fees from the sender's `TARI_TOKEN` vault. Optional
+        // so test fixtures without a separate XTR vault still resolve, while any account holding
+        // XTR declares its fee vault in the same fetch round.
+        wants.push(WantItem::VaultForResource {
+            component_address: from_component.to_string(),
+            resource_address: TARI_TOKEN.to_string(),
+            required: false,
+        });
+    }
+    wants.extend([
         // The recipient account component, if it already exists.
         WantItem::SpecificSubstate {
             substate_id: recipient_component.to_string(),
@@ -499,7 +511,8 @@ fn public_transfer_want_set(
             resource_address: resource.to_string(),
             required: false,
         },
-    ])
+    ]);
+    WantList(wants)
 }
 
 /// Round 2: fold a fetched batch into the partial and report whether resolution is complete.
@@ -1038,32 +1051,51 @@ mod tests {
     // --- (a) want derivation ----------------------------------------------------------------------
 
     #[test]
-    fn derives_the_four_item_want_set() {
+    fn derives_the_public_transfer_want_set_with_fee_vault_for_non_xtr() {
         let (_partial, wants) =
             build_public_transfer_unsigned_with_wants(Network::Esmeralda, &intent_resolved()).unwrap();
-        assert_eq!(wants.0.len(), 4, "exactly the 4-item public-transfer want set");
+        assert_eq!(wants.0.len(), 5, "non-XTR public transfer includes sender fee vault want");
 
         // From-component: required specific substate (the fee + withdraw call it).
         assert_eq!(wants.0[0], WantItem::SpecificSubstate {
             substate_id: from_component().to_string(),
             required: true,
         });
-        // From-vault: required, on the from-component, for the resource.
+        // From-vault: required, on the from-component, for the transferred resource.
         assert_eq!(wants.0[1], WantItem::VaultForResource {
             component_address: from_component().to_string(),
             resource_address: resource().to_string(),
             required: true,
         });
+        // Sender XTR fee vault: resolved in the same round for `pay_fee_from_component`.
+        assert_eq!(wants.0[2], WantItem::VaultForResource {
+            component_address: from_component().to_string(),
+            resource_address: TARI_TOKEN.to_string(),
+            required: false,
+        });
         // Recipient component: optional specific substate.
-        assert_eq!(wants.0[2], WantItem::SpecificSubstate {
+        assert_eq!(wants.0[3], WantItem::SpecificSubstate {
             substate_id: recipient_component().to_string(),
             required: false,
         });
         // Recipient vault: optional.
-        assert_eq!(wants.0[3], WantItem::VaultForResource {
+        assert_eq!(wants.0[4], WantItem::VaultForResource {
             component_address: recipient_component().to_string(),
             resource_address: resource().to_string(),
             required: false,
+        });
+    }
+
+    #[test]
+    fn xtr_public_transfer_does_not_duplicate_fee_vault_want() {
+        let mut xtr_intent = intent_resolved();
+        xtr_intent.resource_address = ResourceAddressStr::from_internal(&TARI_TOKEN);
+        let (_partial, wants) = build_public_transfer_unsigned_with_wants(Network::Esmeralda, &xtr_intent).unwrap();
+        assert_eq!(wants.0.len(), 4, "XTR public transfer needs only one sender vault want");
+        assert_eq!(wants.0[1], WantItem::VaultForResource {
+            component_address: from_component().to_string(),
+            resource_address: TARI_TOKEN.to_string(),
+            required: true,
         });
     }
 
@@ -1087,23 +1119,27 @@ mod tests {
     fn happy_resolve_folds_inputs_and_resolves() {
         let (partial, wants) =
             build_public_transfer_unsigned_with_wants(Network::Esmeralda, &intent_resolved()).unwrap();
-        assert_eq!(wants.0.len(), 4);
+        assert_eq!(wants.0.len(), 5);
 
         // Round 1: the host fetched the seeds (from-component + recipient-component). The
         // from-component carries one vault; the recipient component is absent (omitted from the
-        // batch). After this pass: recipient-component want satisfied-as-absent (optional);
-        // recipient-vault want satisfied-as-absent (its component is absent); from-vault want still
-        // needs the vault fetched.
+        // batch). After this pass: recipient-component and recipient-vault wants are
+        // satisfied-as-absent; the sender's resource and fee vault wants both wait on the vault fetch.
         let round1 = vec![fetched(
             SubstateId::Component(from_component()),
             component_substate_json(&[from_vault_id()]),
         )];
         let (partial, next_wants) = unwrap_need_more(apply_fetched_substates(partial, &round1).unwrap());
-        assert_eq!(next_wants.0.len(), 1, "only the from-vault want remains");
+        assert_eq!(next_wants.0.len(), 2, "sender resource and fee vault wants wait on vault fetch");
         assert_eq!(next_wants.0[0], WantItem::VaultForResource {
             component_address: from_component().to_string(),
             resource_address: resource().to_string(),
             required: true,
+        });
+        assert_eq!(next_wants.0[1], WantItem::VaultForResource {
+            component_address: from_component().to_string(),
+            resource_address: TARI_TOKEN.to_string(),
+            required: false,
         });
 
         // Round 2: the host fetches the from-vault. It holds the resource → the want resolves.
@@ -1144,6 +1180,55 @@ mod tests {
                 .inputs()
                 .iter()
                 .any(|i| *i.substate_id() == SubstateId::Resource(resource()))
+        );
+    }
+
+    #[test]
+    fn non_xtr_public_transfer_resolves_sender_fee_vault() {
+        let fee_vault_id = VaultId::new(ObjectKey::from_array([0xdd; ObjectKey::LENGTH]));
+        let (partial, _wants) =
+            build_public_transfer_unsigned_with_wants(Network::Esmeralda, &intent_resolved()).unwrap();
+
+        let round1 = vec![fetched(
+            SubstateId::Component(from_component()),
+            component_substate_json(&[from_vault_id(), fee_vault_id]),
+        )];
+        let (partial, _next_wants) = unwrap_need_more(apply_fetched_substates(partial, &round1).unwrap());
+
+        let round2 = vec![
+            fetched(SubstateId::Vault(from_vault_id()), vault_substate_json(resource())),
+            fetched(SubstateId::Vault(fee_vault_id), vault_substate_json(TARI_TOKEN)),
+        ];
+        let partial = unwrap_resolved(apply_fetched_substates(partial, &round2).unwrap());
+
+        let resolved = partial.resolved_inputs();
+        assert!(
+            resolved
+                .iter()
+                .any(|r| *r.substate_id() == SubstateId::Vault(fee_vault_id) && r.is_write())
+        );
+        assert!(
+            resolved
+                .iter()
+                .any(|r| *r.substate_id() == SubstateId::Vault(from_vault_id()) && r.is_write())
+        );
+        assert!(
+            resolved
+                .iter()
+                .any(|r| *r.substate_id() == SubstateId::Resource(resource()) && r.is_read())
+        );
+        assert!(
+            !resolved
+                .iter()
+                .any(|r| *r.substate_id() == SubstateId::Resource(TARI_TOKEN))
+        );
+
+        let unsigned = partial.into_unsigned();
+        assert!(
+            unsigned
+                .inputs()
+                .iter()
+                .any(|i| *i.substate_id() == SubstateId::Vault(fee_vault_id))
         );
     }
 

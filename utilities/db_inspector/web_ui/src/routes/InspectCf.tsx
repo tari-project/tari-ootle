@@ -4,12 +4,12 @@
 import { Refresh } from "@mui/icons-material";
 import { Box, Button, Divider, Grid, TextField, Typography } from "@mui/material";
 import { useTheme } from "@mui/material/styles";
-import { DataGrid, GridColDef, GridPaginationModel } from "@mui/x-data-grid";
+import { DataGrid, GridColDef, GridPaginationModel, GridSortModel } from "@mui/x-data-grid";
 import prettyBytes from "pretty-bytes";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link as RouterLink, useParams } from "react-router-dom";
-import { Params } from "../client.ts";
 import { client } from "../store/databases.ts";
+import { buildCfQueryParams, DEFAULT_CF_SORT_MODEL, normalizeCfSortModel } from "./inspectCfHelpers.ts";
 
 type Row = Record<string, string | object>;
 
@@ -48,10 +48,16 @@ function estimateWidth(labelLength: number, data: Row[], getter: (row: Row) => a
   );
 }
 
+const DEFAULT_KEY_COLUMN: GridColDef<Row> = {
+  field: "id",
+  headerName: "Key",
+  sortable: true,
+};
+
 function generateColumns(data: ColumnFamilyData): GridColDef<Row>[] {
   if (data.columns.length === 0) {
     if (data.rows.length === 0) {
-      return [];
+      return [DEFAULT_KEY_COLUMN];
     }
     // Use the depth 1 fields
     return Object.keys(data.rows[0]).map((key) => {
@@ -59,6 +65,7 @@ function generateColumns(data: ColumnFamilyData): GridColDef<Row>[] {
       return {
         field: key,
         headerName: key,
+        sortable: key === "id",
         valueGetter: (_, val) => getter(val),
         // Try roughly estimating the width of the column based on the length of the data
         width: estimateWidth(key.length, data.rows, getter),
@@ -72,6 +79,7 @@ function generateColumns(data: ColumnFamilyData): GridColDef<Row>[] {
     return {
       field: col.field,
       headerName: col.label,
+      sortable: false,
       valueGetter: (_, val) => getter(val),
       // Try roughly estimating the width of the column based on the length of the data
       width: estimateWidth(labelLength, data.rows, getter),
@@ -82,17 +90,23 @@ function generateColumns(data: ColumnFamilyData): GridColDef<Row>[] {
     {
       field: "id",
       headerName: "Key",
+      sortable: true,
     },
     ...cols,
   ];
 }
 
 export default function InspectCf() {
-  const theme = useTheme();
   const { dbName, cfName } = useParams();
+  return <InspectCfContent key={`${dbName ?? ""}:${cfName ?? ""}`} dbName={dbName} cfName={cfName} />;
+}
+
+function InspectCfContent({ dbName, cfName }: { dbName?: string; cfName?: string }) {
+  const theme = useTheme();
   const [data, setData] = useState<ColumnFamilyData | null>(null);
   const [queryString, setQueryString] = useState<string>("");
   const [pagination, setPagination] = useState<PaginationModel>({ page: 0, pageSize: 20 });
+  const [sortModel, setSortModel] = useState<GridSortModel>(DEFAULT_CF_SORT_MODEL);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const requestIdRef = useRef(0);
@@ -113,9 +127,9 @@ export default function InspectCf() {
     setError(null);
     setIsLoading(true);
 
-    const query = { limit: pagination.pageSize, page: pagination.page, query: pagination.query || "", desc: true };
+    const query = buildCfQueryParams(pagination, sortModel);
     client
-      .listCfItems(dbName, cfName, query as Params)
+      .listCfItems(dbName, cfName, query)
       .then((res) => {
         if (!isMountedRef.current || requestId !== requestIdRef.current) {
           return;
@@ -134,13 +148,13 @@ export default function InspectCf() {
         }
         setIsLoading(false);
       });
-  }, [dbName, cfName, pagination]);
+  }, [dbName, cfName, pagination, sortModel]);
 
   useEffect(() => {
     fetchItems();
   }, [fetchItems]);
 
-  const columns = data ? generateColumns(data) : [];
+  const columns = useMemo(() => (data ? generateColumns(data) : [DEFAULT_KEY_COLUMN]), [data]);
   // Following lines are here to prevent `rowCount` from being undefined during the loading
   const rowCountRef = useRef(data?.total_entries || 0);
 
@@ -255,7 +269,17 @@ export default function InspectCf() {
           paginationModel={{ page: pagination.page, pageSize: pagination.pageSize }}
           paginationMode="server"
           onPaginationModelChange={(p) => setPagination((prev) => ({ ...prev, ...p }))}
-          sortingOrder={["desc", "asc", null]}
+          sortingMode="server"
+          sortModel={sortModel}
+          onSortModelChange={(model) => {
+            const next = normalizeCfSortModel(model);
+            if (next[0].sort === sortModel[0]?.sort) {
+              return;
+            }
+            setSortModel(next);
+            setPagination((prev) => ({ ...prev, page: 0 }));
+          }}
+          sortingOrder={["desc", "asc"]}
           checkboxSelection
         />
       </Grid>

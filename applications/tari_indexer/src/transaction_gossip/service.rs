@@ -126,9 +126,6 @@ async fn run_batch_loop<T, H>(rx_gossip: &mut mpsc::Receiver<T>, shutdown: &mut 
 where H: GossipBatchHandler<Message = T> {
     let mut flush_interval = time::interval(FLUSH_INTERVAL);
     flush_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-    // The first tick of an interval resolves immediately. Taking it here means the first
-    // buffered transaction gets a full flush window rather than being written on its own.
-    flush_interval.tick().await;
 
     loop {
         let has_pending = handler.pending_len() > 0;
@@ -175,20 +172,6 @@ where
     }
 
     async fn handle_message(&mut self, msg: GossipMessage) {
-        self.process_message(msg).await;
-    }
-
-    async fn flush(&mut self) {
-        self.flush_pending().await;
-    }
-}
-
-impl<TStore, TValidator> GossipBatchProcessor<TStore, TValidator>
-where
-    TStore: IndexerStore + Clone,
-    TValidator: Validator<Transaction, Context = Epoch, Error = TransactionValidationError> + Send + Sync + 'static,
-{
-    async fn process_message(&mut self, msg: GossipMessage) {
         let validation = GossipValidation::new(msg.validation_key());
         #[cfg(feature = "metrics")]
         self.metrics.on_message_received();
@@ -235,7 +218,7 @@ where
 
     /// Writes the buffered transactions in a single store write transaction. Duplicates — a
     /// transaction already submitted here, or one gossiped to us twice — are ignored by the store.
-    async fn flush_pending(&mut self) {
+    async fn flush(&mut self) {
         if self.pending.is_empty() {
             return;
         }
@@ -277,7 +260,13 @@ where
             },
         }
     }
+}
 
+impl<TStore, TValidator> GossipBatchProcessor<TStore, TValidator>
+where
+    TStore: IndexerStore + Clone,
+    TValidator: Validator<Transaction, Context = Epoch, Error = TransactionValidationError> + Send + Sync + 'static,
+{
     /// The furthest out a retention key can honestly sit: the last epoch a transaction admitted now
     /// could still be sequenced in.
     fn retention_ceiling(&self) -> Epoch {

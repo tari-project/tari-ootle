@@ -204,9 +204,12 @@ export default function Diagnostics() {
   const [notice, setNotice] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
   const requestIdRef = useRef(0);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       requestIdRef.current += 1;
     };
   }, []);
@@ -308,17 +311,23 @@ export default function Diagnostics() {
     setIsLoadingMore(false);
     clearDiagnosticEvents(filter)
       .then((response) => {
-        setNotice(`Cleared ${response.deleted} event${response.deleted === 1 ? "" : "s"}.`);
-        if (requestIdRef.current === clearRequestId) {
-          return load();
+        if (requestIdRef.current !== clearRequestId) {
+          return;
         }
+        setNotice(`Cleared ${response.deleted} event${response.deleted === 1 ? "" : "s"}.`);
+        return load();
       })
       .catch((reason) => {
+        if (requestIdRef.current !== clearRequestId) {
+          return;
+        }
         console.error(reason);
         setError("Failed to clear diagnostic events. Check the console for details.");
       })
       .finally(() => {
-        setIsClearing(false);
+        if (isMountedRef.current) {
+          setIsClearing(false);
+        }
       });
   };
 
@@ -367,7 +376,7 @@ export default function Diagnostics() {
                   <ToggleButton key={level} value={level} sx={{ gap: 0.75, px: 2 }}>
                     {LEVELS[level].icon(16)}
                     {LEVELS[level].label}
-                    {level === "info" ? "" : "+"}
+                    {level === "error" ? "" : "+"}
                   </ToggleButton>
                 ))}
               </ToggleButtonGroup>

@@ -418,10 +418,10 @@ impl<TStateStore: StateStore> StateSyncTask<TStateStore> {
     ///
     /// The commit event is published from inside the committing transaction, so a pass may run
     /// before the transitions it announces are visible; the next commit's pass picks them up, and
-    /// the pacemaker commits on a timer so that pass is never far off. An epoch change forces a
-    /// marker for every shard whether or not it moved: the marker re-establishes this node's
-    /// warrant at the new epoch, which is what ends the stream promptly for a shard this node no
-    /// longer stores, and tells the caller the epoch it is now level as of.
+    /// the pacemaker commits on a timer so that pass is never far off. An epoch change either ends
+    /// the stream immediately as unavailable when this node is no longer registered, or forces a
+    /// marker for every shard whether or not it moved so the caller learns the new epoch and this
+    /// node's warrant is re-established against it.
     async fn follow_tip(
         &mut self,
         cursors: &mut [ShardCursor],
@@ -444,6 +444,8 @@ impl<TStateStore: StateStore> StateSyncTask<TStateStore> {
                     epoch,
                     registered_shard_group,
                 }) => {
+                    // Unbounded production streams always hold a `TipAuthority`; `None` occurs only in
+                    // authority-less follow tests.
                     if registered_shard_group.is_none() && self.tip_authority.is_some() {
                         self.send(Err(RpcStatus::unavailable(CONSENSUS_NOT_RUNNING))).await?;
                         return Err(());
@@ -671,6 +673,7 @@ impl<TStateStore: StateStore> StateSyncTask<TStateStore> {
     async fn authorise_tip(&mut self, shard: Shard, observed_epoch: Option<Epoch>) -> Result<Epoch, RpcStatus> {
         let consensus_epoch = self.consensus.current_epoch();
         let Some(mut authority) = self.tip_authority.as_ref() else {
+            // Bounded streams pass `None`; authority-less follow tests pass `Some(epoch)`.
             return Ok(consensus_epoch.max(observed_epoch.unwrap_or_else(Epoch::zero)));
         };
 
@@ -1763,6 +1766,7 @@ mod tests {
     #[tokio::test]
     async fn a_followed_stream_ends_as_unavailable_when_the_node_rotates_out_at_epoch_change() {
         let (store, _dir) = store_with_history(1);
+        let reads = store.reads.clone();
         let pool = Arc::new(Semaphore::new(1));
         let (events, mut rx) = broadcast::channel(16);
         let (sender, mut receiver) = mpsc::channel(1);
@@ -1773,6 +1777,11 @@ mod tests {
         let handle = tokio::spawn(async move { task.follow_tip(&mut cursors, &mut rx).await });
         until_available(&pool, "a followed stream at the tip kept its permit").await;
 
+        // Hold the sole transfer permit so a fallback to `acquire_transfer` / `follow_shard` would block,
+        // proving termination happens directly at the `EpochChanged` guard with zero store reads.
+        let held_permit = pool.clone().try_acquire_owned().unwrap();
+        let reads_before = reads.load(Ordering::SeqCst);
+
         events
             .send(HotstuffEvent::EpochChanged {
                 epoch: Epoch(2),
@@ -1782,12 +1791,51 @@ mod tests {
 
         let status = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
             .await
-            .expect("a followed stream did not terminate after rotating out")
+            .expect("a followed stream did not terminate immediately after rotating out")
             .expect("stream closed without status")
             .unwrap_err();
         assert!(status.is_unavailable(), "{status}");
         assert_eq!(status.details(), CONSENSUS_NOT_RUNNING);
         assert!(handle.await.unwrap().is_err());
+        assert_eq!(reads.load(Ordering::SeqCst), reads_before);
+        drop(held_permit);
         assert_eq!(pool.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_followed_stream_stamps_the_forced_marker_with_the_observed_epoch() {
+        let (store, _dir) = store_with_history(1);
+        let pool = Arc::new(Semaphore::new(1));
+        let (events, _) = broadcast::channel(16);
+        let (sender, mut receiver) = mpsc::channel(1);
+        let _task = tokio::spawn(transfer_task(store, sender, &events, transfer_from(&pool), true).run());
+
+        loop {
+            let response = receiver.recv().await.unwrap().unwrap();
+            if let Some(rpc::sync_state_response::Response::Complete(complete)) = response.response {
+                assert_eq!(complete.epoch, Some(Epoch(0).into()));
+                break;
+            }
+        }
+        until_available(&pool, "a followed stream at the tip kept its permit").await;
+
+        events
+            .send(HotstuffEvent::EpochChanged {
+                epoch: Epoch(2),
+                registered_shard_group: Some(ShardGroup::new(1, 32)),
+            })
+            .unwrap();
+
+        let response = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("a followed stream did not answer an epoch change")
+            .unwrap()
+            .unwrap();
+        match response.response {
+            Some(rpc::sync_state_response::Response::Complete(complete)) => {
+                assert_eq!(complete.epoch, Some(Epoch(2).into()));
+            },
+            other => panic!("expected SyncComplete marker, got {other:?}"),
+        }
     }
 }

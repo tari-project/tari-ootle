@@ -37,11 +37,19 @@ impl SubConfigPath for P2pConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub enum ReachabilityMode {
     #[default]
     Auto,
     Private,
+}
+
+impl<'de> serde::Deserialize<'de> for ReachabilityMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: serde::Deserializer<'de> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
 }
 
 impl From<ReachabilityMode> for tari_networking::ReachabilityMode {
@@ -114,5 +122,51 @@ impl Default for RpcConfig {
             max_simultaneous_sessions: 1000,
             max_sessions_per_client: 100,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reachability_mode_deserializes_case_insensitively_from_toml_and_config() {
+        for (raw, expected) in [
+            ("auto", ReachabilityMode::Auto),
+            ("Auto", ReachabilityMode::Auto),
+            ("AUTO", ReachabilityMode::Auto),
+            ("private", ReachabilityMode::Private),
+            ("Private", ReachabilityMode::Private),
+            ("PRIVATE", ReachabilityMode::Private),
+        ] {
+            let toml_str = format!(
+                "enable_mdns = true\n\
+                 enable_rendezvous = false\n\
+                 listener_port = 0\n\
+                 reachability_mode = \"{raw}\"\n\
+                 enable_relay = false\n"
+            );
+            let parsed: P2pConfig = toml::from_str(&toml_str).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(parsed.reachability_mode, expected, "toml {raw}");
+
+            let cfg = config::Config::builder()
+                .add_source(config::File::from_str(&toml_str, config::FileFormat::Toml))
+                .build()
+                .unwrap();
+            let from_cfg: P2pConfig = cfg.try_deserialize().unwrap_or_else(|e| panic!("config {raw}: {e}"));
+            assert_eq!(from_cfg.reachability_mode, expected, "config {raw}");
+        }
+
+        let invalid = "enable_mdns = true\n\
+                       enable_rendezvous = false\n\
+                       listener_port = 0\n\
+                       reachability_mode = \"public\"\n\
+                       enable_relay = false\n";
+        assert!(toml::from_str::<P2pConfig>(invalid).is_err());
+        assert_eq!(serde_json::to_string(&ReachabilityMode::Auto).unwrap(), "\"Auto\"");
+        assert_eq!(
+            serde_json::to_string(&ReachabilityMode::Private).unwrap(),
+            "\"Private\""
+        );
     }
 }

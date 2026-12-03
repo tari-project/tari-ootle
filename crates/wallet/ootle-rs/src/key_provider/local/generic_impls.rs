@@ -94,6 +94,19 @@ impl<C: OutputMaskProvider + Send + Sync> StealthOutputStatementFactory for Loca
         specs: Vec<Output>,
         revealed_output: Option<RevealedOutput>,
     ) -> StealthResult<(StealthOutputsStatement, RistrettoSecretKey)> {
+        let expected_network = self.address.network();
+        for spec in &specs {
+            if spec.destination.network() != expected_network {
+                return Err(StealthProviderError::InvalidDestinationAddress {
+                    details: format!(
+                        "Destination address network {} does not match provider network {}",
+                        spec.destination.network(),
+                        expected_network
+                    ),
+                });
+            }
+        }
+
         let mut outputs = Vec::with_capacity(specs.len());
         let mut witnesses = Vec::with_capacity(specs.len());
         let mut agg_output_mask = RistrettoSecretKey::default();
@@ -656,6 +669,41 @@ mod tests {
         assert!(
             auth.signature()
                 .verify_message(TransactionSignature::create_message(context, unsigned.body()))
+        );
+    }
+
+    /// Outputs targeting an address on a different network must be rejected before deriving stealth keys or tags.
+    #[tokio::test]
+    async fn stealth_output_to_wrong_network_is_rejected() {
+        let localnet = PrivateKeyProvider::random(Network::LocalNet);
+        let mainnet = PrivateKeyProvider::random(Network::MainNet);
+        let wrong_network_output = Output::new(
+            mainnet.address().clone(),
+            resource(),
+            NonZeroU64::new(VALUE).expect("test value is non-zero"),
+        );
+
+        let err = localnet
+            .generate_outputs_statement(vec![wrong_network_output.clone()], None)
+            .await
+            .expect_err("wrong-network destination must be rejected");
+        assert!(
+            matches!(err, StealthProviderError::InvalidDestinationAddress { .. }),
+            "expected InvalidDestinationAddress, got {err:?}"
+        );
+
+        let err = localnet
+            .create_transfer_statement(ResolvedStealthTransferSpec {
+                inputs: vec![],
+                revealed_input_amount: Amount::from(VALUE),
+                outputs: vec![wrong_network_output],
+                revealed_output: None,
+            })
+            .await
+            .expect_err("transfer with wrong-network destination must be rejected");
+        assert!(
+            matches!(err, StealthProviderError::InvalidDestinationAddress { .. }),
+            "expected InvalidDestinationAddress, got {err:?}"
         );
     }
 }

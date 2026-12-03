@@ -147,6 +147,18 @@ impl<'a, P: WalletProvider<Wallet = OotleWallet>> ClaimBurn<'a, P> {
         let network = provider.network();
         let wallet = provider.wallet();
         let claimant = provider.default_signer_address().clone();
+        // The claimed-funds output is an ordinary stealth output to the recipient (the claimant by default).
+        let recipient = recipient.unwrap_or_else(|| claimant.clone());
+        if recipient.network() != network {
+            return Err(StealthProviderError::InvalidDestinationAddress {
+                details: format!(
+                    "Recipient address network {} does not match provider network {}",
+                    recipient.network(),
+                    network
+                ),
+            }
+            .into());
+        }
 
         // `R`, the public nonce the L1 UTXO was burnt with.
         let sender_offset_public_key: RistrettoPublicKey = claim_proof
@@ -201,8 +213,6 @@ impl<'a, P: WalletProvider<Wallet = OotleWallet>> ClaimBurn<'a, P> {
         )?;
         let final_amount = NonZeroU64::new(final_amount).expect("final_amount checked to be positive above");
 
-        // The claimed-funds output is an ordinary stealth output to the recipient (the claimant by default).
-        let recipient = recipient.unwrap_or_else(|| claimant.clone());
         let memo = memo.unwrap_or_else(|| Memo::new_message(DEFAULT_CLAIM_MEMO).expect("valid memo"));
         let output = Output::new(recipient, TARI_TOKEN, final_amount).with_memo(memo);
         let transfer = wallet

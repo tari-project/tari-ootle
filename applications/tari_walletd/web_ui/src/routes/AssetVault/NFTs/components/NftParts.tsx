@@ -112,7 +112,7 @@ function NftCard({ nft, selected, selectDisabled, onToggleSelect }: NftItemProps
           <Divider />
           {isPlainRecord(data) ? <NftData data={data} /> : null}
 
-          <SendNft nftId={nft.nft_id} resourceAddress={nft.resource_address} />
+          {!nft.is_burnt && <SendNft nftId={nft.nft_id} resourceAddress={nft.resource_address} />}
         </CardContent>
       </Card>
     </Grid>
@@ -189,7 +189,7 @@ function NftRow({ nft, selected, selectDisabled, onToggleSelect }: NftItemProps)
         />
       </DataTableCell>
       <DataTableCell>
-        <SendNft nftId={nft.nft_id} resourceAddress={nft.resource_address} />
+        {!nft.is_burnt && <SendNft nftId={nft.nft_id} resourceAddress={nft.resource_address} />}
       </DataTableCell>
     </TableRow>
   );

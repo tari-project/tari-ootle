@@ -2159,3 +2159,68 @@ fn publish_template_in_fee_main_is_rejected() {
     .expect("publish_template! in fee_main() must be rejected");
     assert!(err.to_string().contains("not permitted in fee_main()"), "{err}");
 }
+
+#[test]
+fn use_import_rejects_non_template_address_prefixes() {
+    for prefix in ["component", "resource", "vault", "foo"] {
+        let manifest = format!("use {prefix}_{LIST_TEMPLATE} as T; fn main() {{}}");
+        let err = parse_manifest(&manifest, HashMap::new(), Default::default(), Default::default())
+            .err()
+            .unwrap_or_else(|| panic!("expected prefix {prefix}_ to be rejected"));
+        assert!(err.to_string().contains("Invalid template address"), "{prefix}: {err}");
+    }
+
+    let valid = format!("use template_{LIST_TEMPLATE} as T; fn main() {{}}");
+    parse_manifest(&valid, HashMap::new(), Default::default(), Default::default()).unwrap();
+}
+
+#[test]
+fn amount_macro_rejects_integer_suffixes() {
+    for expr in ["amount!(256u8)", "amount!(100i8)", "amount!(100foo)"] {
+        let manifest = format!(
+            "use template_{LIST_TEMPLATE} as T; fn main() {{ T::create({expr}); }}"
+        );
+        let err = parse_manifest(&manifest, HashMap::new(), Default::default(), Default::default())
+            .err()
+            .unwrap_or_else(|| panic!("expected {expr} to be rejected"));
+        assert!(err.to_string().contains("Unexpected integer suffix"), "{expr}: {err}");
+    }
+
+    let valid = format!("use template_{LIST_TEMPLATE} as T; fn main() {{ T::create(amount!(100)); }}");
+    parse_manifest(&valid, HashMap::new(), Default::default(), Default::default()).unwrap();
+}
+
+#[test]
+fn calls_reject_leading_colon_and_generic_arguments() {
+    let globals = HashMap::from([(
+        "acc".to_string(),
+        "component_0000000000000000000000000000000000000000000000000000000000000000"
+            .parse()
+            .unwrap(),
+    )]);
+    for call in [
+        "::acc.deposit(amount!(1));",
+        "acc::<u32>.deposit(amount!(1));",
+        "acc.deposit::<u32>(amount!(1));",
+        "let x = acc.deposit::<u32>(amount!(1));",
+    ] {
+        let manifest = format!("fn main() {{ let acc = var!(\"acc\"); {call} }}");
+        let err = parse_manifest(&manifest, globals.clone(), Default::default(), Default::default())
+            .err()
+            .unwrap_or_else(|| panic!("expected {call} to be rejected"));
+        assert!(err.to_string().contains("Invalid method call"), "{call}: {err}");
+    }
+
+    for call in [
+        "T::<u8>::create();",
+        "T::create::<u8>();",
+        "let x = T::<u8>::create();",
+        "let x = T::create::<u8>();",
+    ] {
+        let manifest = format!("use template_{LIST_TEMPLATE} as T; fn main() {{ {call} }}");
+        let err = parse_manifest(&manifest, HashMap::new(), Default::default(), Default::default())
+            .err()
+            .unwrap_or_else(|| panic!("expected {call} to be rejected"));
+        assert!(err.to_string().contains("Invalid function call"), "{call}: {err}");
+    }
+}

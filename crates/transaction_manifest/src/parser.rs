@@ -306,7 +306,7 @@ impl ManifestParser {
                                 "a local function call has no value to bind",
                             ));
                         };
-                        if iter.next().is_some() {
+                        if iter.next().is_some() || !first.arguments.is_empty() || !second.arguments.is_empty() {
                             return Err(syn::Error::new_spanned(
                                 path,
                                 "Invalid function call, expected `Template::function(..)`",
@@ -324,8 +324,15 @@ impl ManifestParser {
                 }
             },
             Expr::MethodCall(ExprMethodCall {
-                receiver, method, args, ..
+                receiver,
+                method,
+                turbofish,
+                args,
+                ..
             }) => {
+                if let Some(turbofish) = turbofish {
+                    return Err(syn::Error::new_spanned(turbofish, "Invalid method call"));
+                }
                 let receiver = extract_single_var_name(&receiver)?;
                 ManifestIntent::InvokeComponent(InvokeIntent {
                     output_variable: Some(output_binding),
@@ -383,7 +390,7 @@ impl ManifestParser {
                             .ok_or_else(|| syn::Error::new_spanned(path, "Invalid function call, empty path"))?;
 
                         if let Some(second) = iter.next() {
-                            if iter.next().is_some() {
+                            if iter.next().is_some() || !first.arguments.is_empty() || !second.arguments.is_empty() {
                                 return Err(syn::Error::new_spanned(
                                     path,
                                     "Invalid function call, expected `Template::function(..)` or `local_function()`",
@@ -398,6 +405,12 @@ impl ManifestParser {
                                 arguments: build_arguments(call.args)?,
                             }))
                         } else {
+                            if !first.arguments.is_empty() {
+                                return Err(syn::Error::new_spanned(
+                                    path,
+                                    "Invalid function call, expected `Template::function(..)` or `local_function()`",
+                                ));
+                            }
                             if !call.args.is_empty() {
                                 return Err(syn::Error::new_spanned(
                                     &call.args,
@@ -412,8 +425,15 @@ impl ManifestParser {
                 }
             },
             Expr::MethodCall(ExprMethodCall {
-                receiver, method, args, ..
+                receiver,
+                method,
+                turbofish,
+                args,
+                ..
             }) => {
+                if let Some(turbofish) = turbofish {
+                    return Err(syn::Error::new_spanned(turbofish, "Invalid method call"));
+                }
                 let receiver = extract_single_var_name(&receiver)?;
                 Ok(ManifestIntent::InvokeComponent(InvokeIntent {
                     output_variable: None,
@@ -468,8 +488,8 @@ fn parse_use(input: ParseStream) -> Result<ManifestImport, syn::Error> {
         let alias: Ident = input.parse()?;
         let template_address = ident
             .to_string()
-            .split_once('_')
-            .and_then(|(_, s)| TemplateAddress::from_hex(s).ok())
+            .strip_prefix("template_")
+            .and_then(|s| TemplateAddress::from_hex(s).ok())
             .ok_or_else(|| syn::Error::new_spanned(&ident, "Invalid template address"))?;
         ManifestImport {
             template_address: Some(template_address),
@@ -893,6 +913,12 @@ pub(crate) fn handle_macro_argument(mac: Macro) -> Result<ManifestLiteral, syn::
         "amount" => {
             let lit: syn::LitInt = parse2(mac.tokens)
                 .map_err(|e| syn::Error::new_spanned(name, format!("Expected integer literal in amount!: {}", e)))?;
+            if !lit.suffix().is_empty() {
+                return Err(syn::Error::new_spanned(
+                    &lit,
+                    format!("Unexpected integer suffix `{}` in amount!", lit.suffix()),
+                ));
+            }
             Ok(ManifestLiteral::Special(SpecialLiteral::Amount(lit.base10_parse()?)))
         },
         "hex_bytes" | "public_key" | "bytes" => {
@@ -1026,15 +1052,10 @@ fn parse_create_account_args(tokens: TokenStream) -> Result<CreateAccountArgs, s
 
 fn extract_single_var_name(expr: &Expr) -> Result<Ident, syn::Error> {
     match expr {
-        Expr::Path(ExprPath {
-            path: Path { segments, .. },
-            ..
-        }) => {
-            if segments.len() != 1 {
-                return Err(syn::Error::new_spanned(expr, "Invalid method call"));
-            }
-            Ok(segments[0].ident.clone())
-        },
+        Expr::Path(ExprPath { path, .. }) => path
+            .get_ident()
+            .cloned()
+            .ok_or_else(|| syn::Error::new_spanned(expr, "Invalid method call")),
         _ => Err(syn::Error::new_spanned(expr, "Invalid method call")),
     }
 }

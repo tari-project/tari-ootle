@@ -208,13 +208,20 @@ impl ProcessManager {
                 // We need to process these now so that we can automatically mine once the transactions are submitted
                 let mut transaction_ids = vec![];
                 loop {
-                    let transactions = layer_one_transaction_service.process_any().await?;
+                    let batch = layer_one_transaction_service.process_any().await?;
                     transaction_ids.extend(
-                        transactions
+                        batch
+                            .processed
                             .iter()
                             .filter(|(transaction, _)| transaction.payload_type.is_validator_registration())
                             .map(|(_, tx_id)| *tx_id),
                     );
+                    if let Some((path, err)) = batch.failed.into_iter().next() {
+                        return Err(err.context(format!(
+                            "Failed to process validator registration file {}",
+                            path.display()
+                        )));
+                    }
 
                     info!(
                         "🟢 {}/{} validator node registration submitted",
@@ -385,12 +392,12 @@ impl ProcessManager {
         };
 
         // Check for layer one transactions
-        let processed = layer_one_transaction_service.process_any().await?;
-        if processed.is_empty() {
+        let batch = layer_one_transaction_service.process_any().await?;
+        if batch.processed.is_empty() {
             debug!("🫙 No layer one transactions to process");
             return Ok(());
         }
-        for (transaction, tx_id) in processed {
+        for (transaction, tx_id) in batch.processed {
             info!(
                 "🟢 {} transaction submitted by watcher (id: {})",
                 transaction.payload_type, tx_id

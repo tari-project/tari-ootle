@@ -84,42 +84,7 @@ pub async fn submit_transaction(
         .transaction_manager()
         .submit_transaction(transaction)
         .await
-        .map_err(|e| match e {
-            TransactionManagerError::NetworkClientError(net_err) => match *net_err {
-                NetworkClientError::AllValidatorsFailed {
-                    last_error: Some(last_err),
-                    committee_size,
-                } => match last_err.status() {
-                    Some(status) => match status.as_status_code() {
-                        RpcStatusCode::BadRequest => {
-                            ErrorResponse::bad_request(format!("Bad request: {}", status.details()))
-                        },
-                        RpcStatusCode::NotFound => ErrorResponse::not_found(format!("Not found: {}", status.details())),
-                        _ => ErrorResponse::general_error(format!(
-                            "Rpc error: ({} members) {}",
-                            committee_size,
-                            status.details()
-                        )),
-                    },
-                    None => {
-                        ErrorResponse::general_error(format!("Rpc error: ({} members) {}", committee_size, last_err))
-                    },
-                },
-                e @ NetworkClientError::AllValidatorsFailed { .. } => {
-                    ErrorResponse::service_unavailable(format!("All validators failed: {}", e))
-                },
-                e @ NetworkClientError::NoCommitteeMembers |
-                e @ NetworkClientError::NoCommitteeForShardGroup { .. } => {
-                    ErrorResponse::service_unavailable(e.to_string())
-                },
-                e => ErrorResponse::anyhow(e),
-            },
-            TransactionManagerError::InvalidTransaction {
-                transaction_id,
-                details,
-            } => ErrorResponse::bad_request(format!("Transaction {} is invalid: {}", transaction_id, details)),
-            e => ErrorResponse::anyhow(e),
-        })?;
+        .map_err(submit_transaction_error)?;
 
     info!(target: LOG_TARGET, "✅ Transaction submitted: {}", transaction_id);
 
@@ -146,6 +111,11 @@ pub const DRY_RUN_MAX_COST: f64 =
     responses(
         (status = 200, description = "Dry-run transaction processed successfully", body = SubmitTransactionDryRunResponse),
         (status = BAD_REQUEST, description = "Invalid transaction or request parameters", body = ErrorResponse),
+        (
+            status = SERVICE_UNAVAILABLE,
+            description = "An input shard group has no committee, or its committee could not agree on an input",
+            body = ErrorResponse
+        ),
         (status = INTERNAL_SERVER_ERROR, description = "Failed to process dry-run transaction due to an internal error", body = ErrorResponse),
         (status = TOO_MANY_REQUESTS, description = "Every dry-run execution slot is busy, or the caller's dry-run budget is spent; retry shortly", body = ErrorResponse),
     )
@@ -293,7 +263,7 @@ pub async fn get_transaction(
         (status = 404, description = "Transaction result not found", body = ErrorResponse),
         (
             status = SERVICE_UNAVAILABLE,
-            description = "A proof was requested and no committee answers for the receipt's shard group",
+            description = "No committee answers for the transaction or receipt shard group, or all validators failed",
             body = ErrorResponse
         ),
         (status = INTERNAL_SERVER_ERROR, description = "Failed to fetch transaction result", body = ErrorResponse),
@@ -312,7 +282,7 @@ pub async fn get_transaction_result(
         .get_transaction_result(transaction_id)
         .await
         .optional()
-        .map_err(ErrorResponse::anyhow)?
+        .map_err(get_transaction_result_error)?
         .ok_or_else(|| ErrorResponse::not_found(format!("Transaction {transaction_id} not found")))?;
 
     let receipt = match &result {
@@ -416,4 +386,135 @@ pub async fn query_transaction_events(
         .collect();
     let next_before_id = page.next_cursor.and_then(|id| u64::try_from(id).ok());
     Ok(Json(QueryTransactionEventsResponse { events, next_before_id }))
+}
+
+fn submit_transaction_error(err: TransactionManagerError) -> ErrorResponse {
+    match err {
+        TransactionManagerError::NetworkClientError(net_err) => match *net_err {
+            NetworkClientError::AllValidatorsFailed {
+                committee_size,
+                last_error,
+            } => match last_error.as_ref().and_then(|err| err.status()) {
+                Some(status) if status.as_status_code() == RpcStatusCode::BadRequest => {
+                    ErrorResponse::bad_request(format!("Bad request: {}", status.details()))
+                },
+                Some(status) if status.as_status_code() == RpcStatusCode::NotFound => {
+                    ErrorResponse::not_found(format!("Not found: {}", status.details()))
+                },
+                _ => ErrorResponse::service_unavailable(
+                    NetworkClientError::AllValidatorsFailed {
+                        committee_size,
+                        last_error,
+                    }
+                    .to_string(),
+                ),
+            },
+            e @ NetworkClientError::NoCommitteeMembers |
+            e @ NetworkClientError::NoCommitteeForShardGroup { .. } => {
+                ErrorResponse::service_unavailable(e.to_string())
+            },
+            e => ErrorResponse::anyhow(e),
+        },
+        TransactionManagerError::InvalidTransaction {
+            transaction_id,
+            details,
+        } => ErrorResponse::bad_request(format!("Transaction {transaction_id} is invalid: {details}")),
+        e => ErrorResponse::anyhow(e),
+    }
+}
+
+fn get_transaction_result_error(err: TransactionManagerError) -> ErrorResponse {
+    match err {
+        TransactionManagerError::NetworkClientError(net_err) => match *net_err {
+            e @ NetworkClientError::AllValidatorsFailed { .. } |
+            e @ NetworkClientError::NoCommitteeMembers |
+            e @ NetworkClientError::NoCommitteeForShardGroup { .. } => {
+                ErrorResponse::service_unavailable(e.to_string())
+            },
+            e => ErrorResponse::anyhow(e),
+        },
+        e => ErrorResponse::anyhow(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+    use tari_ootle_common_types::{Epoch, ShardGroup};
+    use tari_rpc_framework::RpcStatus;
+    use tari_validator_node_rpc::ValidatorNodeRpcClientError;
+
+    use super::*;
+
+    #[test]
+    fn submit_transaction_maps_validator_unavailability_to_503_and_preserves_4xx() {
+        let unavailable = submit_transaction_error(
+            NetworkClientError::AllValidatorsFailed {
+                committee_size: 4,
+                last_error: Some(ValidatorNodeRpcClientError::RpcStatusError(RpcStatus::unavailable(
+                    "consensus not running",
+                ))),
+            }
+            .into(),
+        );
+        assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let timeout = submit_transaction_error(
+            NetworkClientError::AllValidatorsFailed {
+                committee_size: 4,
+                last_error: Some(ValidatorNodeRpcClientError::ResponseTimeout {
+                    timeout: Duration::from_secs(5),
+                }),
+            }
+            .into(),
+        );
+        assert_eq!(timeout.status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let bad_req = submit_transaction_error(
+            NetworkClientError::AllValidatorsFailed {
+                committee_size: 4,
+                last_error: Some(ValidatorNodeRpcClientError::RpcStatusError(RpcStatus::bad_request(
+                    "invalid inputs",
+                ))),
+            }
+            .into(),
+        );
+        assert_eq!(bad_req.status, StatusCode::BAD_REQUEST);
+
+        let not_found = submit_transaction_error(
+            NetworkClientError::AllValidatorsFailed {
+                committee_size: 4,
+                last_error: Some(ValidatorNodeRpcClientError::RpcStatusError(RpcStatus::not_found(
+                    "missing substate",
+                ))),
+            }
+            .into(),
+        );
+        assert_eq!(not_found.status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn get_transaction_result_maps_committee_and_validator_unavailability_to_503() {
+        for net_err in [
+            NetworkClientError::AllValidatorsFailed {
+                committee_size: 4,
+                last_error: Some(ValidatorNodeRpcClientError::ResponseTimeout {
+                    timeout: Duration::from_secs(5),
+                }),
+            },
+            NetworkClientError::NoCommitteeMembers,
+            NetworkClientError::NoCommitteeForShardGroup {
+                epoch: Epoch(3),
+                shard_group: ShardGroup::new(1u32, 128u32),
+            },
+        ] {
+            let resp = get_transaction_result_error(net_err.into());
+            assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE, "{}", resp.error);
+        }
+
+        let internal = get_transaction_result_error(TransactionManagerError::UnexpectedError(anyhow::anyhow!("boom")));
+        assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }

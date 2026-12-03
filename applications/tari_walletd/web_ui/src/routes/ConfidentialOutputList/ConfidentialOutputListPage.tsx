@@ -12,8 +12,10 @@ import ConfidentialOutputList from "@routes/ConfidentialOutputList/ConfidentialO
 import useAccountStore, { setAccount, setOotleAddress } from "@store/accountStore";
 import { getDefaultAccountFetchState } from "@utils/accountFallback";
 import { useEffect } from "react";
+import { useParams } from "react-router-dom";
 
 function ConfidentialOutputListPage() {
+  const { resource_address } = useParams();
   const account = useAccountStore((state) => state.account);
   const { data: defaultAccount, isLoading, isError, error } = useAccountsGetDefault(!account);
   const { showLoading, showError } = getDefaultAccountFetchState({
@@ -37,7 +39,10 @@ function ConfidentialOutputListPage() {
     >
       {account ? (
         <>
-          <PageHeader title="Confidential Outputs" balanceComponent={<ConfidentialBalanceDisplay />} />
+          <PageHeader
+            title="Confidential Outputs"
+            balanceComponent={<ConfidentialBalanceDisplay resourceAddress={resource_address} />}
+          />
 
           <Grid size={12}>
             <StyledPaper>

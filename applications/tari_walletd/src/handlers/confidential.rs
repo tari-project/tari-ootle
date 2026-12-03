@@ -82,16 +82,25 @@ pub async fn handle_create_transfer_proof(
     let vault = sdk
         .accounts_api()
         .get_vault_by_resource(account.component_address(), &req.resource_address)?;
+    let amount_to_transfer = req.confidential_amount.checked_add(req.reveal_amount).ok_or_else(|| {
+        invalid_params(
+            "confidential_amount",
+            Some(format!(
+                "Transfer amount overflowed: confidential_amount = {}, reveal_amount = {}",
+                req.confidential_amount, req.reveal_amount
+            )),
+        )
+    })?;
+    if amount_to_transfer.is_zero() {
+        return Err(invalid_params(
+            "confidential_amount",
+            Some("Transfer amount (confidential_amount + reveal_amount) must be greater than zero"),
+        ));
+    }
+
     let lock = sdk
         .locks_api()
         .create_owned_lock_with_timeout(Duration::from_secs(5 * 60), auth.lock_owner())?;
-
-    let amount_to_transfer = req.confidential_amount.checked_add(req.reveal_amount).ok_or_else(|| {
-        invalid_request(format!(
-            "Amount to send must be greater than or equal to the amount to reveal. Amount = {}, Revealed = {}",
-            req.confidential_amount, req.reveal_amount
-        ))
-    })?;
     // Lock inputs we're going to spend
     let (inputs, total_input_value) =
         sdk.confidential_outputs_api()
@@ -461,7 +470,7 @@ pub async fn handle_view_vault_balance(
 mod tests {
     use tari_engine_types::resource::Resource;
     use tari_ootle_address::{Network, OotleAddress};
-    use tari_ootle_common_types::{Epoch, optional::IsNotFoundError};
+    use tari_ootle_common_types::{Epoch, SubstateVersion, optional::IsNotFoundError};
     use tari_ootle_transaction::UnsignedTransaction;
     use tari_ootle_wallet_sdk::{
         crypto::memo::Memo,
@@ -470,10 +479,12 @@ mod tests {
     };
     use tari_ootle_walletd_client::types::TransactionRequestCreateRequest;
     use tari_template_lib_types::{
+        ComponentAddress,
         Metadata,
         ResourceAddress,
         ResourceType,
         SubstateOwnerRule,
+        VaultId,
         access_rules::ResourceAccessRules,
     };
 
@@ -603,5 +614,82 @@ mod tests {
             .unwrap();
         assert_eq!(decrypted.value(), 1_000);
         assert_eq!(decrypted.memo, Some(memo));
+    }
+
+    #[tokio::test]
+    async fn a_zero_amount_transfer_proof_is_rejected_without_leaking_a_lock() {
+        let daemon = TestDaemon::start().await;
+        let sdk = daemon.context.wallet_sdk();
+        let account: ComponentAddress =
+            "component_0000000000000000000000000000000000000000000000000000000000000001"
+                .parse()
+                .unwrap();
+        let vault: VaultId = "vault_0000000000000000000000000000000000000000000000000000000000000001"
+            .parse()
+            .unwrap();
+        let resource_address: ResourceAddress =
+            "resource_0000000000000000000000000000000000000000000000000000000000000001"
+                .parse()
+                .unwrap();
+        let view_key = sdk.key_manager_api().next_key(KeyBranch::ViewOnlyKey).unwrap();
+        let account_key = sdk.key_manager_api().next_key(KeyBranch::Account).unwrap();
+        sdk.accounts_api()
+            .add_account(
+                Some("default"),
+                &account,
+                KeyId::derived(KeyBranch::ViewOnlyKey, 0),
+                KeyId::derived(KeyBranch::Account, 0),
+                Epoch::zero(),
+                true,
+                true,
+            )
+            .unwrap();
+        sdk.resources_api()
+            .upsert_resource(
+                &resource_address,
+                &Resource::new(
+                    ResourceType::Confidential,
+                    SubstateOwnerRule::None,
+                    ResourceAccessRules::new(),
+                    Metadata::new(),
+                    None,
+                    None,
+                    6,
+                    false,
+                ),
+            )
+            .unwrap();
+        sdk.accounts_api()
+            .add_vault(
+                account,
+                vault,
+                SubstateVersion::ZERO,
+                resource_address,
+                ResourceType::Confidential,
+                None,
+                6,
+            )
+            .unwrap();
+
+        let err = handle_create_transfer_proof(
+            &daemon.context,
+            Some(&daemon.session),
+            ProofsGenerateRequest {
+                confidential_amount: Amount::zero(),
+                reveal_amount: Amount::zero(),
+                account: None,
+                resource_address,
+                destination_address: OotleAddress::new(
+                    Network::LocalNet,
+                    view_key.to_public_key().to_byte_type(),
+                    account_key.to_public_key().to_byte_type(),
+                ),
+                output_memo: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("greater than zero"), "{err}");
+        assert!(!lock_exists(&daemon, 1), "rejected request left a wallet lock behind");
     }
 }

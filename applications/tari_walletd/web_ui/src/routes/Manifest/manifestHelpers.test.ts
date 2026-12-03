@@ -2,7 +2,7 @@
 //  SPDX-License-Identifier: BSD-3-Clause
 
 import { describe, expect, it } from "vitest";
-import { formatManifestCode, parseManifestFee } from "./manifestHelpers";
+import { formatManifestCode, interpretDryRunResponse, parseManifestFee } from "./manifestHelpers";
 
 describe("formatManifestCode", () => {
   it("preserves outer indentation after closing a nested block", () => {
@@ -49,5 +49,56 @@ describe("parseManifestFee", () => {
     expect(parseManifestFee("1e5")).toEqual({ kind: "invalid" });
     expect(parseManifestFee("18446744073709551616")).toEqual({ kind: "invalid" });
     expect(parseManifestFee("abc")).toEqual({ kind: "invalid" });
+  });
+});
+
+describe("interpretDryRunResponse", () => {
+  it("returns accepted with formatted required_fees when present", () => {
+    const outcome = interpretDryRunResponse({
+      required_fees: 1234,
+      result: { finalize: { result: { Accept: { up_substates: [], down_substates: [] } } } },
+    });
+    expect(outcome).toEqual({ kind: "accepted", requiredFees: "1234" });
+  });
+
+  it("does not stringify null required_fees into the string 'null'", () => {
+    const outcome = interpretDryRunResponse({
+      required_fees: null,
+      result: { finalize: { result: { Accept: { up_substates: [], down_substates: [] } } } },
+    });
+    expect(outcome).toEqual({ kind: "accepted", requiredFees: null });
+  });
+
+  it("returns an error message instead of throwing when result is missing", () => {
+    expect(interpretDryRunResponse({ required_fees: null, result: null })).toEqual({
+      kind: "error",
+      message: "No result returned for dry run",
+    });
+  });
+
+  it("formats Reject and AcceptFeeRejectRest reasons", () => {
+    const rejected = interpretDryRunResponse({
+      required_fees: null,
+      result: { finalize: { result: { Reject: { ExecutionFailure: "out of funds" } } } },
+    });
+    expect(rejected.kind).toBe("error");
+    if (rejected.kind === "error") {
+      expect(rejected.message).toContain("out of funds");
+    }
+
+    const partial = interpretDryRunResponse({
+      required_fees: 500,
+      result: {
+        finalize: {
+          result: {
+            AcceptFeeRejectRest: [{ up_substates: [], down_substates: [] }, { ExecutionFailure: "bad arg" }],
+          },
+        },
+      },
+    });
+    expect(partial.kind).toBe("error");
+    if (partial.kind === "error") {
+      expect(partial.message).toContain("bad arg");
+    }
   });
 });

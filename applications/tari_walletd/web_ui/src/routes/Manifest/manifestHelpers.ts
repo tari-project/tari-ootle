@@ -1,7 +1,17 @@
 //  Copyright 2026 The Tari Project
 //  SPDX-License-Identifier: BSD-3-Clause
 
+import type { TransactionResult } from "@tari-project/ootle-ts-bindings";
+import { rejectReasonToString } from "@tari-project/ootle-ts-bindings";
+
 export type ParsedManifestFee = { kind: "estimate" } | { kind: "submit"; value: bigint } | { kind: "invalid" };
+
+export type DryRunManifestResponse = {
+  result: { finalize: { result: TransactionResult } } | null;
+  required_fees: number | null;
+};
+
+export type DryRunOutcome = { kind: "accepted"; requiredFees: string | null } | { kind: "error"; message: string };
 
 /**
  * Indent manifest code by tracking opening and closing braces on each line.
@@ -55,4 +65,27 @@ export function parseManifestFee(raw: string): ParsedManifestFee {
     return { kind: "estimate" };
   }
   return { kind: "submit", value };
+}
+
+/**
+ * Interpret a dry-run manifest response into either an accepted fee estimate or a user-facing error message.
+ */
+export function interpretDryRunResponse(response: DryRunManifestResponse): DryRunOutcome {
+  const finalize = response.result?.finalize;
+  if (!finalize) {
+    return { kind: "error", message: "No result returned for dry run" };
+  }
+  if ("Accept" in finalize.result) {
+    return {
+      kind: "accepted",
+      requiredFees: response.required_fees != null ? String(response.required_fees) : null,
+    };
+  }
+  if ("Reject" in finalize.result) {
+    return { kind: "error", message: rejectReasonToString(finalize.result.Reject) };
+  }
+  if ("AcceptFeeRejectRest" in finalize.result) {
+    return { kind: "error", message: rejectReasonToString(finalize.result.AcceptFeeRejectRest[1]) };
+  }
+  return { kind: "error", message: "Unexpected dry run result" };
 }

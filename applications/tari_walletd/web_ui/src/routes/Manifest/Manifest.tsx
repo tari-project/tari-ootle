@@ -69,12 +69,12 @@ import type {
   KeyId,
   UpgradableComponent,
 } from "@tari-project/ootle-ts-bindings";
-import { rejectReasonToString, substateIdToString } from "@tari-project/ootle-ts-bindings";
+import { substateIdToString } from "@tari-project/ootle-ts-bindings";
 import { Highlight, themes } from "prism-react-renderer";
 import { useCallback, useEffect, useRef, useState } from "react";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 import EditorImport from "react-simple-code-editor";
-import { formatManifestCode, parseManifestFee } from "./manifestHelpers";
+import { formatManifestCode, interpretDryRunResponse, parseManifestFee } from "./manifestHelpers";
 // Vite 8 dev pre-bundler doesn't unwrap exports.default for CJS packages
 const Editor = (EditorImport as any).default ?? EditorImport;
 
@@ -123,6 +123,7 @@ function ManifestEditor() {
 
   useEffect(() => {
     dryRunGeneration.current += 1;
+    setFinalizeError(null);
     setUpgradableComponents([]);
     setComponentUpgrades([]);
     setComponentRulesChanges([]);
@@ -185,6 +186,7 @@ function ManifestEditor() {
       return;
     }
     const generation = ++dryRunGeneration.current;
+    setFinalizeError(null);
     setUpgradableComponents([]);
     setComponentUpgrades([]);
     setComponentRulesChanges([]);
@@ -211,18 +213,15 @@ function ManifestEditor() {
         setUpgradableComponents(response.upgradable_components ?? []);
         setComponentUpgrades(response.component_upgrades ?? []);
         setComponentRulesChanges(response.component_rules_changes ?? []);
-        const finalize = response.result?.finalize;
-        if (!finalize && isDryRun) {
-          throw new Error("No result returned for dry run");
-        }
-        if ("Accept" in finalize!.result) {
-          setFeeInput(String(response.required_fees!));
+        const outcome = interpretDryRunResponse(response);
+        if (outcome.kind === "accepted") {
+          if (outcome.requiredFees !== null) {
+            setFeeInput(outcome.requiredFees);
+          }
           setFinalizeError(null);
-          console.log("Dry run successful:", finalize);
-        } else if ("Reject" in finalize!.result) {
-          setFinalizeError(rejectReasonToString(finalize!.result.Reject));
-        } else if ("AcceptFeeRejectRest" in finalize!.result) {
-          setFinalizeError(rejectReasonToString(finalize!.result.AcceptFeeRejectRest[1]));
+          console.log("Dry run successful:", response.result?.finalize);
+        } else {
+          setFinalizeError(outcome.message);
         }
       })
       .catch((error) => {

@@ -14,11 +14,16 @@ use tari_engine::fees::FeeTable;
 use tari_engine_types::{
     commit_result::{ExecutionFailureCode, RejectReason, TransactionResult},
     fees::FeeSource,
+    hashing::hash_template_code,
     limits::FREE_COMPUTE_GRACE_POINTS,
 };
 use tari_ootle_transaction::{Epoch, Transaction, args};
-use tari_template_lib::types::{ComponentAddress, NonFungibleAddress, TemplateAddress};
-use tari_template_test_tooling::TemplateTest;
+use tari_template_abi::{EngineOp, FunctionDef, FunctionKind, TemplateDef, TemplateDefV2, Type};
+use tari_template_lib::{
+    args::{CallAction, CallFunctionArg, CallInvokeArg},
+    types::{ComponentAddress, NonFungibleAddress, TemplateAddress, bytes::Bytes},
+};
+use tari_template_test_tooling::{Package, TemplateTest};
 
 const CRATE_PATH: &str = env!("CARGO_MANIFEST_DIR");
 const METERING_BENCH: &str = "tests/templates/metering_bench";
@@ -482,4 +487,207 @@ fn the_fee_checkpoint_prices_the_fee_intents_execution() {
         "the rejection must price the fee intent's execution"
     );
     assert!(result.finalize.charged_fees() >= fee_intent_execution);
+}
+
+fn wat_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("\\{b:02x}")).collect()
+}
+
+fn single_fn_template_def(template_name: &str) -> Vec<u8> {
+    TemplateDef::V2(TemplateDefV2 {
+        template_name: template_name.to_string(),
+        abi_version: 0,
+        functions: vec![FunctionDef {
+            name: "main".to_string(),
+            kind: FunctionKind::Function,
+            arguments: vec![],
+            output: Type::Unit,
+        }],
+    })
+    .encode_for_wasm_embedding()
+    .unwrap()
+}
+
+/// Hand-written WAT callee whose `main` executes `iters` metered loop iterations (~6 points/iter).
+fn burn_callee_template(iters: u32) -> Vec<u8> {
+    let template_def = single_fn_template_def("BurnCallee");
+    let wat = format!(
+        r#"
+        (module
+          (memory (export "memory") 3)
+          (data (i32.const 16) "\05\00\00\00\80")
+          (func (export "tari_alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "tari_free") (param i32))
+          (func (export "BurnCallee_main") (param i32 i32) (result i32) (local i32)
+            (local.set 2 (i32.const {iters}))
+            (loop
+              (local.set 2 (i32.sub (local.get 2) (i32.const 1)))
+              (br_if 0 (local.get 2)))
+            (i32.const 20))
+          (@custom "tari_tdef" "{template_def}")
+        )
+        "#,
+        template_def = wat_bytes(&template_def),
+    );
+    wat::parse_str(&wat).unwrap()
+}
+
+/// Hand-written WAT caller that calls `callee` via `EngineOp::CallInvoke`, then runs `alloc_body`
+/// inside `tari_alloc` when the engine stages the nested call's response.
+fn alloc_burner_template(callee: TemplateAddress, alloc_body: &str) -> Vec<u8> {
+    let template_def = single_fn_template_def("AllocBurner");
+    let call_fn_arg = tari_bor::encode(&CallFunctionArg {
+        template_address: callee,
+        function: "main".to_string(),
+        args: vec![],
+    })
+    .unwrap();
+    let invoke_arg = tari_bor::encode(&CallInvokeArg {
+        action: CallAction::CallFunction,
+        args: vec![Bytes::from(call_fn_arg)],
+    })
+    .unwrap();
+    let wat = format!(
+        r#"
+        (module
+          (import "env" "tari_engine" (func (param i32 i32 i32) (result i32)))
+          (memory (export "memory") 3)
+          (global (mut i32) (i32.const 0))
+          (data (i32.const 16) "\05\00\00\00\80")
+          (data (i32.const 2048) "{arg}")
+          (func (export "tari_alloc") (param i32) (result i32) (local i32)
+            (if (global.get 0)
+              (then
+                {alloc_body}
+              ))
+            (i32.const 1024))
+          (func (export "tari_free") (param i32))
+          (func (export "AllocBurner_main") (param i32 i32) (result i32)
+            (global.set 0 (i32.const 1))
+            (drop (call 0 (i32.const {op}) (i32.const 2048) (i32.const {arg_len})))
+            (i32.const 20))
+          (@custom "tari_tdef" "{template_def}")
+        )
+        "#,
+        arg = wat_bytes(&invoke_arg),
+        arg_len = invoke_arg.len(),
+        op = EngineOp::CallInvoke.as_i32(),
+        template_def = wat_bytes(&template_def),
+    );
+    wat::parse_str(&wat).unwrap()
+}
+
+fn setup_alloc_burner_test(
+    callee_iters: u32,
+    alloc_body: &str,
+) -> (
+    TemplateTest,
+    TemplateAddress,
+    ComponentAddress,
+    NonFungibleAddress,
+    RistrettoSecretKey,
+) {
+    let callee_code = burn_callee_template(callee_iters);
+    let callee_addr = hash_template_code(&callee_code);
+    let caller_code = alloc_burner_template(callee_addr, alloc_body);
+    let caller_addr = hash_template_code(&caller_code);
+
+    let mut builder = Package::builder();
+    builder.add_all_builtin_templates();
+    builder.add_template_from_code(callee_addr, callee_code).unwrap();
+    builder.add_template_from_code(caller_addr, caller_code).unwrap();
+
+    let mut test = TemplateTest::from_package(builder.build());
+    test.bootstrap_state();
+    let (account, owner, key) = test.create_funded_account();
+
+    let mut fee_table = FeeTable::zero_rated();
+    fee_table.per_wasm_point_cost = 1;
+    fee_table.wasm_points_cost_divisor = 1;
+    test.set_fee_table(fee_table);
+    test.enable_fees();
+
+    (test, caller_addr, account, owner, key)
+}
+
+/// Guest `tari_alloc` invoked while staging an engine call response must run on the clamped
+/// post-call meter, and trapping out-of-gas there must report `InsufficientFeesPaid`.
+#[test]
+fn response_allocation_respects_clamped_payment_allowance_and_reports_insufficient_fees() {
+    const FEE_PAYMENT: u64 = 2_000_000;
+    // Callee burns ~1.5M points (~6 points/iter), leaving ~0.5M headroom; `tari_alloc` tries to
+    // burn ~1.2M points, which fits the unclamped outer meter but exceeds remaining headroom.
+    let alloc_loop = "(local.set 1 (i32.const 200000)) \
+                      (loop (local.set 1 (i32.sub (local.get 1) (i32.const 1))) (br_if 0 (local.get 1)))";
+    let (mut test, caller, account, owner, key) = setup_alloc_burner_test(250_000, alloc_loop);
+
+    let tx = Transaction::builder_localnet(Epoch(1))
+        .pay_fee_from_component(account, FEE_PAYMENT)
+        .call_function(caller, "main", args![])
+        .build_and_seal(&key);
+
+    let result = test.try_execute(tx, vec![owner]).unwrap();
+    assert_insufficient_fees(result.expect_failure());
+    assert!(result.finalize.is_fee_only());
+    assert_eq!(result.finalize.fee_receipt.total_fees_paid(), FEE_PAYMENT);
+    assert_eq!(
+        result.finalize.fee_receipt.unpaid_debt(),
+        0,
+        "response allocation must not execute unpaid compute past the clamped allowance",
+    );
+    assert!(
+        result.wasm_execution_points <= FEE_PAYMENT,
+        "total WASM points {} exceeded payment allowance {FEE_PAYMENT}",
+        result.wasm_execution_points,
+    );
+}
+
+/// Inside a fee intent, guest `tari_alloc` after a nested call must also be bounded by the
+/// remaining `FREE_COMPUTE_GRACE_POINTS` credit and report the credit limit rather than `TemplateError`.
+#[test]
+fn response_allocation_respects_fee_intent_compute_credit() {
+    // Callee burns ~24M points; `tari_alloc` tries to burn ~18M more (exceeding the 32M credit).
+    let alloc_loop = "(local.set 1 (i32.const 3000000)) \
+                      (loop (local.set 1 (i32.sub (local.get 1) (i32.const 1))) (br_if 0 (local.get 1)))";
+    let (mut test, caller, account, owner, key) = setup_alloc_burner_test(4_000_000, alloc_loop);
+
+    let tx = Transaction::builder_localnet(Epoch(1))
+        .with_fee_instructions_builder(|builder| {
+            builder
+                .call_function(caller, "main", args![])
+                .pay_fee_from_component(account, 100_000u64)
+        })
+        .build_and_seal(&key);
+
+    let result = test.try_execute(tx, vec![owner]).unwrap();
+    assert_fee_intent_credit_exceeded(result.expect_failure());
+    assert!(
+        result.wasm_execution_points <= FREE_COMPUTE_GRACE_POINTS,
+        "total WASM points {} exceeded fee intent credit {FREE_COMPUTE_GRACE_POINTS}",
+        result.wasm_execution_points,
+    );
+}
+
+/// A non-OOG trap inside guest `tari_alloc` while compute remains must still report `TemplateError`.
+#[test]
+fn non_oog_trap_in_response_allocation_remains_template_error() {
+    let (mut test, caller, account, owner, key) = setup_alloc_burner_test(10, "(unreachable)");
+
+    let tx = Transaction::builder_localnet(Epoch(1))
+        .pay_fee_from_component(account, 2_000_000u64)
+        .call_function(caller, "main", args![])
+        .build_and_seal(&key);
+
+    let result = test.try_execute(tx, vec![owner]).unwrap();
+    assert!(
+        matches!(
+            result.expect_failure(),
+            RejectReason::ExecutionFailure {
+                code: ExecutionFailureCode::TemplateError,
+                ..
+            }
+        ),
+        "expected TemplateError for unreachable trap, got {:?}",
+        result.expect_failure(),
+    );
 }

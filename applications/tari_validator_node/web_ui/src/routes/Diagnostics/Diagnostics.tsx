@@ -204,12 +204,9 @@ export default function Diagnostics() {
   const [notice, setNotice] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
   const requestIdRef = useRef(0);
-  const isMountedRef = useRef(true);
 
   useEffect(() => {
-    isMountedRef.current = true;
     return () => {
-      isMountedRef.current = false;
       requestIdRef.current += 1;
     };
   }, []);
@@ -311,23 +308,17 @@ export default function Diagnostics() {
     setIsLoadingMore(false);
     clearDiagnosticEvents(filter)
       .then((response) => {
-        if (requestIdRef.current !== clearRequestId) {
-          return;
-        }
         setNotice(`Cleared ${response.deleted} event${response.deleted === 1 ? "" : "s"}.`);
-        return load();
+        if (requestIdRef.current === clearRequestId) {
+          return load();
+        }
       })
       .catch((reason) => {
-        if (requestIdRef.current !== clearRequestId) {
-          return;
-        }
         console.error(reason);
         setError("Failed to clear diagnostic events. Check the console for details.");
       })
       .finally(() => {
-        if (isMountedRef.current) {
-          setIsClearing(false);
-        }
+        setIsClearing(false);
       });
   };
 

@@ -6,19 +6,22 @@ import { bigintToDecimalString } from "@utils/helpers";
 
 export const XTR_RESOURCE = "resource_0101010101010101010101010101010101010101010101010101010101010101";
 
-export function formatXtrBalance(
+export function formatResourceBalance(
   balances: BalanceEntry[] | undefined,
   {
+    resourceAddress = XTR_RESOURCE,
     mode,
     showBalance,
     isLoading,
   }: {
+    resourceAddress?: string;
     mode: "total" | "confidential";
     showBalance: boolean;
     isLoading: boolean;
   },
 ): { formattedBalance: string; symbol: string } {
-  const balanceObj = balances?.find((b) => b.resource_address === XTR_RESOURCE);
+  const targetResource = resourceAddress || XTR_RESOURCE;
+  const balanceObj = balances?.find((b) => b.resource_address === targetResource);
   const symbol = balanceObj?.token_symbol || "";
 
   if (isLoading && !balances) {
@@ -37,4 +40,15 @@ export function formatXtrBalance(
     formattedBalance: bigintToDecimalString(amount, decimals),
     symbol,
   };
+}
+
+export function formatXtrBalance(
+  balances: BalanceEntry[] | undefined,
+  options: {
+    mode: "total" | "confidential";
+    showBalance: boolean;
+    isLoading: boolean;
+  },
+): { formattedBalance: string; symbol: string } {
+  return formatResourceBalance(balances, { ...options, resourceAddress: XTR_RESOURCE });
 }

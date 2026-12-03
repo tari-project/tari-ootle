@@ -31,8 +31,10 @@ import StealthUtxoList from "@routes/StealthUtxoList/StealthUtxoList";
 import useAccountStore, { setAccount, setOotleAddress } from "@store/accountStore";
 import { getDefaultAccountFetchState } from "@utils/accountFallback";
 import { useEffect } from "react";
+import { useParams } from "react-router-dom";
 
 function StealthUtxoListPage() {
+  const { resource_address } = useParams();
   const account = useAccountStore((state) => state.account);
   const { data: defaultAccount, isLoading, isError, error } = useAccountsGetDefault(!account);
   const { showLoading, showError } = getDefaultAccountFetchState({
@@ -56,7 +58,10 @@ function StealthUtxoListPage() {
     >
       {account ? (
         <>
-          <PageHeader title="Stealth UTXOs" balanceComponent={<ConfidentialBalanceDisplay />} />
+          <PageHeader
+            title="Stealth UTXOs"
+            balanceComponent={<ConfidentialBalanceDisplay resourceAddress={resource_address} />}
+          />
 
           <Grid size={12}>
             <StyledPaper>

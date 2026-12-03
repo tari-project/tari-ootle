@@ -22,10 +22,10 @@
 //!
 //! ## Algorithm
 //!
-//! A fixed-point resolution loop with the I/O lifted out to the host. The public-transfer want set is
-//! four items: the from-component and its from-vault (both `required`),
-//! the recipient component, and the recipient vault (both optional — the `create_account_with_bucket`
-//! instruction creates them if absent).
+//! A fixed-point resolution loop with the I/O lifted out to the host. The public-transfer want set has
+//! four items for XTR transfers (the from-component and its from-vault, both `required`, plus the
+//! optional recipient component and recipient vault — `create_account_with_bucket` creates them if
+//! absent) and a fifth item for non-XTR transfers: the sender's `TARI_TOKEN` fee vault.
 //!
 //! ## Input ordering
 //!
@@ -437,9 +437,9 @@ impl PartialTransaction {
 /// Round 1: build the public-transfer unsigned tx **and** the want list to resolve it.
 ///
 /// Emits the same instruction recipe as [`crate::builder::build_public_transfer_unsigned`], but
-/// attaches no explicit inputs — instead it derives the 3-item public-transfer want set, deriving the
-/// recipient component address from the recipient public key via
-/// `derive_component_address_from_public_key`.
+/// attaches no explicit inputs — instead it derives the public-transfer want set (including the
+/// sender's `TARI_TOKEN` fee vault when transferring a non-XTR resource), deriving the recipient
+/// component address from the recipient public key via `derive_component_address_from_public_key`.
 ///
 /// **Explicit-input short-circuit:** if `intent.inputs` is non-empty the caller has chosen the
 /// explicit path, so this returns a `PartialTransaction` already carrying those inputs and an empty
@@ -490,9 +490,8 @@ fn public_transfer_want_set(
         },
     ];
     if resource != TARI_TOKEN {
-        // `pay_fee_from_component` withdraws fees from the sender's `TARI_TOKEN` vault. Optional
-        // so test fixtures without a separate XTR vault still resolve, while any account holding
-        // XTR declares its fee vault in the same fetch round.
+        // `pay_fee_from_component` charges the sender's `TARI_TOKEN` vault, declared as a write
+        // input whenever the sender component holds one.
         wants.push(WantItem::VaultForResource {
             component_address: from_component.to_string(),
             resource_address: TARI_TOKEN.to_string(),

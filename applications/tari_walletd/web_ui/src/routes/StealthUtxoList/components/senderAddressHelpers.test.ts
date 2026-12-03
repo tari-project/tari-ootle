@@ -1,6 +1,7 @@
 // Copyright 2026 The Tari Project
 // SPDX-License-Identifier: BSD-3-Clause
 
+import { decodeOotleAddressOrNull, encodeOotleAddress } from "@tari-project/ootle-ts-bindings";
 import { describe, expect, it } from "vitest";
 import { formatAddressBookAddError, formatDestinationTag, parseSenderAddress } from "./senderAddressHelpers";
 
@@ -17,7 +18,47 @@ describe("senderAddressHelpers", () => {
     expect(parseSenderAddress("not-an-ootle-address")).toEqual({
       identityKey: null,
       destinationTagText: null,
+      bareAddress: null,
     });
+  });
+
+  it("strips UTF-8 and binary destination tags into bareAddress while preserving identity", () => {
+    const accountPublicKey = "11".repeat(32);
+    const viewOnlyKey = "22".repeat(32);
+    const bare = encodeOotleAddress({
+      network: "localnet",
+      accountPublicKey,
+      viewOnlyKey,
+      destinationTag: null,
+    });
+    const withUtf8Tag = encodeOotleAddress({
+      network: "localnet",
+      accountPublicKey,
+      viewOnlyKey,
+      destinationTag: "invoice-42",
+    });
+    const withBinaryTag = encodeOotleAddress({
+      network: "localnet",
+      accountPublicKey,
+      viewOnlyKey,
+      destinationTag: new Uint8Array([0x0a, 0xff]),
+    });
+
+    expect(parseSenderAddress(bare)).toEqual({
+      identityKey: `${accountPublicKey}:${viewOnlyKey}`,
+      destinationTagText: null,
+      bareAddress: bare,
+    });
+
+    const parsedUtf8 = parseSenderAddress(withUtf8Tag);
+    expect(parsedUtf8.destinationTagText).toBe("invoice-42");
+    expect(parsedUtf8.bareAddress).toBe(bare);
+    expect(decodeOotleAddressOrNull(parsedUtf8.bareAddress!)?.destinationTag).toBeNull();
+
+    const parsedBinary = parseSenderAddress(withBinaryTag);
+    expect(parsedBinary.destinationTagText).toBe("0aff");
+    expect(parsedBinary.bareAddress).toBe(bare);
+    expect(decodeOotleAddressOrNull(parsedBinary.bareAddress!)?.destinationTag).toBeNull();
   });
 
   it("formats DuplicateName, nested cause, and non-object errors safely", () => {

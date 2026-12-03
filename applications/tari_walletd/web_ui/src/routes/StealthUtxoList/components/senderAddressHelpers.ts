@@ -1,11 +1,12 @@
 // Copyright 2026 The Tari Project
 // SPDX-License-Identifier: BSD-3-Clause
 
-import { decodeOotleAddressOrNull } from "@tari-project/ootle-ts-bindings";
+import { decodeOotleAddressOrNull, encodeOotleAddress } from "@tari-project/ootle-ts-bindings";
 
 export interface ParsedSenderAddress {
   identityKey: string | null;
   destinationTagText: string | null;
+  bareAddress: string | null;
 }
 
 export function formatDestinationTag(destinationTag: string | Uint8Array | null | undefined): string | null {
@@ -21,11 +22,20 @@ export function formatDestinationTag(destinationTag: string | Uint8Array | null 
 export function parseSenderAddress(address: string): ParsedSenderAddress {
   const decoded = decodeOotleAddressOrNull(address);
   if (!decoded) {
-    return { identityKey: null, destinationTagText: null };
+    return { identityKey: null, destinationTagText: null, bareAddress: null };
+  }
+  let bareAddress = address;
+  if (decoded.destinationTag !== null && decoded.destinationTag !== undefined) {
+    try {
+      bareAddress = encodeOotleAddress({ ...decoded, destinationTag: null });
+    } catch {
+      bareAddress = address;
+    }
   }
   return {
     identityKey: `${decoded.accountPublicKey}:${decoded.viewOnlyKey}`,
     destinationTagText: formatDestinationTag(decoded.destinationTag ?? null),
+    bareAddress,
   };
 }
 

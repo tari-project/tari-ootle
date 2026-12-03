@@ -114,9 +114,12 @@ pub fn complete(pre: &RistrettoAdaptorSignature, t: &RistrettoSecretKey) -> Sr25
 ///
 /// This is the swap-reveal primitive: a watcher who holds the pre-signature and observes the
 /// completed signature on-chain recovers the secret that unlocks the other leg. Returns `None` when
-/// `completed` is not a well-formed signature.
+/// `completed` is not a well-formed signature or its public nonce does not match `pre.public_nonce`.
 pub fn extract(pre: &RistrettoAdaptorSignature, completed: &Sr25519SignatureBytes) -> Option<RistrettoSecretKey> {
-    let (_, s) = components(completed)?;
+    let (r, s) = components(completed)?;
+    if r.as_bytes() != pre.public_nonce.as_bytes() {
+        return None;
+    }
     Some(&s - &pre.signature)
 }
 
@@ -192,5 +195,19 @@ mod tests {
         let pre = sign(&x, &big_t, &message(1));
         assert!(!verify(&pre, &identity, &big_t, &message(1)), "identity public key");
         assert!(!verify(&pre, &p, &identity, &message(1)), "identity adaptor point");
+    }
+
+    #[test]
+    fn extract_rejects_signature_with_mismatched_nonce() {
+        let (x1, _p1) = keypair();
+        let (x2, _p2) = keypair();
+        let (t, big_t) = keypair();
+
+        let pre1 = sign(&x1, &big_t, &message(1));
+        let pre2 = sign(&x2, &big_t, &message(1));
+        let completed2 = complete(&pre2, &t);
+
+        assert_eq!(extract(&pre1, &completed2), None);
+        assert_eq!(extract(&pre2, &completed2), Some(t));
     }
 }

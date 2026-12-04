@@ -1,7 +1,7 @@
 //   Copyright 2025 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 use ootle_byte_type::ToByteType;
 use tari_crypto::{
@@ -64,24 +64,36 @@ impl<'a, TSpec: WalletSdkSpec> SignerApi<'a, TSpec, ()> {
     ) -> Result<UnsealedTransaction, SignerApiError<TSpec>> {
         transaction.schema().ensure_current()?;
         let mut authorizers = AuthorizerSet::from_signatures(transaction.body().signatures());
-        for key in keys {
-            authorizers.insert(self.key_manager.get_public_key(*key)?.public_key.to_byte_type());
+        let mut seen_new_signers = HashSet::with_capacity(keys.len() + stealth_keys.len());
+        let mut unique_keys = Vec::with_capacity(keys.len());
+        for &key in keys {
+            if !self.key_manager.is_signing_key(key)? {
+                return Err(KeyManagerApiError::NotASigningKey { key_id: key }.into());
+            }
+            let public_key = self.key_manager.get_public_key(key)?.public_key.to_byte_type();
+            authorizers.insert(public_key);
+            if seen_new_signers.insert(public_key) {
+                unique_keys.push(key);
+            }
         }
-        let stealth_secrets = stealth_keys
-            .iter()
-            .map(|key| self.key_manager.generate_stealth_owner_key(key))
-            .collect::<Result<Vec<_>, _>>()?;
-        for secret in &stealth_secrets {
-            authorizers.insert(RistrettoPublicKey::from_secret_key(secret).to_byte_type());
+        let mut unique_stealth_secrets = Vec::with_capacity(stealth_keys.len());
+        for key in stealth_keys {
+            let secret = self.key_manager.generate_stealth_owner_key(key)?;
+            let public_key = RistrettoPublicKey::from_secret_key(&secret).to_byte_type();
+            authorizers.insert(public_key);
+            if seen_new_signers.insert(public_key) {
+                unique_stealth_secrets.push(secret);
+            }
         }
 
         let context = AuthorizationContext::new(seal_signer, &authorizers);
         let (unsigned, mut signatures) = transaction.into_body().into_parts();
+        signatures.retain(|sig| !seen_new_signers.contains(sig.public_key()));
         let unsigned = UnsignedTransaction::from_body(SchemaVersion::CURRENT, unsigned);
-        for key in keys {
-            signatures.push(self.key_manager.sign_with_context(*key, context, &unsigned)?);
+        for key in unique_keys {
+            signatures.push(self.key_manager.sign_with_context(key, context, &unsigned)?);
         }
-        for secret in &stealth_secrets {
+        for secret in &unique_stealth_secrets {
             signatures.push(self.key_manager.sign_with_explicit_key(secret, context, &unsigned)?);
         }
         Ok(unsigned.with_signatures(signatures))

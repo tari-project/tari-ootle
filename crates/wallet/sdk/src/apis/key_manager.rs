@@ -244,6 +244,11 @@ impl<'a, TSpec: WalletSdkSpec> KeyManagerApi<'a, TSpec> {
                 Ok(WalletPublicKey { public_key, key_id })
             },
             KeyId::Derived { key_branch, index } => {
+                if key_branch.is_mask() {
+                    return Err(KeyManagerApiError::InvalidKeyId {
+                        details: format!("{key_branch} keys blind output commitments and never expose a public key"),
+                    });
+                }
                 let derived_key = self.derive_key(key_branch, index)?;
                 Ok(WalletPublicKey {
                     public_key: derived_key.to_public_key(),
@@ -279,6 +284,18 @@ impl<'a, TSpec: WalletSdkSpec> KeyManagerApi<'a, TSpec> {
         &self,
         key_id: &StealthUtxoSpendKeyId,
     ) -> Result<RistrettoSecretKey, KeyManagerApiError> {
+        if !self.is_signing_key(key_id.account_key_id)? {
+            return Err(KeyManagerApiError::NotASigningKey {
+                key_id: key_id.account_key_id,
+            });
+        }
+        if let Some(branch) = key_id.view_key_id.derived_branch() &&
+            branch.is_mask()
+        {
+            return Err(KeyManagerApiError::InvalidKeyId {
+                details: format!("{branch} keys blind output commitments and cannot be used as a stealth view key"),
+            });
+        }
         let public_nonce = key_id
             .public_nonce
             .try_from_byte_type()
@@ -356,6 +373,11 @@ impl<'a, TSpec: WalletSdkSpec> KeyManagerApi<'a, TSpec> {
     /// If the branch does not exist, it will be created with index 0 and the first key will be returned.
     /// TODO: if there is another active DB transaction this function will block until it can acquire it.
     pub fn next_public_key(&self, branch: KeyBranch) -> Result<WalletPublicKey, KeyManagerApiError> {
+        if branch.is_mask() {
+            return Err(KeyManagerApiError::InvalidKeyId {
+                details: format!("{branch} keys blind output commitments and never expose a public key"),
+            });
+        }
         let next_key_id = self.next_derived_key_id(branch)?;
         let key = self.derive_key(branch, next_key_id.index())?;
         Ok(WalletPublicKey {

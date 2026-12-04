@@ -4,7 +4,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use log::*;
-use tari_consensus_types::{LastProposed, LeafBlock};
+use tari_consensus_types::{HighPc, LastProposed, LeafBlock};
 use tari_ootle_common_types::{Epoch, NodeHeight, optional::Optional};
 use tari_ootle_storage::{
     StateStore,
@@ -129,7 +129,7 @@ fn read_page<TStore: StateStore, TOutbound: OutboundMessaging>(
         return Ok(page);
     }
 
-    let leaf_block = store.with_read_tx(|tx| {
+    let (leaf_block, leaf_is_certified) = store.with_read_tx(|tx| {
         let mut leaf_block = LeafBlock::get(tx, epoch)?;
         // Include the block we last proposed if applicable.
         if let Some(last_proposed) = LastProposed::get(tx, epoch).optional()? &&
@@ -138,7 +138,10 @@ fn read_page<TStore: StateStore, TOutbound: OutboundMessaging>(
         {
             leaf_block = last_proposed.as_leaf_block();
         }
-        Ok::<_, HotStuffError>(leaf_block)
+        let leaf_is_certified = HighPc::get(tx, epoch)
+            .optional()?
+            .is_some_and(|high_pc| high_pc.epoch() == epoch && high_pc.block_id() == leaf_block.block_id());
+        Ok::<_, HotStuffError>((leaf_block, leaf_is_certified))
     })?;
 
     if leaf_block.epoch() != msg.epoch || leaf_block.height.is_zero() || leaf_block.height() < msg.from_height {
@@ -153,10 +156,11 @@ fn read_page<TStore: StateStore, TOutbound: OutboundMessaging>(
     }
 
     let start_height = msg.from_height.max(NodeHeight(1));
-    let mut to_skip = msg.skip;
+    let initial_skip = if msg.from_height < start_height { 0 } else { msg.skip };
+    let mut to_skip = initial_skip;
     // The height being filled and how many of its blocks the requester holds: those it skipped and those this page
     // carries.
-    let mut sent_at_height = (start_height, msg.skip);
+    let mut sent_at_height = (start_height, initial_skip);
     let mut used_bytes = 0usize;
     let mut included_transactions = HashSet::new();
     'batches: for result in CatchUpBatches::new(store, msg.epoch, start_height, leaf_block.height()) {
@@ -166,24 +170,27 @@ fn read_page<TStore: StateStore, TOutbound: OutboundMessaging>(
                 to_skip -= 1;
                 continue;
             }
-            let is_leaf = block.id() == leaf_block.block_id();
+            let is_uncertified_leaf =
+                block.id() == leaf_block.block_id() && !leaf_is_certified && !block.has_justify_qc();
             let foreign_proposals = store.with_read_tx(|tx| block.get_foreign_proposals(tx))?;
             let proposal = ProposalMessage {
                 block,
                 foreign_proposals: foreign_proposals.into_iter().map(|p| p.into_proposal()).collect(),
             };
             let (proposal, size) = measure(outbound_messaging, proposal)?;
-            let carries_blocks = !page.blocks.is_empty() || page.leaf.is_some();
-            if carries_blocks && (used_bytes + size > page_bytes || page.blocks.len() >= MAX_CATCH_UP_PAGE_BLOCKS) {
+            let num_blocks = page.blocks.len() + usize::from(page.leaf.is_some());
+            if num_blocks > 0 &&
+                (used_bytes.saturating_add(size) > page_bytes || num_blocks >= MAX_CATCH_UP_PAGE_BLOCKS)
+            {
                 // The next page resumes at this block, skipping the forks at its height the requester already holds.
                 let (filled_height, held) = sent_at_height;
                 page.next_height = Some(height);
                 page.next_skip = if filled_height == height { held } else { 0 };
                 break 'batches;
             }
-            used_bytes += size;
+            used_bytes = used_bytes.saturating_add(size);
             sent_at_height = match sent_at_height {
-                (filled_height, held) if filled_height == height => (height, held + 1),
+                (filled_height, held) if filled_height == height => (height, held.saturating_add(1)),
                 _ => (height, 1),
             };
 
@@ -196,9 +203,9 @@ fn read_page<TStore: StateStore, TOutbound: OutboundMessaging>(
                 page_bytes,
             )?;
 
-            // The leaf has no certificate yet, so it travels apart from the certified blocks: the requester
-            // handles it as a live proposal and votes on it if it is still current.
-            if is_leaf {
+            // An uncertified leaf travels apart from the certified blocks: the requester handles it as a live
+            // proposal and votes on it if it is still current.
+            if is_uncertified_leaf {
                 page.leaf = Some(proposal);
             } else {
                 page.blocks.push(proposal);
@@ -232,7 +239,7 @@ fn add_transactions<TStore: StateStore>(
 ) -> Result<(), HotStuffError> {
     for transaction_id in block.all_transaction_ids() {
         if page.transactions.len() >= MAX_REQUESTED_TRANSACTIONS ||
-            *used_bytes + TRANSACTION_FRAMING_BYTES >= page_bytes
+            used_bytes.saturating_add(TRANSACTION_FRAMING_BYTES) >= page_bytes
         {
             break;
         }
@@ -248,11 +255,11 @@ fn add_transactions<TStore: StateStore>(
         let encoded = EncodedTransaction::encode(record.transaction()).map_err(|e| {
             HotStuffError::InvariantError(format!("Failed to encode transaction {transaction_id}: {e}"))
         })?;
-        let size = encoded.len() + TRANSACTION_FRAMING_BYTES;
-        if *used_bytes + size > page_bytes {
+        let size = encoded.len().saturating_add(TRANSACTION_FRAMING_BYTES);
+        if used_bytes.saturating_add(size) > page_bytes {
             continue;
         }
-        *used_bytes += size;
+        *used_bytes = used_bytes.saturating_add(size);
         page.transactions.push(encoded);
     }
     Ok(())
@@ -642,5 +649,114 @@ mod tests {
         assert!(ids.contains(fork_a.id()), "missing fork_a at boundary height");
         assert!(ids.contains(fork_b.id()), "missing fork_b at boundary height");
         assert_eq!(ids.last(), Some(leaf.id()));
+    }
+
+    #[test]
+    fn certified_leaf_block_travels_in_blocks_instead_of_uncertified_leaf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RocksDbStateStore::<String>::open(tmp.path(), DatabaseOptions::default()).unwrap();
+        let mut block = Block::zero_block(NETWORK, NUM_PRESHARDS);
+        store
+            .with_write_tx(|tx| {
+                block.justify().save(tx)?;
+                block.insert(tx)?;
+                for _ in 0..3 {
+                    block = child(&block);
+                    block.justify().save(tx)?;
+                    block.insert(tx)?;
+                }
+                let leaf_qc = ProposalCertificate::new(
+                    block.header().calculate_hash(),
+                    *block.parent(),
+                    block.height(),
+                    block.epoch(),
+                    ShardGroup::all_shards(NUM_PRESHARDS),
+                    ProposalCertificate::genesis_signatures(),
+                    QuorumDecision::Accept,
+                );
+                leaf_qc.update_highest(tx)?;
+                Ok::<_, StorageError>(())
+            })
+            .unwrap();
+
+        let page = page(&store, Epoch::zero(), 1, 10 * BLOCK_BYTES);
+        assert_eq!(heights(&page), [1, 2, 3]);
+        assert!(
+            page.leaf.is_none(),
+            "a leaf block already certified by HighPc must travel in page.blocks"
+        );
+        assert_eq!(page.next_height, None);
+    }
+
+    #[test]
+    fn zero_from_height_does_not_apply_skip_to_height_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RocksDbStateStore::<String>::open(tmp.path(), DatabaseOptions::default()).unwrap();
+        let zero = Block::zero_block(NETWORK, NUM_PRESHARDS);
+        let fork_a = child_with_fee(&zero, 0);
+        let fork_b = child_with_fee(&zero, 1);
+        let leaf = child(&fork_b);
+        store
+            .with_write_tx(|tx| {
+                for block in [&zero, &fork_a, &fork_b, &leaf] {
+                    block.justify().save(tx)?;
+                    block.insert(tx)?;
+                }
+                leaf.as_leaf().set(tx)?;
+                Ok::<_, StorageError>(())
+            })
+            .unwrap();
+
+        let first = page_skipping(&store, Epoch::zero(), 0, 1, BLOCK_BYTES);
+        let expected_first = if fork_a.id() < fork_b.id() {
+            *fork_a.id()
+        } else {
+            *fork_b.id()
+        };
+        assert_eq!(heights(&first), [1]);
+        assert_eq!(first.blocks[0].block.id(), &expected_first);
+        assert_eq!(first.next_height, Some(NodeHeight(1)));
+        assert_eq!(first.next_skip, 1);
+    }
+
+    #[test]
+    fn max_catch_up_page_blocks_counts_leaf_when_sibling_follows_at_leaf_height() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RocksDbStateStore::<String>::open(tmp.path(), DatabaseOptions::default()).unwrap();
+        let mut block = Block::zero_block(NETWORK, NUM_PRESHARDS);
+        let leaf_height = MAX_CATCH_UP_PAGE_BLOCKS as u64;
+        store
+            .with_write_tx(|tx| {
+                block.justify().save(tx)?;
+                block.insert(tx)?;
+                for _ in 1..leaf_height {
+                    block = child(&block);
+                    block.justify().save(tx)?;
+                    block.insert(tx)?;
+                }
+                let fork_a = child_with_fee(&block, 0);
+                let fork_b = child_with_fee(&block, 1);
+                for fork in [&fork_a, &fork_b] {
+                    fork.justify().save(tx)?;
+                    fork.insert(tx)?;
+                }
+                let earlier_leaf = if fork_a.id() < fork_b.id() { &fork_a } else { &fork_b };
+                earlier_leaf.as_leaf().set(tx)?;
+                Ok::<_, StorageError>(())
+            })
+            .unwrap();
+
+        let first = page(&store, Epoch::zero(), 1, usize::MAX);
+        assert_eq!(
+            first.blocks.len() + usize::from(first.leaf.is_some()),
+            MAX_CATCH_UP_PAGE_BLOCKS,
+        );
+        assert_eq!(first.next_height, Some(NodeHeight(leaf_height)));
+        assert_eq!(first.next_skip, 1);
+
+        let second = page_skipping(&store, Epoch::zero(), leaf_height, first.next_skip, usize::MAX);
+        assert_eq!(second.blocks.len(), 1);
+        assert!(second.leaf.is_none());
+        assert_eq!(second.next_height, None);
     }
 }

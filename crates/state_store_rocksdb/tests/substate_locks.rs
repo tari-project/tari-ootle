@@ -1021,3 +1021,96 @@ fn reopen(db: RocksDbStateStore<String>, tmp: &tempfile::TempDir) -> RocksDbStat
     drop(db);
     RocksDbStateStore::open(tmp.path().join("rocksdb"), DatabaseOptions::default()).unwrap()
 }
+
+#[test]
+fn reopening_merges_duplicate_substate_lock_grants_and_ignores_empty_records() {
+    use tari_state_store_rocksdb::column_families::substate_locks::{BlockLockSet, BlockLockSetCf, SubstateLockGrants};
+
+    let (db, tmp) = create_rocksdb();
+    let chain = create_chain(10);
+    let b8 = chain[8].as_leaf();
+    let b9 = chain[9].as_leaf();
+    let substate_id = create_random_substate_id();
+    let empty_substate_id = create_random_substate_id();
+    let (granted_first, granted_last) = ordered_transaction_ids();
+
+    db.with_write_tx(|tx| {
+        commit_chain(tx, &chain);
+        let cf = tx.db().cf(BlockLockSetCf)?;
+        cf.put(
+            b8.block_id(),
+            &BlockLockSet {
+                block_epoch: b8.epoch(),
+                block_height: b8.height(),
+                substates: vec![
+                    SubstateLockGrants {
+                        substate_id: substate_id.clone(),
+                        locks: vec![SubstateLock::new(
+                            granted_first,
+                            SubstateVersion::new(0),
+                            SubstateLockType::Read,
+                            true,
+                        )],
+                    },
+                    SubstateLockGrants {
+                        substate_id: empty_substate_id.clone(),
+                        locks: vec![],
+                    },
+                    SubstateLockGrants {
+                        substate_id: substate_id.clone(),
+                        locks: vec![SubstateLock::new(
+                            granted_last,
+                            SubstateVersion::new(1),
+                            SubstateLockType::Output,
+                            true,
+                        )],
+                    },
+                ],
+            },
+            "test",
+        )?;
+        cf.put(
+            b9.block_id(),
+            &BlockLockSet {
+                block_epoch: b9.epoch(),
+                block_height: b9.height(),
+                substates: vec![],
+            },
+            "test",
+        )?;
+        Ok::<_, StorageError>(())
+    })
+    .unwrap();
+
+    let db = reopen(db, &tmp);
+    {
+        let tx = db.create_read_tx().unwrap();
+        let latest = tx.substate_locks_get_latest_for_substate(&b9, &substate_id).unwrap();
+        assert_eq!(latest.transaction_id(), &granted_last);
+        assert_eq!(
+            tx.substate_locks_get_locked_substates_for_transaction(&b9, &granted_first)
+                .unwrap()
+                .len(),
+            1,
+            "reopen dropped the earlier grant entry when merging duplicate substate_id grants"
+        );
+        assert!(
+            tx.substate_locks_get_latest_for_substate(&b9, &empty_substate_id)
+                .optional()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    db.with_write_tx(|tx| tx.substate_locks_remove_many_for_transactions([&granted_first, &granted_last]))
+        .unwrap();
+    let tx = db.create_read_tx().unwrap();
+    assert!(
+        !tx.db()
+            .cf(BlockLockSetCf)
+            .unwrap()
+            .exists(b8.block_id(), "test")
+            .unwrap(),
+        "empty grant entry kept BlockLockSetCf record alive after releasing all locks"
+    );
+}

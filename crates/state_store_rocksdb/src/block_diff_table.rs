@@ -59,7 +59,7 @@ impl BlockDiffEntry {
                     last: position,
                     versions: HashMap::new(),
                 });
-            if change_order(&changes[entry.last]) < change_order(change) {
+            if change_order(&changes[entry.last]) <= change_order(change) {
                 entry.last = position;
             }
             let version = entry.versions.entry(versioned.version()).or_default();
@@ -68,7 +68,7 @@ impl BlockDiffEntry {
             } else {
                 &mut version.down
             };
-            slot.get_or_insert(position);
+            *slot = Some(position);
         }
         Self { changes, by_substate }
     }

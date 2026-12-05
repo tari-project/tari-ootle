@@ -106,7 +106,9 @@ fn map_registration_error(err: WebauthnServiceError) -> anyhow::Error {
         WebauthnServiceError::AlreadyEnrolled |
         WebauthnServiceError::DuplicateCredential |
         WebauthnServiceError::InvalidSetupToken |
-        WebauthnServiceError::SetupTokenExpired => invalid_request(err),
+        WebauthnServiceError::SetupTokenExpired |
+        WebauthnServiceError::SessionStore(_) |
+        WebauthnServiceError::Webauthn(_) => invalid_request(err),
         other => other.into(),
     }
 }
@@ -130,15 +132,16 @@ pub async fn handle_start_registration(
         None
     };
 
-    let (response, passkey_reg) = webauthn.start_passkey_registration(
-        Uuid::new_v4(),
-        request.username.as_str(),
-        request.username.as_str(),
-        exclude_credentials,
-    )?;
+    let username = request.username.trim();
+    if username.is_empty() {
+        return Err(invalid_params("username", Some("Username must not be empty")));
+    }
+
+    let (response, passkey_reg) =
+        webauthn.start_passkey_registration(Uuid::new_v4(), username, username, exclude_credentials)?;
 
     let session_id = webauthn_service
-        .start_registration(request.username, request.label, passkey_reg, allow_existing)
+        .start_registration(username.to_string(), request.label, passkey_reg, allow_existing)
         .await?;
 
     Ok(WebauthnStartRegisterResponse {
@@ -155,7 +158,10 @@ pub async fn handle_finish_registration(
     let (answer_id, request) = request;
     let webauthn = webauthn(context)?;
     let webauthn_service = webauthn_service(context)?;
-    let session_data = webauthn_service.get_session(&request.session_id).await?;
+    let session_data = webauthn_service
+        .get_session(&request.session_id)
+        .await
+        .map_err(map_registration_error)?;
     if session_data.allow_existing() {
         authorize_enrolled_passkey_addition(context, token)?;
     } else {
@@ -164,7 +170,13 @@ pub async fn handle_finish_registration(
             .verify_setup_token(request.setup_token.as_deref())
             .map_err(map_registration_error)?;
     }
-    let passkey = webauthn.finish_passkey_registration(&request.credential, session_data.passkey_reg())?;
+    let passkey = match webauthn.finish_passkey_registration(&request.credential, session_data.passkey_reg()) {
+        Ok(passkey) => passkey,
+        Err(err) => {
+            webauthn_service.abort_registration(&request.session_id).await;
+            return Err(invalid_request(err));
+        },
+    };
     webauthn_service
         .finish_registration(request.session_id, passkey, request.setup_token.as_deref())
         .await
@@ -627,5 +639,94 @@ mod tests {
                 "bootstrap session must be refused once wallet is enrolled: {err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn reg_start_rejects_empty_or_whitespace_username() {
+        let test = setup().await;
+        let setup_token = test.context.webauthn_service().unwrap().issue_setup_token();
+
+        for bad_username in ["", "   \t\n "] {
+            let err = handle_start_registration(&test.context, None, WebauthnStartRegisterRequest {
+                username: bad_username.to_string(),
+                label: None,
+                setup_token: Some(setup_token.to_string()),
+            })
+            .await
+            .unwrap_err();
+            let jrpc = err
+                .downcast_ref::<axum_jrpc::error::JsonRpcError>()
+                .unwrap_or_else(|| panic!("expected InvalidParams JsonRpcError for '{bad_username}', got: {err:?}"));
+            assert!(matches!(
+                jrpc.error_reason(),
+                axum_jrpc::error::JsonRpcErrorReason::InvalidParams
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn reg_finish_consumes_challenge_on_invalid_attestation_and_maps_errors_to_invalid_request() {
+        let test = setup().await;
+        let setup_token = test.context.webauthn_service().unwrap().issue_setup_token();
+        let start = handle_start_registration(&test.context, None, WebauthnStartRegisterRequest {
+            username: "owner".to_string(),
+            label: None,
+            setup_token: Some(setup_token.to_string()),
+        })
+        .await
+        .unwrap();
+
+        // `dummy_register_credential` carries a fixed challenge that does not match `start.session_id`.
+        let err = handle_finish_registration(
+            &test.context,
+            None,
+            (axum_jrpc::Id::Num(1), WebauthnFinishRegisterRequest {
+                session_id: start.session_id.clone(),
+                credential: dummy_register_credential(),
+                setup_token: Some(setup_token.to_string()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        let jrpc = err
+            .downcast_ref::<axum_jrpc::error::JsonRpcError>()
+            .unwrap_or_else(|| panic!("expected InvalidRequest JsonRpcError, got: {err:?}"));
+        assert!(matches!(
+            jrpc.error_reason(),
+            axum_jrpc::error::JsonRpcErrorReason::ApplicationError(code)
+                if code == crate::server::ApplicationErrorCode::InvalidRequest as i32
+        ));
+        assert!(
+            test.context
+                .webauthn_service()
+                .unwrap()
+                .get_session(&start.session_id)
+                .await
+                .is_err(),
+            "failed cryptographic attestation must consume the single-use registration session"
+        );
+
+        // Repeating or presenting an unknown session_id must also map to InvalidRequest rather than 500 GeneralError.
+        let missing_err = handle_finish_registration(
+            &test.context,
+            None,
+            (axum_jrpc::Id::Num(2), WebauthnFinishRegisterRequest {
+                session_id: start.session_id,
+                credential: dummy_register_credential(),
+                setup_token: Some(setup_token.to_string()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        let missing_jrpc = missing_err
+            .downcast_ref::<axum_jrpc::error::JsonRpcError>()
+            .unwrap_or_else(|| {
+                panic!("expected InvalidRequest JsonRpcError for consumed session, got: {missing_err:?}")
+            });
+        assert!(matches!(
+            missing_jrpc.error_reason(),
+            axum_jrpc::error::JsonRpcErrorReason::ApplicationError(code)
+                if code == crate::server::ApplicationErrorCode::InvalidRequest as i32
+        ));
     }
 }

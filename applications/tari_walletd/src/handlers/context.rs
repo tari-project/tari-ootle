@@ -50,6 +50,8 @@ pub struct AuthIdentity {
     pub permissions: Permissions,
     pub api_key_name: Option<String>,
     pub api_key_id: Option<i32>,
+    /// Unix timestamp (seconds) at which the presenting credential expires, if bounded.
+    pub expires_at: Option<u64>,
     /// The caller presented a token `webrtc.start` minted for a connected app.
     pub delegated: bool,
     /// Which `webrtc.start` call minted the delegated token.
@@ -279,6 +281,9 @@ impl HandlerContext {
                 permissions: granted,
                 api_key_name: Some(row.name),
                 api_key_id: Some(row.id),
+                expires_at: row
+                    .expires_at
+                    .map(|ts| u64::try_from(ts.assume_utc().unix_timestamp()).unwrap_or(0)),
                 delegated: false,
                 delegation_id: None,
                 local_cookie: false,
@@ -289,6 +294,7 @@ impl HandlerContext {
                 permissions: granted,
                 api_key_name: None,
                 api_key_id: None,
+                expires_at: None,
                 delegated: false,
                 delegation_id: None,
                 local_cookie: true,
@@ -299,6 +305,7 @@ impl HandlerContext {
                 permissions: claims.permissions,
                 api_key_name: None,
                 api_key_id: None,
+                expires_at: Some(claims.exp),
                 delegated: claims.delegated,
                 delegation_id: claims.delegation_id,
                 local_cookie: false,
@@ -373,6 +380,10 @@ impl HandlerContext {
                 );
             }
         });
+    }
+
+    pub(crate) fn clear_api_key_last_used_bump(&self, id: i32) {
+        self.api_key_last_used_bumps.remove(&id);
     }
 
     pub fn jwt_api(&self) -> JwtApi<'_> {

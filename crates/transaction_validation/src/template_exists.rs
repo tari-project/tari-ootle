@@ -1,6 +1,8 @@
 //    Copyright 2023 The Tari Project
 //    SPDX-License-Identifier: BSD-3-Clause
 
+use std::collections::HashSet;
+
 use log::warn;
 use tari_ootle_common_types::services::template_provider::TemplateProvider;
 use tari_ootle_transaction::Transaction;
@@ -25,8 +27,11 @@ impl<TProvider: TemplateProvider> Validator<Transaction> for TemplateExistsValid
     type Error = TransactionValidationError;
 
     fn validate(&self, _context: &(), transaction: &Transaction) -> Result<(), TransactionValidationError> {
-        let templates = transaction.referenced_templates_iter();
-        for address in templates {
+        let mut checked = HashSet::new();
+        for address in transaction.referenced_templates_iter() {
+            if !checked.insert(address) {
+                continue;
+            }
             if !self.provider.has_template(address).map_err(|e| {
                 warn!(target: LOG_TARGET, "TemplateExistsValidator - FAIL: Template lookup error: {}", e);
                 TransactionValidationError::TemplateLookupError { source: e.into() }
@@ -175,5 +180,64 @@ mod tests {
             matches!(err, TransactionValidationError::TemplateNotFound { address } if address == unknown),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn deduplicates_repeated_template_lookups_across_instructions_and_witnesses() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use tari_template_lib::types::FunctionName;
+
+        #[derive(Clone)]
+        struct CountingProvider {
+            known: HashSet<TemplateAddress>,
+            lookups: Arc<AtomicUsize>,
+        }
+
+        impl TemplateProvider for CountingProvider {
+            type Error = Infallible;
+            type Template = ();
+
+            fn get_template(&self, address: &TemplateAddress) -> Result<Option<()>, Infallible> {
+                self.lookups.fetch_add(1, Ordering::Relaxed);
+                Ok(self.known.contains(address).then_some(()))
+            }
+        }
+
+        let t1 = TemplateAddress::from_array([1; 32]);
+        let t2 = TemplateAddress::from_array([2; 32]);
+        let call = |address: TemplateAddress| Instruction::CallFunction {
+            address,
+            function: FunctionName::try_from("f").unwrap(),
+            args: vec![],
+        };
+
+        let tx = Transaction::new(
+            UnsealedTransactionV1::new(
+                UnsignedTransactionV1::new(
+                    Network::LocalNet.as_byte(),
+                    vec![call(t1), call(t1)],
+                    vec![call(t1), call(t2), call(t1), call(t2)],
+                    IndexSet::new(),
+                    None,
+                    tari_ootle_common_types::Epoch(10),
+                    false,
+                ),
+                vec![],
+            )
+            .into(),
+            TransactionSealSignature::new(RistrettoPublicKeyBytes::zero(), Sr25519SignatureBytes::zero()),
+        );
+
+        let provider = CountingProvider {
+            known: HashSet::from([t1, t2]),
+            lookups: Arc::new(AtomicUsize::new(0)),
+        };
+        let validator = TemplateExistsValidator::new(provider);
+        validator.validate(&(), &tx).unwrap();
+        assert_eq!(validator.provider.lookups.load(Ordering::Relaxed), 2);
     }
 }

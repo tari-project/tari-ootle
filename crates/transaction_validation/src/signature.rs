@@ -8,16 +8,25 @@ use crate::{TransactionValidationError, Validator};
 
 const LOG_TARGET: &str = "tari::ootle::mempool::validators::signature";
 
-#[derive(Debug)]
-pub struct TransactionSignatureValidator;
+/// Validates the structural properties of a transaction's authorization envelope without verifying cryptographic
+/// signatures: at least one authorizer exists, `SchemaVersion::V2` authorization keys are strictly ascending, and
+/// any declared `MainSigner::Authorizer` appears in `signatures`.
+#[derive(Debug, Clone, Default)]
+pub struct TransactionAuthorizerValidator;
 
-impl Validator<Transaction> for TransactionSignatureValidator {
+impl TransactionAuthorizerValidator {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Validator<Transaction> for TransactionAuthorizerValidator {
     type Context = ();
     type Error = TransactionValidationError;
 
     fn validate(&self, _context: &(), transaction: &Transaction) -> Result<(), TransactionValidationError> {
         if !transaction.has_authorizer() {
-            warn!(target: LOG_TARGET, "TransactionSignatureValidator - FAIL: No authorizer");
+            warn!(target: LOG_TARGET, "TransactionAuthorizerValidator - FAIL: No authorizer");
             return Err(TransactionValidationError::TransactionNotSigned {
                 transaction_id: transaction.calculate_id(),
             });
@@ -26,7 +35,7 @@ impl Validator<Transaction> for TransactionSignatureValidator {
         if !transaction.has_canonical_authorizations() {
             warn!(
                 target: LOG_TARGET,
-                "TransactionSignatureValidator - FAIL: Authorization list is not strictly ascending by public key"
+                "TransactionAuthorizerValidator - FAIL: Authorization list is not strictly ascending by public key"
             );
             return Err(TransactionValidationError::AuthorizationsNotCanonical {
                 transaction_id: transaction.calculate_id(),
@@ -36,12 +45,26 @@ impl Validator<Transaction> for TransactionSignatureValidator {
         if let MainSigner::Authorizer(public_key) = transaction.declared_main_signer() &&
             transaction.main_signer().is_none()
         {
-            warn!(target: LOG_TARGET, "TransactionSignatureValidator - FAIL: Main signer {public_key} did not sign");
+            warn!(target: LOG_TARGET, "TransactionAuthorizerValidator - FAIL: Main signer {public_key} did not sign");
             return Err(TransactionValidationError::MainSignerDidNotSign {
                 transaction_id: transaction.calculate_id(),
                 public_key: *public_key,
             });
         }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct TransactionSignatureValidator;
+
+impl Validator<Transaction> for TransactionSignatureValidator {
+    type Context = ();
+    type Error = TransactionValidationError;
+
+    fn validate(&self, context: &(), transaction: &Transaction) -> Result<(), TransactionValidationError> {
+        TransactionAuthorizerValidator.validate(context, transaction)?;
 
         if !transaction.verify_all_signatures() {
             warn!(target: LOG_TARGET, "TransactionSignatureValidator - FAIL: Invalid signature");
@@ -94,6 +117,81 @@ mod tests {
         assert!(matches!(
             err,
             TransactionValidationError::MainSignerDidNotSign { public_key, .. } if public_key == absent
+        ));
+    }
+
+    #[test]
+    fn authorizer_validator_rejects_missing_non_canonical_and_unmatched_main_signer_without_verifying_crypto() {
+        use indexmap::IndexSet;
+        use tari_ootle_transaction::{
+            Network,
+            Sr25519SignatureBytes,
+            TransactionSealSignature,
+            TransactionSignature,
+            UnsealedTransaction,
+            UnsealedTransactionV1,
+            UnsignedTransactionV1,
+        };
+
+        let pk_a = public_key(&PrivateKey::from(2u64));
+        let pk_b = public_key(&PrivateKey::from(3u64));
+        let (low_pk, high_pk) = if pk_a < pk_b { (pk_a, pk_b) } else { (pk_b, pk_a) };
+
+        let build_v2 = |main_signer: MainSigner, sig_keys: &[RistrettoPublicKeyBytes]| -> Transaction {
+            let mut unsigned = UnsignedTransactionV1::new(
+                Network::LocalNet.as_byte(),
+                vec![],
+                vec![],
+                IndexSet::new(),
+                None,
+                Epoch(10),
+                true,
+            );
+            unsigned.main_signer = main_signer;
+            let sigs = sig_keys
+                .iter()
+                .map(|pk| TransactionSignature::new(*pk, Sr25519SignatureBytes::zero()))
+                .collect();
+            Transaction::new(
+                UnsealedTransaction::V2(UnsealedTransactionV1::new(unsigned, sigs)),
+                TransactionSealSignature::new(low_pk, Sr25519SignatureBytes::zero()),
+            )
+        };
+
+        // Dummy/unverified signatures with valid authorizer structure must pass.
+        let valid_seal = build_v2(MainSigner::SealSigner, &[]);
+        assert!(!valid_seal.verify_all_signatures());
+        TransactionAuthorizerValidator::new()
+            .validate(&(), &valid_seal)
+            .unwrap();
+
+        let valid_co_signed = build_v2(MainSigner::Authorizer(low_pk), &[low_pk, high_pk]);
+        assert!(!valid_co_signed.verify_all_signatures());
+        TransactionAuthorizerValidator::new()
+            .validate(&(), &valid_co_signed)
+            .unwrap();
+
+        // Missing authorizer (`MainSigner::None` with empty `signatures`) must be rejected.
+        let unsigned_none = build_v2(MainSigner::None, &[]);
+        assert!(matches!(
+            TransactionAuthorizerValidator::new().validate(&(), &unsigned_none),
+            Err(TransactionValidationError::TransactionNotSigned { .. })
+        ));
+
+        // Non-canonical V2 authorizer order or duplicates must be rejected.
+        for bad_keys in [vec![high_pk, low_pk], vec![low_pk, low_pk]] {
+            let non_canonical = build_v2(MainSigner::SealSigner, &bad_keys);
+            assert!(matches!(
+                TransactionAuthorizerValidator::new().validate(&(), &non_canonical),
+                Err(TransactionValidationError::AuthorizationsNotCanonical { .. })
+            ));
+        }
+
+        // Declared `MainSigner::Authorizer` missing from `signatures` must be rejected.
+        let unmatched = build_v2(MainSigner::Authorizer(high_pk), &[low_pk]);
+        assert!(matches!(
+            TransactionAuthorizerValidator::new().validate(&(), &unmatched),
+            Err(TransactionValidationError::MainSignerDidNotSign { public_key, .. }) if public_key == high_pk
         ));
     }
 }

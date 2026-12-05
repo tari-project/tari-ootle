@@ -2,13 +2,14 @@
 //   SPDX-License-Identifier: BSD-3-Clause
 
 use std::{
-    cell::Cell,
-    sync::{Mutex, MutexGuard, TryLockError},
+    cell::RefCell,
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
 
-use rocksdb::TransactionDB;
+use rocksdb::{ErrorKind, TransactionDB};
 use serde::{Serialize, de::DeserializeOwned};
+use smallvec::SmallVec;
 use tari_ootle_common_types::{
     NodeAddressable,
     diagnostics::{DiagnosticEvent, DiagnosticEventFilter, DiagnosticEventRecord, unix_millis_now},
@@ -20,51 +21,67 @@ use tari_ootle_storage::{
     DiagnosticRetention,
     Ordering,
     StateStore,
+    StateStoreWriteTransaction,
     StorageError,
 };
 
-use crate::{column_families::diagnostic_event::DiagnosticEventCf, store::RocksDbStateStore};
-
-static APPEND_LOCK: Mutex<()> = Mutex::new(());
+use crate::{
+    column_families::diagnostic_event::DiagnosticEventCf,
+    error::RocksDbStorageError,
+    store::RocksDbStateStore,
+};
 
 thread_local! {
-    /// Whether this thread is between taking [`APPEND_LOCK`] and releasing it.
-    static IS_APPENDING: Cell<bool> = const { Cell::new(false) };
+    /// Store-specific append locks currently held by this thread, keyed by `Arc::as_ptr` address.
+    static APPENDING_STORES: RefCell<SmallVec<usize, 4>> = const { RefCell::new(SmallVec::new()) };
 }
 
 /// How long [`acquire_append_lock`] waits for another thread before appending unserialised.
 const APPEND_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 const APPEND_LOCK_POLL: Duration = Duration::from_millis(5);
+/// Per-key pessimistic lock timeout (in ms) so a wedged uncommitted transaction cannot stall an append.
+const APPEND_KEY_LOCK_TIMEOUT_MS: i64 = 5;
+/// Maximum number of consecutive locked/conflicting event IDs probed before giving up.
+const MAX_CONTENDED_ID_PROBES: usize = 1024;
 
-struct AppendGuard {
-    _lock: Option<MutexGuard<'static, ()>>,
+pub(crate) struct AppendGuard<'a> {
+    lock_id: usize,
+    _lock: Option<MutexGuard<'a, ()>>,
 }
 
-impl Drop for AppendGuard {
+impl Drop for AppendGuard<'_> {
     fn drop(&mut self) {
-        IS_APPENDING.with(|flag| flag.set(false));
+        APPENDING_STORES.with(|active| {
+            let mut active = active.borrow_mut();
+            if let Some(pos) = active.iter().rposition(|id| *id == self.lock_id) {
+                active.swap_remove(pos);
+            }
+        });
     }
 }
 
-/// Serialises the read-then-write that assigns event ids.
+/// Serialises the read-then-write that assigns event ids for one store instance.
 ///
-/// Returns `None` when this thread already holds the lock. That happens when a thread panics inside
-/// an append: the panic hook runs on the panicking thread before unwinding releases anything, so the
-/// hook re-enters here while the outer write transaction is still open and holding rocksdb's own
-/// locks on the keys it has written. Waiting cannot help — the holder is this thread — and the write
-/// would only contend with that stalled transaction, so the caller skips the append instead.
+/// Returns `None` when this thread already holds `append_lock`. That happens when a thread panics
+/// inside an append on the same store: the panic hook runs on the panicking thread before unwinding
+/// releases anything, so the hook re-enters here while the outer write transaction is still open and
+/// holding rocksdb's own locks on the keys it has written. Waiting cannot help — the holder is this
+/// thread — and the write would only contend with that stalled transaction, so the caller skips the
+/// append instead.
 ///
 /// Waiting on *another* thread is bounded so that a holder wedged mid-transaction cannot hang the
-/// panic hook indefinitely; appending unserialised risks losing one racing event, which is the
-/// better of the two outcomes.
-fn acquire_append_lock() -> Option<AppendGuard> {
-    if IS_APPENDING.with(Cell::get) {
+/// panic hook indefinitely; if the timeout elapses, the caller proceeds unserialised and steps past
+/// any keys whose row locks are held by the wedged transaction.
+fn acquire_append_lock(append_lock: &Arc<Mutex<()>>) -> Option<AppendGuard<'_>> {
+    let lock_id = Arc::as_ptr(append_lock) as usize;
+    let already_appending = APPENDING_STORES.with(|active| active.borrow().contains(&lock_id));
+    if already_appending {
         return None;
     }
 
     let deadline = Instant::now() + APPEND_LOCK_TIMEOUT;
     let lock = loop {
-        match APPEND_LOCK.try_lock() {
+        match append_lock.try_lock() {
             Ok(guard) => break Some(guard),
             Err(TryLockError::Poisoned(err)) => break Some(err.into_inner()),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
@@ -74,8 +91,27 @@ fn acquire_append_lock() -> Option<AppendGuard> {
         }
     };
 
-    IS_APPENDING.with(|flag| flag.set(true));
-    Some(AppendGuard { _lock: lock })
+    APPENDING_STORES.with(|active| active.borrow_mut().push(lock_id));
+    Some(AppendGuard { lock_id, _lock: lock })
+}
+
+fn is_key_contended(err: &RocksDbStorageError) -> bool {
+    match err {
+        RocksDbStorageError::ConflictingInsert { .. } => true,
+        RocksDbStorageError::RocksDbError { source, .. } => {
+            matches!(
+                source.kind(),
+                ErrorKind::TimedOut | ErrorKind::Busy | ErrorKind::TryAgain
+            )
+        },
+        _ => false,
+    }
+}
+
+fn id_exhausted_error() -> StorageError {
+    StorageError::QueryError {
+        reason: "diagnostic_events_append: diagnostic event id space exhausted".to_string(),
+    }
 }
 
 impl<TAddr> DiagnosticEventStore for RocksDbStateStore<TAddr, TransactionDB>
@@ -88,31 +124,58 @@ where TAddr: NodeAddressable + Serialize + DeserializeOwned + 'static
         }
 
         // The next id is derived from the highest key, and that read is not conflict-tracked, so two
-        // appends racing would both pick the same id and one would overwrite the other. Appends come
-        // from the writer task and from the panic hook, which can run on any thread at any moment,
-        // so they are serialised here. Contention is effectively nil: both are rare, and the lock is
-        // held only for the write transaction.
-        let Some(_guard) = acquire_append_lock() else {
+        // appends racing on the same store would pick the same id and contend on its row lock. Appends
+        // come from the writer task and from the panic hook, which can run on any thread at any moment,
+        // so they are serialised per store here.
+        let Some(_guard) = acquire_append_lock(self.diagnostic_append_lock()) else {
             return Err(StorageError::QueryError {
                 reason: "diagnostic_events_append re-entered on a thread that is already appending".to_string(),
             });
         };
 
-        self.with_write_tx(|tx| {
+        let mut tx = self.begin_write_tx_with_lock_timeout(APPEND_KEY_LOCK_TIMEOUT_MS);
+        let result = (|| -> Result<Option<u64>, StorageError> {
             let cf = tx.db().cf(DiagnosticEventCf)?;
-            let mut next_id = cf
-                .key_iterator(Ordering::Descending, OPERATION)
-                .next()
-                .transpose()?
-                .map_or(0, |last| last.saturating_add(1));
+            let mut next_id = match cf.key_iterator(Ordering::Descending, OPERATION).next().transpose()? {
+                Some(last) => last.checked_add(1).ok_or_else(id_exhausted_error)?,
+                None => 0,
+            };
 
+            let mut last_assigned: Option<u64> = None;
             for event in events {
-                cf.put(&next_id, event, OPERATION)?;
-                next_id = next_id.saturating_add(1);
+                if let Some(prev) = last_assigned {
+                    next_id = prev.checked_add(1).ok_or_else(id_exhausted_error)?;
+                }
+
+                let mut probes = 0usize;
+                loop {
+                    match cf.insert(&next_id, event, OPERATION) {
+                        Ok(()) => {
+                            last_assigned = Some(next_id);
+                            break;
+                        },
+                        Err(err) if is_key_contended(&err) && probes < MAX_CONTENDED_ID_PROBES => {
+                            probes += 1;
+                            next_id = next_id.checked_add(1).ok_or_else(id_exhausted_error)?;
+                        },
+                        Err(err) => return Err(err.into()),
+                    }
+                }
             }
 
-            Ok(Some(next_id - 1))
-        })
+            Ok(last_assigned)
+        })();
+
+        match result {
+            Ok(last_id) => {
+                tx.commit()?;
+                Ok(last_id)
+            },
+            Err(err) => {
+                let _ignore = tx.rollback();
+                Err(err)
+            },
+        }
     }
 
     fn diagnostic_events_query(&self, page: &DiagnosticEventPage) -> Result<Vec<DiagnosticEventRecord>, StorageError> {
@@ -234,5 +297,50 @@ where TAddr: NodeAddressable + Serialize + DeserializeOwned + 'static
             .unwrap_or(oldest);
 
         Ok(Some((oldest, newest)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_ootle_common_types::diagnostics::DiagnosticLevel;
+
+    use super::*;
+    use crate::options::DatabaseOptions;
+
+    #[test]
+    fn append_lock_and_reentrancy_are_scoped_per_store_instance() {
+        let temp_a = tempfile::tempdir().unwrap();
+        let temp_b = tempfile::tempdir().unwrap();
+        let store_a =
+            RocksDbStateStore::<String>::open(temp_a.path().join("db_a"), DatabaseOptions::default()).unwrap();
+        let store_b =
+            RocksDbStateStore::<String>::open(temp_b.path().join("db_b"), DatabaseOptions::default()).unwrap();
+
+        // Hold store_a's append guard on this thread (as if store_a panicked mid-append).
+        let _guard_a = acquire_append_lock(store_a.diagnostic_append_lock()).unwrap();
+
+        // Re-entering store_a on the same thread is refused immediately.
+        let event = DiagnosticEvent::new(DiagnosticLevel::Error, "panic.hook", "boom");
+        assert!(store_a.diagnostic_events_append(std::slice::from_ref(&event)).is_err());
+
+        // Appending to an independent store_b on the same thread must succeed without false re-entrancy rejection.
+        assert_eq!(
+            store_b.diagnostic_events_append(std::slice::from_ref(&event)).unwrap(),
+            Some(0)
+        );
+
+        // Appending to store_b from another thread must not wait on store_a's 250ms APPEND_LOCK_TIMEOUT.
+        let start = Instant::now();
+        let store_b_clone = store_b.clone();
+        let second = std::thread::spawn(move || store_b_clone.diagnostic_events_append(&[event]))
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, Some(1));
+        assert!(
+            start.elapsed() < APPEND_LOCK_TIMEOUT / 2,
+            "independent store_b blocked on store_a's append lock: {:?}",
+            start.elapsed()
+        );
     }
 }

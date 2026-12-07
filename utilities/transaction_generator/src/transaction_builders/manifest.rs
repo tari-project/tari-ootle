@@ -4,6 +4,7 @@
 use std::{collections::HashMap, fs, path::Path};
 
 use ootle_byte_type::ToByteType;
+use rand::RngExt;
 use tari_crypto::{
     keys::PublicKey,
     ristretto::{RistrettoPublicKey, RistrettoSecretKey},
@@ -46,9 +47,11 @@ pub fn builder<P: AsRef<Path>>(
     // the generator assigned their `BlobIndex`es. They must be attached to every transaction in the
     // same order so the indices in `Instruction::PublishTemplate` resolve correctly.
     let blobs = instructions.blobs;
+    let base_nonce: u64 = rand::rng().random();
 
-    Ok(Box::new(move |_| {
+    Ok(Box::new(move |index| {
         let mut builder = Transaction::builder(network.as_byte(), max_epoch)
+            .with_nonce(base_nonce.wrapping_add(index))
             .with_fee_instructions(fee_instructions.clone())
             .with_instructions(main_instructions.clone());
         for (i, blob) in blobs.iter().enumerate() {

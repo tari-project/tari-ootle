@@ -117,19 +117,22 @@ async fn stress_test(args: StressTestArgs) -> anyhow::Result<Option<StressTestRe
         // OS.
         bounded_spawn
             .spawn(async move {
+                let transaction_id = transaction.calculate_id();
                 let envelope = match TransactionEnvelope::encode(transaction) {
                     Ok(env) => env,
                     Err(e) => {
-                        println!("Failed to encode transaction: {}", e);
+                        println!("Failed to encode transaction {}: {}", transaction_id, e);
+                        let _ = submitted_tx.send(SubmissionOutcome::Failed(transaction_id));
                         return;
                     },
                 };
                 match submit_transaction(&client, envelope).await {
                     Ok(transaction_id) => {
-                        submitted_tx.send(transaction_id).unwrap();
+                        let _ = submitted_tx.send(SubmissionOutcome::Submitted(transaction_id));
                     },
                     Err(e) => {
-                        println!("Failed to submit transaction: {}", e);
+                        println!("Failed to submit transaction {}: {}", transaction_id, e);
+                        let _ = submitted_tx.send(SubmissionOutcome::Failed(transaction_id));
                     },
                 }
             })
@@ -150,12 +153,17 @@ async fn stress_test(args: StressTestArgs) -> anyhow::Result<Option<StressTestRe
     Ok(Some(results))
 }
 
+enum SubmissionOutcome {
+    Submitted(TransactionId),
+    Failed(TransactionId),
+}
+
 #[allow(clippy::too_many_lines)]
 async fn fetch_result_summary(
     clients: Vec<IndexerClient>,
-    mut submitted_rx: mpsc::UnboundedReceiver<TransactionId>,
+    mut submitted_rx: mpsc::UnboundedReceiver<SubmissionOutcome>,
 ) -> StressTestResultSummary {
-    let bounded_spawn = BoundedSpawn::new(clients.len());
+    let bounded_spawn = BoundedSpawn::new(clients.len().max(1));
     let (results_tx, mut results_rx) = mpsc::channel::<TxFinalized>(10);
 
     // Result collector
@@ -198,7 +206,23 @@ async fn fetch_result_summary(
     });
 
     // Result emitter
-    while let Some(transaction_id) = submitted_rx.recv().await {
+    while let Some(submission) = submitted_rx.recv().await {
+        let transaction_id = match submission {
+            SubmissionOutcome::Submitted(transaction_id) => transaction_id,
+            SubmissionOutcome::Failed(transaction_id) => {
+                results_tx
+                    .send(TxFinalized {
+                        transaction_id,
+                        outcome: Outcome::Error,
+                        num_up_substates: 0,
+                        num_down_substates: 0,
+                        execution_time: Duration::ZERO,
+                    })
+                    .await
+                    .unwrap();
+                continue;
+            },
+        };
         let clients = clients.clone();
         let num_clients = clients.len();
         let results_tx = results_tx.clone();
@@ -544,4 +568,74 @@ fn print_summary(summary: &StressTestResultSummary) {
         summary.total_execution_time,
         summary.slowest_execution_time,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use super::*;
+
+    struct TempFileGuard(PathBuf);
+
+    impl TempFileGuard {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "tari_tx_submitter_{label}_{}_{id}.json",
+                std::process::id()
+            ));
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            drop(std::fs::remove_file(&self.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_result_summary_counts_failed_submissions_as_errors() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let tx_id_1 = TransactionId::new([1u8; 32]);
+        let tx_id_2 = TransactionId::new([2u8; 32]);
+        tx.send(SubmissionOutcome::Failed(tx_id_1)).unwrap();
+        tx.send(SubmissionOutcome::Failed(tx_id_2)).unwrap();
+        drop(tx);
+
+        let summary = fetch_result_summary(vec![], rx).await;
+        assert_eq!(summary.num_transactions, 2);
+        assert_eq!(summary.num_errors, 2);
+        assert_eq!(summary.num_committed, 0);
+        assert_eq!(summary.outcomes, vec![(tx_id_1, "errored"), (tx_id_2, "errored")]);
+    }
+
+    #[test]
+    fn write_report_includes_failed_submission_counts_and_outcomes() {
+        let tx_ok = TransactionId::new([3u8; 32]);
+        let tx_err = TransactionId::new([4u8; 32]);
+        let summary = StressTestResultSummary {
+            num_transactions: 2,
+            num_committed: 1,
+            num_errors: 1,
+            outcomes: vec![(tx_ok, "committed"), (tx_err, "errored")],
+            ..StressTestResultSummary::default()
+        };
+
+        let temp = TempFileGuard::new("report");
+        write_report(&temp.0, &summary).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&std::fs::read(&temp.0).unwrap()).unwrap();
+        assert_eq!(parsed["results"], 2);
+        assert_eq!(parsed["committed"], 1);
+        assert_eq!(parsed["errored"], 1);
+        assert_eq!(parsed["transactions"][0]["id"], tx_ok.to_string());
+        assert_eq!(parsed["transactions"][0]["outcome"], "committed");
+        assert_eq!(parsed["transactions"][1]["id"], tx_err.to_string());
+        assert_eq!(parsed["transactions"][1]["outcome"], "errored");
+    }
 }

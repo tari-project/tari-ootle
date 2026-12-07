@@ -22,6 +22,7 @@
 
 import { useEffect, useState } from "react";
 import { parseTimestamp } from "../utils/helpers";
+import { scheduleTimeAgoUpdates } from "./timeAgoSchedule";
 
 export function formatTimeAgo(rawTimestamp: string | null | undefined, now: Date = new Date()): string {
   const date = parseTimestamp(rawTimestamp);
@@ -50,15 +51,15 @@ export function useTimeAgo(rawTimestamp: string | null | undefined): string {
   const [display, setDisplay] = useState(() => formatTimeAgo(rawTimestamp));
 
   useEffect(() => {
-    const update = () => setDisplay(formatTimeAgo(rawTimestamp));
-    update();
-
-    if (!parseTimestamp(rawTimestamp)) {
+    const timestampMs = parseTimestamp(rawTimestamp)?.getTime() ?? null;
+    if (timestampMs === null) {
+      setDisplay("");
       return;
     }
 
-    const interval = setInterval(update, 60 * 1000);
-    return () => clearInterval(interval);
+    return scheduleTimeAgoUpdates(timestampMs, (nowMs) => {
+      setDisplay(formatTimeAgo(rawTimestamp, new Date(nowMs)));
+    });
   }, [rawTimestamp]);
 
   return display;

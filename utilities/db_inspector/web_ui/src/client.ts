@@ -1,30 +1,17 @@
 //   Copyright 2025 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-const BASE_URL = (import.meta.env.VITE_API_ADDRESS || "http://localhost:9090/api").replace(/\/+$/, "");
+import { buildApiUrl, type Params, resolveApiBaseUrl } from "./clientUrl.ts";
 
-export type Params = { [key: string]: string | number | boolean | null };
+export type { Params } from "./clientUrl.ts";
 
-function getUrl(entity: string, params: Params = {}) {
-  function toQueryString(params: Params): string {
-    const searchParams = new URLSearchParams();
-    for (const [key, value] of Object.entries(params)) {
-      if (value !== null && value !== undefined) {
-        searchParams.append(key, String(value));
-      }
-    }
-    return searchParams.toString();
-  }
-
-  const queryString = toQueryString(params);
-  return `${BASE_URL}/${entity}${queryString ? `?${queryString}` : ""}`;
-}
+const BASE_URL = resolveApiBaseUrl(import.meta.env.VITE_API_ADDRESS, import.meta.env.DEV);
 
 async function getRequest(path: string, params: Params = {}) {
   const headers = {
     "Content-Type": "application/json",
   };
-  const response = await fetch(getUrl(path, params), {
+  const response = await fetch(buildApiUrl(path, params, BASE_URL), {
     method: "GET",
     headers,
   });

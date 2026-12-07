@@ -35,7 +35,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let endpoint = cli
         .daemon_jrpc_endpoint
         .unwrap_or_else(|| "/ip4/127.0.0.1/tcp/5100".parse().unwrap());
-    let endpoint = multiaddr_to_http_url(endpoint)?;
+    let endpoint = multiaddr_to_jrpc_url(endpoint)?;
 
     log::info!("🌍️ Connecting to {}", endpoint);
     let client = WalletDaemonClient::connect(endpoint, token)?;
@@ -91,6 +91,12 @@ pub fn multiaddr_to_http_url(multiaddr: Multiaddr) -> anyhow::Result<Url> {
     Ok(url)
 }
 
+pub fn multiaddr_to_jrpc_url(multiaddr: Multiaddr) -> anyhow::Result<Url> {
+    let mut url = multiaddr_to_http_url(multiaddr)?;
+    url.set_path("/json_rpc");
+    Ok(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +120,32 @@ mod tests {
 
         let dns: Multiaddr = "/dns4/localhost/tcp/5100".parse().unwrap();
         assert_eq!(multiaddr_to_http_url(dns).unwrap().as_str(), "http://localhost:5100/");
+    }
+
+    #[test]
+    fn multiaddr_to_jrpc_url_targets_json_rpc_path() {
+        let ipv4: Multiaddr = "/ip4/127.0.0.1/tcp/5100".parse().unwrap();
+        assert_eq!(
+            multiaddr_to_jrpc_url(ipv4).unwrap().as_str(),
+            "http://127.0.0.1:5100/json_rpc"
+        );
+
+        let ipv6_loopback: Multiaddr = "/ip6/::1/tcp/5100".parse().unwrap();
+        assert_eq!(
+            multiaddr_to_jrpc_url(ipv6_loopback).unwrap().as_str(),
+            "http://[::1]:5100/json_rpc"
+        );
+
+        let ipv6_https: Multiaddr = "/ip6/2001:db8::1/tcp/5100/https".parse().unwrap();
+        assert_eq!(
+            multiaddr_to_jrpc_url(ipv6_https).unwrap().as_str(),
+            "https://[2001:db8::1]:5100/json_rpc"
+        );
+
+        let dns: Multiaddr = "/dns4/localhost/tcp/5100".parse().unwrap();
+        assert_eq!(
+            multiaddr_to_jrpc_url(dns).unwrap().as_str(),
+            "http://localhost:5100/json_rpc"
+        );
     }
 }

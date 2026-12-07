@@ -1,6 +1,14 @@
 //  Copyright 2026 The Tari Project
 //  SPDX-License-Identifier: BSD-3-Clause
 
+function normalizeUrl(raw: string): string | null {
+  try {
+    return new URL(raw).href;
+  } catch {
+    return null;
+  }
+}
+
 export function validateIndexerUrl(value: string, existingUrls: readonly string[] = []): string | null {
   let url: URL;
   try {
@@ -11,7 +19,11 @@ export function validateIndexerUrl(value: string, existingUrls: readonly string[
   } catch {
     return "Invalid URL";
   }
-  if (existingUrls.includes(url.href)) {
+  if (url.username || url.password) {
+    return "URL must not include credentials";
+  }
+  const normalizedExisting = existingUrls.map((existing) => normalizeUrl(existing) ?? existing.trim());
+  if (normalizedExisting.includes(url.href)) {
     return "This indexer is already configured";
   }
   return null;

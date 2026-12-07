@@ -25,4 +25,17 @@ describe("validateIndexerUrl", () => {
     expect(validateIndexerUrl("https://indexer.tari.com/api", existing)).toBe("This indexer is already configured");
     expect(validateIndexerUrl("https://indexer.tari.com/other", existing)).toBeNull();
   });
+
+  it("rejects URLs with embedded credentials", () => {
+    expect(validateIndexerUrl("https://user:pass@indexer.tari.com")).toBe("URL must not include credentials");
+    expect(validateIndexerUrl("https://user@indexer.tari.com")).toBe("URL must not include credentials");
+    expect(validateIndexerUrl("https://:pass@indexer.tari.com")).toBe("URL must not include credentials");
+  });
+
+  it("detects duplicates even when existingUrls contains non-canonical or malformed entries", () => {
+    const existing = ["http://localhost:9000", "HTTPS://INDEXER.TARI.COM", "not-a-url"];
+    expect(validateIndexerUrl("http://localhost:9000/", existing)).toBe("This indexer is already configured");
+    expect(validateIndexerUrl("https://indexer.tari.com/", existing)).toBe("This indexer is already configured");
+    expect(validateIndexerUrl("http://localhost:9001/", existing)).toBeNull();
+  });
 });

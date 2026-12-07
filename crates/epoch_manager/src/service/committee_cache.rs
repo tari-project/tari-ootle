@@ -58,6 +58,23 @@ impl<TAddr: NodeAddressable> CommitteeCache<TAddr> {
         cell.get_or_try_init(init).await.cloned()
     }
 
+    /// Returns the cached committee for `key` if its cell is already initialized, without waiting
+    /// on an in-flight initializer.
+    pub async fn get(&self, key: &(Epoch, ShardGroup)) -> Option<Arc<Committee<TAddr>>> {
+        let map = self.inner.read().await;
+        map.get(key).and_then(|cell| cell.get().cloned())
+    }
+
+    /// Populates `key` with `committee` if the cell is not already initialized or being initialized,
+    /// without waiting on an in-flight initializer.
+    pub async fn try_insert(&self, key: (Epoch, ShardGroup), committee: Arc<Committee<TAddr>>) {
+        let cell = {
+            let mut map = self.inner.write().await;
+            map.entry(key).or_insert_with(|| Arc::new(OnceCell::new())).clone()
+        };
+        let _ignore = cell.set(committee);
+    }
+
     /// Drop all cached entries. Called on epoch advance, when committee
     /// assignments change for the new epoch.
     pub async fn clear(&self) {
@@ -191,5 +208,37 @@ mod tests {
             .unwrap();
 
         assert_eq!(calls.load(Ordering::SeqCst), 2, "init runs again after clear");
+    }
+
+    #[tokio::test]
+    async fn get_and_try_insert_do_not_wait_on_in_flight_initializer() {
+        use tokio::sync::oneshot;
+
+        let cache = CommitteeCache::<String>::new();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+
+        let init_cache = cache.clone();
+        let init_task = tokio::spawn(async move {
+            init_cache
+                .get_or_try_init::<_, _, ()>(key(), || async move {
+                    let _ignore = started_tx.send(());
+                    let _ignore = release_rx.await;
+                    Ok(Arc::new(Committee::empty()))
+                })
+                .await
+                .unwrap()
+        });
+
+        started_rx.await.unwrap();
+
+        assert!(cache.get(&key()).await.is_none());
+        cache.try_insert(key(), Arc::new(Committee::empty())).await;
+        assert!(cache.get(&key()).await.is_none());
+
+        let _ignore = release_tx.send(());
+        let initialized = init_task.await.unwrap();
+        let cached = cache.get(&key()).await.unwrap();
+        assert!(Arc::ptr_eq(&initialized, &cached));
     }
 }

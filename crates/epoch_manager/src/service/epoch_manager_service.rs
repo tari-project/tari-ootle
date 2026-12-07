@@ -526,13 +526,17 @@ impl<TSpec: EpochManagerSpec> EpochManagerService<TSpec> {
         let num_committees = self.inner.get_number_of_committees(epoch)?;
         let shard_group = substate_address.to_shard_group(self.inner.config().num_preshards, num_committees);
 
+        // Do not await an in-flight OnceCell initializer from the service task: a caller handle
+        // may hold that initializer while waiting on this service to process GetCommitteeForShardGroup.
+        if let Some(committee) = self.committee_cache.get(&(epoch, shard_group)).await {
+            return Ok(committee);
+        }
+
+        let committee = Arc::new(self.inner.get_committee_for_substate(epoch, substate_address)?);
         self.committee_cache
-            .get_or_try_init((epoch, shard_group), || async {
-                Ok(Arc::new(
-                    self.inner.get_committee_for_substate(epoch, substate_address)?,
-                ))
-            })
-            .await
+            .try_insert((epoch, shard_group), committee.clone())
+            .await;
+        Ok(committee)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1453,5 +1457,113 @@ mod tests {
             !Arc::ptr_eq(&second_cached, &third_cached),
             "DeactivateValidatorNode at or before current_epoch must clear committee_cache"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_substate_and_shard_group_lookups_do_not_deadlock() {
+        use std::time::Duration;
+
+        use crate::traits::EpochManagerReader;
+
+        struct PendingOracle;
+
+        impl EpochEventOracle for PendingOracle {
+            async fn next_epoch_event(&mut self) -> Option<EpochEvent> {
+                std::future::pending().await
+            }
+        }
+
+        struct PendingSpec;
+
+        impl EpochManagerSpec for PendingSpec {
+            type Addr = RistrettoPublicKeyBytes;
+            type EpochEventOracle = PendingOracle;
+        }
+
+        let shutdown = Shutdown::new();
+        let all_shards = ShardGroup::all_shards(NumPreshards::P256);
+        let global_db = GlobalDb::new(SqliteGlobalDbAdapter::new(
+            SqliteConnection::establish(":memory:").unwrap(),
+        ));
+        global_db.adapter().migrate().unwrap();
+
+        register(&global_db, 1, Epoch(5));
+
+        let config = EpochManagerConfig {
+            network: ootle_network::Network::LocalNet,
+            base_layer_confirmations: 0,
+            committee_size: NonZeroU32::new(10).unwrap(),
+            validator_node_sidechain_id: None,
+            num_preshards: NumPreshards::P256,
+            fee_claim_public_key: RistrettoPublicKeyBytes::zero(),
+        };
+        let (tx_request, rx_request) = mpsc::channel(10);
+        let (tx_events, _) = broadcast::channel(16);
+        let committee_cache = CommitteeCache::new();
+        let current_epoch = Arc::new(AtomicU64::new(0));
+        let handle = EpochManagerHandle::new(
+            tx_request.clone(),
+            tx_events.downgrade(),
+            current_epoch.clone(),
+            committee_cache.clone(),
+        );
+        let mut service = EpochManagerService::<PendingSpec> {
+            rx_request,
+            inner: EpochManager::new(config, global_db, RistrettoPublicKeyBytes::zero(), current_epoch),
+            epoch_events: PendingOracle,
+            tx_events,
+            is_initial_epoch_sync_complete: false,
+            has_epoch_changed: false,
+            waiting_for_scanning_complete: Vec::new(),
+            committee_cache,
+            diagnostics: Arc::new(NoopSink),
+            pending_activation: None,
+            has_unpublished_pending_activation: false,
+            shutdown: shutdown.to_signal(),
+        };
+        service
+            .activate_epoch(Epoch(5), FixedHash::from([1; 32]))
+            .await
+            .unwrap();
+
+        let substate_handle = handle.clone();
+        let substate_task = tokio::spawn(async move {
+            substate_handle
+                .get_committee_for_substate(Epoch(5), SubstateAddress::zero())
+                .await
+        });
+        while tx_request.capacity() > 9 {
+            tokio::task::yield_now().await;
+        }
+
+        let shard_group_handle = handle.clone();
+        let shard_group_task = tokio::spawn(async move {
+            shard_group_handle
+                .get_committee_by_shard_group(Epoch(5), all_shards)
+                .await
+        });
+        while tx_request.capacity() > 8 {
+            tokio::task::yield_now().await;
+        }
+
+        let service_task = tokio::spawn(async move { service.run().await });
+
+        let (substate_res, shard_group_res) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(substate_task, shard_group_task)
+        })
+        .await
+        .expect("concurrent substate and shard-group committee lookups deadlocked");
+
+        let substate_committee = substate_res.unwrap().unwrap();
+        let shard_group_committee = shard_group_res.unwrap().unwrap();
+        assert_eq!(substate_committee.len(), 1);
+        assert_eq!(shard_group_committee.len(), 1);
+
+        shutdown.trigger();
+        tokio::time::timeout(Duration::from_secs(2), service_task)
+            .await
+            .expect("service did not shut down")
+            .unwrap()
+            .unwrap();
     }
 }

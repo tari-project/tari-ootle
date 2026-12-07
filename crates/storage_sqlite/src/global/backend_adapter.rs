@@ -228,6 +228,7 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<(), Self::Error> {
         use crate::global::schema::validator_nodes;
         let addr = serialize_json(&address)?;
+        let start_epoch = epoch_to_db(start_epoch)?;
         let power = i64::try_from(power.value()).map_err(|_| SqliteStorageError::ConversionError {
             reason: format!("Vote power {power} of validator node {public_key} exceeds the i64 column range"),
         })?;
@@ -237,7 +238,7 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
                 validator_nodes::address.eq(&addr),
                 validator_nodes::public_key.eq(public_key.as_bytes()),
                 validator_nodes::shard_key.eq(shard_key.as_bytes()),
-                validator_nodes::start_epoch.eq(start_epoch.as_u64() as i64),
+                validator_nodes::start_epoch.eq(start_epoch),
                 validator_nodes::fee_claim_public_key.eq(fee_claim_public_key.as_bytes()),
                 validator_nodes::power.eq(power),
             ))
@@ -257,9 +258,10 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
         deactivation_epoch: Epoch,
     ) -> Result<(), Self::Error> {
         use crate::global::schema::validator_nodes;
+        let deactivation_epoch = epoch_to_db(deactivation_epoch)?;
 
         diesel::update(validator_nodes::table)
-            .set(validator_nodes::end_epoch.eq(deactivation_epoch.as_u64() as i64))
+            .set(validator_nodes::end_epoch.eq(deactivation_epoch))
             .filter(validator_nodes::public_key.eq(public_key.as_bytes()))
             .filter(validator_nodes::end_epoch.is_null())
             .execute(tx.connection())
@@ -278,12 +280,13 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<Vec<ValidatorNode<Self::Addr>>, Self::Error> {
         use crate::global::schema::validator_nodes;
 
+        let epoch = i64::try_from(epoch.as_u64()).unwrap_or(i64::MAX);
         let sqlite_vns = validator_nodes::table
-            .filter(validator_nodes::start_epoch.le(epoch.as_u64() as i64))
+            .filter(validator_nodes::start_epoch.le(epoch))
             .filter(
                 validator_nodes::end_epoch
                     .is_null()
-                    .or(validator_nodes::end_epoch.gt(epoch.as_u64() as i64)),
+                    .or(validator_nodes::end_epoch.gt(epoch)),
             )
             .get_results::<DbValidatorNode>(tx.connection())
             .map_err(|source| SqliteStorageError::DieselError {
@@ -301,10 +304,13 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<Vec<ValidatorNode<Self::Addr>>, Self::Error> {
         use crate::global::schema::{committees, validator_nodes};
 
+        let Ok(epoch) = i64::try_from(epoch.as_u64()) else {
+            return Ok(Vec::new());
+        };
         let sqlite_vns = validator_nodes::table
             .select(validator_nodes::all_columns)
             .inner_join(committees::table.on(validator_nodes::id.eq(committees::validator_node_id)))
-            .filter(committees::epoch.eq(epoch.as_u64() as i64))
+            .filter(committees::epoch.eq(epoch))
             .order_by(validator_nodes::shard_key.asc())
             .get_results::<DbValidatorNode>(tx.connection())
             .map_err(|source| SqliteStorageError::DieselError {
@@ -323,10 +329,16 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<ValidatorNode<Self::Addr>, Self::Error> {
         use crate::global::schema::{committees, validator_nodes};
 
+        let Ok(epoch) = i64::try_from(epoch.as_u64()) else {
+            return Err(SqliteStorageError::NotFound {
+                item: "validator_node",
+                key: format!("address={address}, epoch={epoch}"),
+            });
+        };
         let vn = validator_nodes::table
             .select(validator_nodes::all_columns)
             .inner_join(committees::table.on(validator_nodes::id.eq(committees::validator_node_id)))
-            .filter(committees::epoch.eq(epoch.as_u64() as i64))
+            .filter(committees::epoch.eq(epoch))
             .filter(validator_nodes::address.eq(serialize_json(address)?))
             .order_by(validator_nodes::id.desc())
             .first::<DbValidatorNode>(tx.connection())
@@ -347,10 +359,16 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<ValidatorNode<Self::Addr>, Self::Error> {
         use crate::global::schema::{committees, validator_nodes};
 
+        let Ok(epoch) = i64::try_from(epoch.as_u64()) else {
+            return Err(SqliteStorageError::NotFound {
+                item: "validator_node",
+                key: format!("public_key={public_key}, epoch={epoch}"),
+            });
+        };
         let vn = validator_nodes::table
             .select(validator_nodes::all_columns)
             .inner_join(committees::table.on(validator_nodes::id.eq(committees::validator_node_id)))
-            .filter(committees::epoch.eq(epoch.as_u64() as i64))
+            .filter(committees::epoch.eq(epoch))
             .filter(validator_nodes::public_key.eq(public_key.as_bytes()))
             .order_by(validator_nodes::shard_key.desc())
             .first::<DbValidatorNode>(tx.connection())
@@ -364,12 +382,13 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     }
 
     fn validator_nodes_count(&self, tx: &mut Self::DbTransaction<'_>, epoch: Epoch) -> Result<u64, Self::Error> {
+        let epoch = i64::try_from(epoch.as_u64()).unwrap_or(i64::MAX);
         let count = sql_query(
             "SELECT COUNT(distinct public_key) as cnt FROM validator_nodes WHERE start_epoch <= ? AND (end_epoch IS \
              NULL OR end_epoch > ?)",
         )
-        .bind::<BigInt, _>(epoch.as_u64() as i64)
-        .bind::<BigInt, _>(epoch.as_u64() as i64)
+        .bind::<BigInt, _>(epoch)
+        .bind::<BigInt, _>(epoch)
         .get_result::<Count>(tx.connection())
         .map_err(|source| SqliteStorageError::DieselError {
             source,
@@ -387,8 +406,11 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<u64, Self::Error> {
         use crate::global::schema::committees;
 
+        let Ok(epoch) = i64::try_from(epoch.as_u64()) else {
+            return Ok(0);
+        };
         let count = committees::table
-            .filter(committees::epoch.eq(epoch.as_u64() as i64))
+            .filter(committees::epoch.eq(epoch))
             .filter(committees::shard_start.eq(shard_group.start().as_u32() as i32))
             .filter(committees::shard_end.eq(shard_group.end().as_u32() as i32))
             .count()
@@ -409,9 +431,15 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<ShardGroupSize, Self::Error> {
         use crate::global::schema::{committees, validator_nodes};
 
+        let Ok(epoch_db) = i64::try_from(epoch.as_u64()) else {
+            return Ok(ShardGroupSize {
+                num_members: 0,
+                total_power: VotePower::zero(),
+            });
+        };
         let powers = committees::table
             .inner_join(validator_nodes::table)
-            .filter(committees::epoch.eq(epoch.as_u64() as i64))
+            .filter(committees::epoch.eq(epoch_db))
             .filter(committees::shard_start.eq(shard_group.start().as_u32() as i32))
             .filter(committees::shard_end.eq(shard_group.end().as_u32() as i32))
             .select((validator_nodes::id, validator_nodes::power))
@@ -442,7 +470,10 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<(), Self::Error> {
         use crate::global::schema::committees;
 
-        diesel::delete(committees::table.filter(committees::epoch.eq(epoch.as_u64() as i64)))
+        let Ok(epoch) = i64::try_from(epoch.as_u64()) else {
+            return Ok(());
+        };
+        diesel::delete(committees::table.filter(committees::epoch.eq(epoch)))
             .execute(tx.connection())
             .map_err(|source| SqliteStorageError::DieselError {
                 source,
@@ -459,16 +490,17 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
         epoch: Epoch,
     ) -> Result<(), Self::Error> {
         use crate::global::schema::{committees, validator_nodes};
+        let epoch = epoch_to_db(epoch)?;
         // This is probably not the most robust way of doing this. Ideally you would pass the validator ID to the
         // function and use that to insert into the committees table.
         let validator_id = validator_nodes::table
             .select(validator_nodes::id)
             .filter(validator_nodes::shard_key.eq(shard_key.as_bytes()))
-            .filter(validator_nodes::start_epoch.le(epoch.as_u64() as i64))
+            .filter(validator_nodes::start_epoch.le(epoch))
             .filter(
                 validator_nodes::end_epoch
                     .is_null()
-                    .or(validator_nodes::end_epoch.gt(epoch.as_u64() as i64)),
+                    .or(validator_nodes::end_epoch.gt(epoch)),
             )
             .order_by((validator_nodes::start_epoch.desc(), validator_nodes::id.desc()))
             .first::<i32>(tx.connection())
@@ -480,7 +512,7 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
         diesel::insert_into(committees::table)
             .values((
                 committees::validator_node_id.eq(validator_id),
-                committees::epoch.eq(epoch.as_u64() as i64),
+                committees::epoch.eq(epoch),
                 committees::shard_start.eq(shard_group.start().as_u32() as i32),
                 committees::shard_end.eq(shard_group.end().as_u32() as i32),
             ))
@@ -507,10 +539,13 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<Committee<Self::Addr>, Self::Error> {
         use crate::global::schema::{committees, validator_nodes};
 
+        let Ok(epoch) = i64::try_from(epoch.as_u64()) else {
+            return Ok(Committee::empty());
+        };
         let validators = validator_nodes::table
             .inner_join(committees::table.on(committees::validator_node_id.eq(validator_nodes::id)))
             .select(validator_nodes::all_columns)
-            .filter(committees::epoch.eq(epoch.as_u64() as i64))
+            .filter(committees::epoch.eq(epoch))
             .filter(committees::shard_start.eq(shard_group.start().as_u32() as i32))
             .filter(committees::shard_end.eq(shard_group.end().as_u32() as i32))
             .order_by(validator_nodes::public_key.asc())
@@ -550,10 +585,13 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<HashMap<ShardGroup, Committee<Self::Addr>>, Self::Error> {
         use crate::global::schema::{committees, validator_nodes};
 
+        let Ok(epoch) = i64::try_from(epoch.as_u64()) else {
+            return Ok(HashMap::new());
+        };
         let validators = validator_nodes::table
             .inner_join(committees::table.on(committees::validator_node_id.eq(validator_nodes::id)))
             .select((validator_nodes::all_columns, committees::all_columns))
-            .filter(committees::epoch.eq(epoch.as_u64() as i64))
+            .filter(committees::epoch.eq(epoch))
             // Overlapping c.shard_start <= :end and c.shard_end >= :start;
             .filter(committees::shard_start.le(shard_group.end().as_u32() as i32))
             .filter(committees::shard_end.ge(shard_group.start().as_u32() as i32))
@@ -598,10 +636,16 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<ValidatorNode<Self::Addr>, Self::Error> {
         use crate::global::schema::{committees, validator_nodes};
 
+        let Ok(epoch) = i64::try_from(epoch.as_u64()) else {
+            return Err(SqliteStorageError::NotFound {
+                item: "validator_node",
+                key: format!("epoch={epoch} in validator_nodes_get_random_committee_member_from_shard_group"),
+            });
+        };
         let mut query = validator_nodes::table
             .inner_join(committees::table.on(validator_nodes::id.eq(committees::validator_node_id)))
             .select(validator_nodes::all_columns)
-            .filter(committees::epoch.eq(epoch.as_u64() as i64))
+            .filter(committees::epoch.eq(epoch))
             .filter(
                 validator_nodes::address.ne_all(
                     excluding
@@ -647,11 +691,9 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
         // manager only forwards such a correction while the epoch is still unlocked (see
         // EpochManagerService::activate_epoch), so overwriting the stored hash here is the intended
         // self-heal. A plain INSERT would hit the UNIQUE(epoch) constraint and abort the correction.
+        let epoch = epoch_to_db(epoch)?;
         diesel::insert_into(epochs::table)
-            .values((
-                epochs::epoch.eq(epoch.as_u64() as i64),
-                epochs::epoch_hash.eq(epoch_hash.as_slice()),
-            ))
+            .values((epochs::epoch.eq(epoch), epochs::epoch_hash.eq(epoch_hash.as_slice())))
             .on_conflict(epochs::epoch)
             .do_update()
             .set(epochs::epoch_hash.eq(epoch_hash.as_slice()))
@@ -667,8 +709,11 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     fn get_epoch(&self, tx: &mut Self::DbTransaction<'_>, epoch: Epoch) -> Result<Option<EpochData>, Self::Error> {
         use crate::global::schema::epochs::dsl;
 
+        let Ok(epoch) = i64::try_from(epoch.as_u64()) else {
+            return Ok(None);
+        };
         let query_res: Option<models::DbEpochData> = dsl::epochs
-            .find(epoch.as_u64() as i64)
+            .find(epoch)
             .first(tx.connection())
             .optional()
             .map_err(|source| SqliteStorageError::DieselError {
@@ -688,7 +733,7 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<(), Self::Error> {
         use crate::global::schema::{epochs, validator_set_leaves};
 
-        let epoch = epoch.as_u64() as i64;
+        let epoch = epoch_to_db(epoch)?;
         let num_updated = diesel::update(epochs::table.find(epoch))
             .set(epochs::validator_set_hash.eq(validator_set_hash.as_bytes()))
             .execute(tx.connection())
@@ -739,13 +784,16 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<Vec<(ShardGroup, Hash32)>, Self::Error> {
         use crate::global::schema::validator_set_leaves;
 
+        let Ok(epoch_db) = i64::try_from(epoch.as_u64()) else {
+            return Ok(Vec::new());
+        };
         let rows = validator_set_leaves::table
             .select((
                 validator_set_leaves::shard_start,
                 validator_set_leaves::shard_end,
                 validator_set_leaves::leaf_hash,
             ))
-            .filter(validator_set_leaves::epoch.eq(epoch.as_u64() as i64))
+            .filter(validator_set_leaves::epoch.eq(epoch_db))
             .order_by((
                 validator_set_leaves::shard_start.asc(),
                 validator_set_leaves::shard_end.asc(),
@@ -787,10 +835,12 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
         // to the fork point), in which case this insert would otherwise fail the UNIQUE(block_hash,
         // epoch) constraint and abort the scan. Swallowing duplicates is safe because (block_hash,
         // epoch) identifies the row.
+        let epoch = epoch_to_db(header.epoch)?;
+        let height = height_to_db(header.height)?;
         diesel::insert_into(block_headers::table)
             .values((
-                block_headers::epoch.eq(header.epoch.as_u64() as i64),
-                block_headers::height.eq(header.height as i64),
+                block_headers::epoch.eq(epoch),
+                block_headers::height.eq(height),
                 block_headers::block_hash.eq(header.block_hash.as_bytes()),
                 block_headers::block_output_merkle_root.eq(header.block_output_merkle_root.as_bytes()),
                 block_headers::validator_node_merkle_root.eq(header.validator_node_merkle_root.as_bytes()),
@@ -814,9 +864,10 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<BlockHeaderModel, Self::Error> {
         use crate::global::schema::block_headers;
 
+        let max_epoch = i64::try_from(max_epoch.as_u64()).unwrap_or(i64::MAX);
         let header = block_headers::table
             .filter(block_headers::block_hash.eq(block_hash.as_ref()))
-            .filter(block_headers::epoch.le(max_epoch.as_u64() as i64))
+            .filter(block_headers::epoch.le(max_epoch))
             .first::<models::BlockHeaderModel>(tx.connection())
             .map_err(|source| SqliteStorageError::DieselError {
                 source,
@@ -833,8 +884,14 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     ) -> Result<BlockHeaderModel, Self::Error> {
         use crate::global::schema::block_headers;
 
+        let Ok(epoch_db) = i64::try_from(epoch.as_u64()) else {
+            return Err(SqliteStorageError::NotFound {
+                item: "block_header",
+                key: format!("epoch={epoch}"),
+            });
+        };
         let header = block_headers::table
-            .filter(block_headers::epoch.eq(epoch.as_u64() as i64))
+            .filter(block_headers::epoch.eq(epoch_db))
             .order_by(block_headers::height.asc())
             .first::<models::BlockHeaderModel>(tx.connection())
             .map_err(|source| SqliteStorageError::DieselError {
@@ -911,6 +968,18 @@ fn distinct_validators_sorted<TAddr: NodeAddressable>(
     let mut db_vns = distinct_validators(sqlite_vns)?;
     db_vns.sort_by_key(|a| a.shard_key);
     Ok(db_vns)
+}
+
+fn epoch_to_db(epoch: Epoch) -> Result<i64, SqliteStorageError> {
+    i64::try_from(epoch.as_u64()).map_err(|_| SqliteStorageError::ConversionError {
+        reason: format!("Epoch {epoch} exceeds the i64 column range"),
+    })
+}
+
+fn height_to_db(height: u64) -> Result<i64, SqliteStorageError> {
+    i64::try_from(height).map_err(|_| SqliteStorageError::ConversionError {
+        reason: format!("Block height {height} exceeds the i64 column range"),
+    })
 }
 
 #[derive(QueryableByName)]

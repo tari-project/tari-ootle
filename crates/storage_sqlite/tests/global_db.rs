@@ -606,3 +606,100 @@ fn set_committee_shard_selects_latest_active_registration() {
         assert_eq!(vn.fee_claim_public_key, expected_claim_key);
     }
 }
+
+#[test]
+fn epochs_above_i64_max_do_not_wrap_negative() {
+    let db = create_db();
+    let mut tx = db.create_transaction().unwrap();
+
+    let active_pk = new_public_key();
+    let exited_pk = new_public_key();
+    {
+        let mut validator_nodes = db.validator_nodes(&mut tx);
+        insert_vn_with_public_key(&mut validator_nodes, active_pk.clone(), Epoch(1));
+        insert_vn_with_public_key(&mut validator_nodes, exited_pk.clone(), Epoch(1));
+        validator_nodes.deactivate(exited_pk.to_byte_type(), Epoch(5)).unwrap();
+
+        let vns = validator_nodes
+            .get_all_registered_within_start_epoch(Epoch::max())
+            .unwrap();
+        assert_eq!(vns.len(), 1);
+        assert_eq!(vns[0].public_key, active_pk.to_byte_type());
+        assert_eq!(validator_nodes.count(Epoch::max()).unwrap(), 1);
+
+        // Writes above i64::MAX must be rejected rather than stored as negative SQLite integers.
+        assert!(
+            validator_nodes
+                .insert_validator_node(
+                    active_pk.clone().into(),
+                    active_pk.to_byte_type(),
+                    derived_substate_address(&active_pk),
+                    Epoch::max(),
+                    active_pk.to_byte_type(),
+                    VotePower::of(1),
+                )
+                .is_err()
+        );
+        assert!(
+            validator_nodes
+                .deactivate(active_pk.to_byte_type(), Epoch::max())
+                .is_err()
+        );
+        assert!(
+            validator_nodes
+                .set_committee_shard(
+                    derived_substate_address(&active_pk),
+                    ShardGroup::all_shards(NumPreshards::P256),
+                    Epoch::max(),
+                )
+                .is_err()
+        );
+    }
+
+    {
+        let mut epochs = db.epochs(&mut tx);
+        assert!(epochs.insert_epoch(Epoch::max(), FixedHash::zero()).is_err());
+        assert!(epochs.get_epoch_data(Epoch::max()).unwrap().is_none());
+    }
+
+    {
+        let mut headers = db.block_headers(&mut tx);
+        let hash = FixedHash::from([0xaa; 32]);
+        headers
+            .insert(BlockHeaderModel {
+                epoch: Epoch(1),
+                height: 42,
+                block_hash: hash,
+                block_output_merkle_root: FixedHash::from([1u8; 32]),
+                validator_node_merkle_root: FixedHash::from([2u8; 32]),
+            })
+            .unwrap();
+        let stored = headers
+            .get_by_hash(Epoch::max(), &Hash32::from_array([0xaa; 32]))
+            .unwrap();
+        assert_eq!(stored.height, 42);
+
+        assert!(
+            headers
+                .insert(BlockHeaderModel {
+                    epoch: Epoch::max(),
+                    height: 1,
+                    block_hash: FixedHash::from([0xbb; 32]),
+                    block_output_merkle_root: FixedHash::zero(),
+                    validator_node_merkle_root: FixedHash::zero(),
+                })
+                .is_err()
+        );
+        assert!(
+            headers
+                .insert(BlockHeaderModel {
+                    epoch: Epoch(2),
+                    height: u64::MAX,
+                    block_hash: FixedHash::from([0xcc; 32]),
+                    block_output_merkle_root: FixedHash::zero(),
+                    validator_node_merkle_root: FixedHash::zero(),
+                })
+                .is_err()
+        );
+    }
+}

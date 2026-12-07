@@ -43,7 +43,11 @@ impl<'a> JwtApi<'a> {
             token,
             &DecodingKey::from_secret(self.jwt_secret_key.reveal()),
             &Validation::default(),
-        )?;
+        )
+        .map_err(|err| match err.kind() {
+            jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::AccessDeniedExpiredToken,
+            _ => AuthError::AccessDeniedInvalidBearerToken,
+        })?;
         Ok(token_data)
     }
 
@@ -145,5 +149,62 @@ impl From<jsonwebtoken::errors::Error> for AuthError {
             jsonwebtoken::errors::ErrorKind::ExpiredSignature => Self::AccessDeniedExpiredToken,
             _ => Self::JwtError(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use axum_extra::headers::Authorization;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    use super::*;
+
+    fn bearer(raw: &str) -> Bearer {
+        Authorization::<Bearer>::bearer(raw).unwrap().0
+    }
+
+    #[test]
+    fn decode_jwt_maps_forged_and_malformed_tokens_to_invalid_bearer_token() {
+        let secret = SafePassword::from_str("test secret a").unwrap();
+        let other_secret = SafePassword::from_str("test secret b").unwrap();
+        let api = JwtApi::new(Duration::from_secs(60), &secret);
+        let other_api = JwtApi::new(Duration::from_secs(60), &other_secret);
+
+        let claims = api
+            .generate_auth_claims(Permissions::from_str("admin").unwrap())
+            .unwrap();
+        let wrong_sig_token = other_api.grant(&claims).unwrap();
+        assert!(matches!(
+            api.check_auth(Some(&bearer(&wrong_sig_token))),
+            Err(AuthError::AccessDeniedInvalidBearerToken)
+        ));
+
+        let alg_none_header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let empty_payload = URL_SAFE_NO_PAD.encode("{}");
+        let alg_none_token = format!("{alg_none_header}.{empty_payload}.");
+        assert!(matches!(
+            api.check_auth(Some(&bearer(&alg_none_token))),
+            Err(AuthError::AccessDeniedInvalidBearerToken)
+        ));
+
+        let bad_base64_token = "!!!.!!!.!!!";
+        assert!(matches!(
+            api.check_auth(Some(&bearer(bad_base64_token))),
+            Err(AuthError::AccessDeniedInvalidBearerToken)
+        ));
+
+        let expired_claims = Claims {
+            permissions: Permissions::from_str("admin").unwrap(),
+            exp: 1,
+            delegated: false,
+            delegation_id: None,
+        };
+        let expired_token = api.grant(&expired_claims).unwrap();
+        assert!(matches!(
+            api.check_auth(Some(&bearer(&expired_token))),
+            Err(AuthError::AccessDeniedExpiredToken)
+        ));
     }
 }

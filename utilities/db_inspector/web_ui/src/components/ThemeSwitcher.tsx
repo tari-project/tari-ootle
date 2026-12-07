@@ -20,18 +20,21 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-import { Button } from "@mui/material";
+import { Button, useMediaQuery } from "@mui/material";
 import { useTheme } from "@mui/material/styles";
 import { IoMoonOutline, IoSunny } from "react-icons/io5";
 import useThemeStore from "../store/theme.ts";
+import { getToggledThemeMode, resolveThemeMode } from "../theme/themeMode";
 
 const ThemeSwitcher = () => {
   const { themeMode, setThemeMode } = useThemeStore();
+  const prefersDark = useMediaQuery("(prefers-color-scheme: dark)");
+  const effectiveMode = resolveThemeMode(themeMode, prefersDark);
   const theme = useTheme();
 
   return (
     <Button
-      onClick={() => setThemeMode(themeMode === "light" ? "dark" : "light")}
+      onClick={() => setThemeMode(getToggledThemeMode(themeMode, prefersDark))}
       style={{
         borderRadius: 0,
         color: theme.palette.text.secondary,
@@ -39,7 +42,7 @@ const ThemeSwitcher = () => {
         width: "100%",
         justifyContent: "flex-start",
       }}
-      startIcon={themeMode === "light" ? <IoMoonOutline /> : <IoSunny />}
+      startIcon={effectiveMode === "light" ? <IoMoonOutline /> : <IoSunny />}
     >
       <span
         style={{
@@ -47,7 +50,7 @@ const ThemeSwitcher = () => {
           fontSize: "14px",
         }}
       >
-        {themeMode === "light" ? "Dark Mode" : "Light Mode"}
+        {effectiveMode === "light" ? "Dark Mode" : "Light Mode"}
       </span>
     </Button>
   );

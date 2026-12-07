@@ -340,11 +340,11 @@ where TSpec: WalletSdkSpec<KeyStore = LocalKeyStore>
     }
 
     fn create_cipher_seed(&mut self) -> Result<(), WalletSdkError> {
-        let password = self.password_manager_api().create_cipher_seed_password()?;
-        self.imported_keys.lock().unwrap().clear();
         let cipher_seed = CipherSeed::random();
+        let password = self.password_manager_api().create_cipher_seed_password()?;
         let encrypted_cipher_seed = cipher_seed.encipher(Some(password))?;
         self.config_api().set(ConfigKey::CipherSeed, &encrypted_cipher_seed)?;
+        self.imported_keys.lock().unwrap().clear();
         self.key_store.set_cipher_seed(cipher_seed);
         Ok(())
     }
@@ -352,11 +352,11 @@ where TSpec: WalletSdkSpec<KeyStore = LocalKeyStore>
     /// Restores cipher seed from seed words, encrypts with a new random password (and saves to OS keychain)
     /// and replaces current cipher seed in the DB (to let every component use the new seed).
     fn restore_cipher_seed_from_seed_words(&mut self, seed_words: &SeedWords) -> Result<(), WalletSdkError> {
-        let password = self.password_manager_api().create_cipher_seed_password()?;
-        self.imported_keys.lock().unwrap().clear();
         let cipher_seed = CipherSeed::from_mnemonic(seed_words, None)?;
+        let password = self.password_manager_api().create_cipher_seed_password()?;
         let encrypted_cipher_seed = cipher_seed.encipher(Some(password))?;
         self.config_api().set(ConfigKey::CipherSeed, &encrypted_cipher_seed)?;
+        self.imported_keys.lock().unwrap().clear();
         self.key_store.set_cipher_seed(cipher_seed);
         Ok(())
     }

@@ -45,23 +45,33 @@ import type {
   SubstateId,
   TransactionReceiptAddress,
 } from "@tari-project/ootle-ts-bindings";
+import { parseApiUrl, resolveDefaultApiUrl } from "./apiUrl";
 
 const CONFIGURED_API_ADDRESS = import.meta.env.VITE_INDEXER_API_ADDRESS || import.meta.env.VITE_API_ADDRESS;
 
-const DEFAULT_API_ADDRESS = new URL(CONFIGURED_API_ADDRESS || "http://localhost:9000");
+function getWindowOrigin(): string | undefined {
+  return typeof window !== "undefined" ? window.location.origin : undefined;
+}
+
+const DEFAULT_API_ADDRESS = resolveDefaultApiUrl(CONFIGURED_API_ADDRESS, getWindowOrigin());
 
 export async function getClientAddress(): Promise<URL> {
+  const origin = getWindowOrigin();
   // `/rest_api_address` is served by the indexer that also serves this UI. A build configured
   // with an explicit address is not hosted by an indexer, so there is nothing to ask.
-  if (CONFIGURED_API_ADDRESS) {
-    return DEFAULT_API_ADDRESS;
+  const configured = parseApiUrl(CONFIGURED_API_ADDRESS, origin);
+  if (configured) {
+    return configured;
   }
 
   try {
     const resp = await fetch("/rest_api_address");
     if (resp.status === 200) {
       const url = await resp.text();
-      return new URL(url);
+      const parsed = parseApiUrl(url, origin);
+      if (parsed) {
+        return parsed;
+      }
     }
   } catch (e) {
     console.warn(e);

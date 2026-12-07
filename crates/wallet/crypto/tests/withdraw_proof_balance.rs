@@ -9,7 +9,7 @@ use tari_engine_types::{
     resource_container::{ResourceContainer, ResourceError},
 };
 use tari_ootle_wallet_crypto::{MaskAndValue, OutputWitness, WalletCryptoError, confidential::create_withdraw_proof};
-use tari_template_lib_types::{Amount, EncryptedData, ResourceAddress};
+use tari_template_lib_types::{Amount, EncryptedData, ResourceAddress, confidential::MAX_CONFIDENTIAL_INPUTS};
 
 fn random_mask() -> RistrettoSecretKey {
     RistrettoSecretKey::random(&mut rand::rng())
@@ -150,5 +150,64 @@ fn it_rejects_outputs_less_than_inputs() {
     assert!(
         matches!(err, WalletCryptoError::UnbalancedWithdraw { .. }),
         "expected UnbalancedWithdraw, got {err:?}"
+    );
+}
+
+#[test]
+fn it_refuses_to_spend_one_input_twice() {
+    let input = MaskAndValue::new(500, random_mask());
+
+    let err = create_withdraw_proof(
+        &[input.clone(), input],
+        Amount::zero(),
+        None,
+        Amount::from(1_000u64),
+        None,
+        Amount::zero(),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(err, WalletCryptoError::InvalidArgument { name: "inputs", .. }),
+        "expected InvalidArgument for duplicate inputs, got {err:?}"
+    );
+}
+
+#[test]
+fn it_rejects_empty_zero_amount_withdraw() {
+    let err = create_withdraw_proof(
+        &[],
+        Amount::zero(),
+        None,
+        Amount::zero(),
+        None,
+        Amount::zero(),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(err, WalletCryptoError::InvalidArgument { name: "amounts", .. }),
+        "expected InvalidArgument for empty zero withdraw, got {err:?}"
+    );
+}
+
+#[test]
+fn it_rejects_inputs_exceeding_max_confidential_inputs() {
+    let count = MAX_CONFIDENTIAL_INPUTS + 1;
+    let inputs: Vec<_> = (0..count).map(|_| MaskAndValue::new(1, random_mask())).collect();
+
+    let err = create_withdraw_proof(
+        &inputs,
+        Amount::zero(),
+        None,
+        Amount::from(count as u64),
+        None,
+        Amount::zero(),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(err, WalletCryptoError::InvalidArgument { name: "inputs", .. }),
+        "expected InvalidArgument for too many inputs, got {err:?}"
     );
 }

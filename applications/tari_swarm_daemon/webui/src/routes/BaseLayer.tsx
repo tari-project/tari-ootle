@@ -6,21 +6,16 @@ import { swarmRpc } from "../api/rpc";
 import { NodeCard } from "../components/NodeCard";
 import { useSwarm } from "../state/context";
 import { ActionButton, Empty, Field, Live, Panel, Tag } from "../ui";
+import { formatIntegerInput, isValidPositiveSafeInt, parseIntegerDraft } from "./baseLayerInput";
 
 const ONE_TARI = 1_000_000;
-
-function parsePositiveInt(raw: string, fallback: number): number {
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed < 1) {
-    return fallback;
-  }
-  return Math.floor(parsed);
-}
 
 function Miner() {
   const swarm = useSwarm();
   const [blocks, setBlocks] = useState(1);
   const [seconds, setSeconds] = useState(120);
+  const isValidBlocks = isValidPositiveSafeInt(blocks);
+  const isValidSeconds = isValidPositiveSafeInt(seconds);
 
   return (
     <Panel
@@ -43,16 +38,17 @@ function Miner() {
               type="number"
               min={1}
               step={1}
-              value={blocks}
-              onChange={(e) => setBlocks(parsePositiveInt(e.target.value, 1))}
+              value={formatIntegerInput(blocks)}
+              onChange={(e) => setBlocks(parseIntegerDraft(e.target.value))}
             />
           </Field>
           <ActionButton
             className="btn primary"
+            disabled={!isValidBlocks}
             busyTitle="Mining — the miner process runs until the blocks are found"
             onAct={() => swarm.act("Mine blocks", () => swarmRpc("mine", { num_blocks: blocks }))}
           >
-            Mine {blocks} {blocks === 1 ? "block" : "blocks"}
+            {isValidBlocks ? `Mine ${blocks} ${blocks === 1 ? "block" : "blocks"}` : "Mine blocks"}
           </ActionButton>
         </div>
 
@@ -62,13 +58,13 @@ function Miner() {
               type="number"
               min={1}
               step={1}
-              value={seconds}
+              value={formatIntegerInput(seconds)}
               disabled={swarm.isMining}
-              onChange={(e) => setSeconds(parsePositiveInt(e.target.value, 1))}
+              onChange={(e) => setSeconds(parseIntegerDraft(e.target.value))}
             />
           </Field>
           <ActionButton
-            disabled={swarm.isMining}
+            disabled={swarm.isMining || !isValidSeconds}
             onAct={() => swarm.act("Start mining", () => swarmRpc("start_mining", { interval_seconds: seconds }))}
           >
             Start timer
@@ -99,7 +95,7 @@ function BurnFunds() {
   }
 
   const trimmedAccountName = accountName.trim();
-  const isValidAmount = Number.isInteger(amount) && amount > 0;
+  const isValidAmount = isValidPositiveSafeInt(amount);
 
   return (
     <div className="stack">
@@ -111,11 +107,8 @@ function BurnFunds() {
             min={1}
             step={1}
             style={{ width: 140 }}
-            value={Number.isFinite(amount) ? amount : ""}
-            onChange={(e) => {
-              const raw = e.target.value;
-              setAmount(raw === "" ? Number.NaN : Math.floor(Number(raw)));
-            }}
+            value={formatIntegerInput(amount)}
+            onChange={(e) => setAmount(parseIntegerDraft(e.target.value))}
           />
         </Field>
         <Field label="Account name">

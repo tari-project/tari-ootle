@@ -20,7 +20,7 @@ use tari_ootle_wallet_sdk::{
     apis::transaction::Submission,
     cipher_seed::CipherSeedRestore,
     local_key_store::LocalKeyStore,
-    models::EpochBirthday,
+    models::{EpochBirthday, TransactionStatus, WalletTransaction},
     network::WalletNetworkInterface,
 };
 use tari_ootle_wallet_sdk_services::indexer_rest_api::IndexerRestApiNetworkInterface;
@@ -111,20 +111,16 @@ impl Runner {
                 continue;
             };
 
-            let Some(ref finalize) = tx.finalize else {
+            let Some(finalize) = resolve_transaction_outcome(&tx)? else {
                 sleep(Duration::from_secs(1)).await;
                 continue;
             };
 
-            self.stats.add_execution_time(tx.execution_time.unwrap());
-            self.stats.add_time_to_finalize(tx.finalized_time.unwrap());
-
-            if !finalize.is_full_accept() {
-                return Err(anyhow::anyhow!(
-                    "Transaction {} failed: {:?}",
-                    tx_id,
-                    finalize.result.any_reject().unwrap()
-                ));
+            if let Some(execution_time) = tx.execution_time {
+                self.stats.add_execution_time(execution_time);
+            }
+            if let Some(finalized_time) = tx.finalized_time {
+                self.stats.add_time_to_finalize(finalized_time);
             }
 
             self.stats
@@ -168,4 +164,107 @@ fn initialize_wallet_sdk<P: AsRef<Path>>(
     let mut sdk = WalletSdk::initialize_with_local_key_store(store, indexer, sdk_config, EpochBirthday::far_future())?;
     sdk.initialize_cipher_seed(CipherSeedRestore::CreateNewIfRequired)?;
     Ok(sdk)
+}
+
+fn resolve_transaction_outcome(tx: &WalletTransaction) -> anyhow::Result<Option<&FinalizeResult>> {
+    if let Some(ref finalize) = tx.finalize {
+        if !finalize.is_full_accept() {
+            let reason = finalize
+                .result
+                .any_reject()
+                .map(|r| format!("{r:?}"))
+                .unwrap_or_else(|| format!("{:?}", finalize.result));
+            return Err(anyhow::anyhow!("Transaction {} failed: {reason}", tx.id));
+        }
+        return Ok(Some(finalize));
+    }
+
+    match tx.status {
+        TransactionStatus::Rejected | TransactionStatus::InvalidTransaction | TransactionStatus::OnlyFeeAccepted => {
+            Err(anyhow::anyhow!(
+                "Transaction {} failed with status {:?}: {}",
+                tx.id,
+                tx.status,
+                tx.failure_reason_as_string()
+                    .unwrap_or_else(|| "no reason provided".to_string())
+            ))
+        },
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_crypto::ristretto::RistrettoSecretKey;
+    use tari_engine_types::{
+        commit_result::{RejectReason, TransactionResult},
+        fees::FeeReceipt,
+        substate::SubstateDiff,
+    };
+    use tari_ootle_transaction::PrunedTransaction;
+    use tari_template_lib_types::Hash32;
+    use time::PrimitiveDateTime;
+
+    use super::*;
+
+    fn wallet_tx(
+        status: TransactionStatus,
+        finalize: Option<FinalizeResult>,
+        invalid_reason: Option<&str>,
+    ) -> WalletTransaction {
+        let tx = Transaction::builder(Network::LocalNet, Epoch(1)).build_and_seal(&RistrettoSecretKey::default());
+        WalletTransaction {
+            id: tx.calculate_id(),
+            transaction: PrunedTransaction::from(tx),
+            status,
+            finalize,
+            final_fee: None,
+            qcs: vec![],
+            invalid_reason: invalid_reason.map(str::to_string),
+            execution_time: None,
+            finalized_time: None,
+            new_account_info: None,
+            is_dry_run: false,
+            submitted_at: None,
+            last_update_time: PrimitiveDateTime::MIN,
+        }
+    }
+
+    #[test]
+    fn terminal_failure_without_finalize_returns_error() {
+        let expired = wallet_tx(TransactionStatus::InvalidTransaction, None, Some("expired"));
+        let err = resolve_transaction_outcome(&expired).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("InvalidTransaction") && msg.contains("expired"), "{msg}");
+
+        let aborted = wallet_tx(TransactionStatus::Rejected, None, None);
+        let err = resolve_transaction_outcome(&aborted).unwrap_err();
+        assert!(err.to_string().contains("Rejected"), "{err}");
+    }
+
+    #[test]
+    fn pending_without_finalize_continues_polling() {
+        let pending = wallet_tx(TransactionStatus::Pending, None, None);
+        assert!(resolve_transaction_outcome(&pending).unwrap().is_none());
+    }
+
+    #[test]
+    fn accepted_and_rejected_finalize_outcomes() {
+        let accepted_finalize = FinalizeResult::new(
+            Hash32::default(),
+            vec![],
+            vec![],
+            TransactionResult::Accept(SubstateDiff::new()),
+            FeeReceipt::default(),
+        );
+        let accepted = wallet_tx(TransactionStatus::Accepted, Some(accepted_finalize), None);
+        assert!(resolve_transaction_outcome(&accepted).unwrap().is_some());
+
+        let rejected_finalize = FinalizeResult::new_rejected(
+            Hash32::default(),
+            RejectReason::execution_failure_unclassified("boom"),
+        );
+        let rejected = wallet_tx(TransactionStatus::Rejected, Some(rejected_finalize), None);
+        assert!(resolve_transaction_outcome(&rejected).is_err());
+    }
 }

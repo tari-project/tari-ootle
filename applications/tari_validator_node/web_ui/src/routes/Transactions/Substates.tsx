@@ -23,7 +23,7 @@
 import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
 import KeyboardArrowUpIcon from "@mui/icons-material/KeyboardArrowUp";
 import { Collapse, Table, TableBody, TableContainer, TableRow } from "@mui/material";
-import { substateIdToString } from "@tari-project/ootle-ts-bindings";
+import { convertCborValue, substateIdToString } from "@tari-project/ootle-ts-bindings";
 import { Substate } from "@tari-project/ootle-ts-bindings/dist/types/Substate";
 import { SubstateId } from "@tari-project/ootle-ts-bindings/dist/types/SubstateId";
 import { VersionedSubstateId } from "@tari-project/ootle-ts-bindings/dist/types/VersionedSubstateId";
@@ -70,7 +70,7 @@ function UpSubstateRowData({ id, substate }: { id: SubstateId; substate: Substat
       <TableRow>
         <DataTableCell style={{ paddingBottom: 0, paddingTop: 0 }} colSpan={3}>
           <Collapse in={open} timeout="auto" unmountOnExit>
-            <CodeBlockDialog title="Substate">{renderJson(substate.substate)}</CodeBlockDialog>
+            <CodeBlockDialog title="Substate">{renderJson(convertCborValue(substate.substate))}</CodeBlockDialog>
           </Collapse>
         </DataTableCell>
       </TableRow>

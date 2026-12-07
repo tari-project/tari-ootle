@@ -72,6 +72,23 @@ describe("failProbeStatus & formatLivenessTooltip", () => {
     });
     expect(formatLivenessTooltip(next)).toBe("Indexer: https://indexer-a.example · RPC failed");
   });
+
+  it("clears indexerUrl when resolvedUrl is explicitly null", () => {
+    const prev: IndexerLivenessStatus = {
+      liveness: "connected",
+      epoch: 10n,
+      indexerUrl: "https://indexer-a.example",
+      detail: null,
+    };
+    const next = failProbeStatus(prev, null, 1, new Error("No indexer URL is configured"));
+    expect(next).toEqual({
+      liveness: "unknown",
+      epoch: null,
+      indexerUrl: null,
+      detail: "No indexer URL is configured",
+    });
+    expect(formatLivenessTooltip(next)).toBe("No indexer configured · No indexer URL is configured");
+  });
 });
 
 describe("startIndexerLivenessPoller", () => {
@@ -199,6 +216,50 @@ describe("startIndexerLivenessPoller", () => {
     await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
     expect(current.liveness).toBe("disconnected");
     expect(current.indexerUrl).toBe("https://indexer-b.example");
+
+    stop();
+  });
+
+  it("clears stale indexerUrl and resets failure count when indexer_url is cleared", async () => {
+    let activeUrl = "https://indexer-a.example";
+    const settingsGet = vi.fn(async () => ({ indexer_url: activeUrl }));
+    const indexerGetNetworkInfo = vi
+      .fn()
+      .mockResolvedValueOnce({ epoch: 12 })
+      .mockRejectedValue(new Error("connection refused"));
+
+    let current: IndexerLivenessStatus = INITIAL_LIVENESS_STATUS;
+    const stop = startIndexerLivenessPoller({
+      settingsGet,
+      indexerGetNetworkInfo,
+      onStatus: (updater) => {
+        current = updater(current);
+      },
+      pollIntervalMs: POLL_INTERVAL_MS,
+      probeTimeoutMs: PROBE_TIMEOUT_MS,
+    });
+
+    // Connected to indexer-a.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(current.liveness).toBe("connected");
+    expect(current.indexerUrl).toBe("https://indexer-a.example");
+
+    // Settings returns blank indexer_url: stale URL must be cleared rather than kept.
+    activeUrl = "   ";
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    expect(current.indexerUrl).toBeNull();
+    expect(current.liveness).toBe("unknown");
+    expect(current.detail).toBe("No indexer URL is configured");
+
+    // Restoring indexer-a resets consecutive failures so a single failed probe stays unknown.
+    activeUrl = "https://indexer-a.example";
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    expect(current.indexerUrl).toBe("https://indexer-a.example");
+    expect(current.liveness).toBe("unknown");
+
+    // Second consecutive failure on indexer-a transitions to disconnected.
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    expect(current.liveness).toBe("disconnected");
 
     stop();
   });

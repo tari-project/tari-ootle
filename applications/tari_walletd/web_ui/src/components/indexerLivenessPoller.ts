@@ -62,7 +62,7 @@ export function startProbeStatus(prev: IndexerLivenessStatus, indexerUrl: string
 
 export function failProbeStatus(
   prev: IndexerLivenessStatus,
-  resolvedUrl: string | undefined,
+  resolvedUrl: string | null | undefined,
   consecutiveFailures: number,
   error: unknown,
 ): IndexerLivenessStatus {
@@ -70,7 +70,7 @@ export function failProbeStatus(
   return {
     liveness: consecutiveFailures >= FAILURES_BEFORE_DISCONNECTED ? "disconnected" : "unknown",
     epoch: null,
-    indexerUrl: resolvedUrl ?? prev.indexerUrl,
+    indexerUrl: resolvedUrl === undefined ? prev.indexerUrl : resolvedUrl,
     detail,
   };
 }
@@ -128,12 +128,17 @@ export function startIndexerLivenessPoller({
   };
 
   const probe = async () => {
-    let resolvedUrl: string | undefined = undefined;
+    let resolvedUrl: string | null | undefined = undefined;
     try {
       const settings = await withTimeout(settingsGet(), probeTimeoutMs, "Wallet settings request timed out");
       if (cancelled) return;
-      const indexerUrl = settings.indexer_url;
+      const indexerUrl = settings.indexer_url.trim();
       if (!indexerUrl) {
+        resolvedUrl = null;
+        if (lastIndexerUrl !== null) {
+          lastIndexerUrl = null;
+          consecutiveFailures = 0;
+        }
         throw new Error("No indexer URL is configured");
       }
       resolvedUrl = indexerUrl;

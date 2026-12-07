@@ -31,34 +31,17 @@ import TableContainer from "@mui/material/TableContainer";
 import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
 import type { VNConnection } from "@tari-project/ootle-ts-bindings";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { Form } from "react-router-dom";
 import CopyToClipboard from "../../../Components/CopyToClipboard";
 import { BoxHeading2, DataTableCell } from "../../../Components/StyledComponents";
 import { displayDuration } from "../../../utils/helpers";
 import { addPeer, getConnections } from "../../../utils/json_rpc";
+import { startAsyncPolling } from "./connectionsPolling";
 import { shortenString } from "./helpers";
 
-const useInterval = (fn: () => Promise<unknown>, ms: number) => {
-  const timeout = useRef<number>(0);
-  const mountedRef = useRef(false);
-  const run = useCallback(async () => {
-    try {
-      await fn();
-    } finally {
-      if (mountedRef.current) {
-        timeout.current = window.setTimeout(run, ms);
-      }
-    }
-  }, [fn, ms]);
-  useEffect(() => {
-    mountedRef.current = true;
-    run();
-    return () => {
-      mountedRef.current = false;
-      window.clearTimeout(timeout.current);
-    };
-  }, [run]);
+const useInterval = (fn: (isCancelled: () => boolean) => Promise<unknown>, ms: number) => {
+  useEffect(() => startAsyncPolling(fn, ms), [fn, ms]);
 };
 
 const formatError = (err: unknown): string =>
@@ -79,13 +62,17 @@ function Connections() {
     setShowAddPeerDialog(setElseToggle);
   };
 
-  const fetchConnections = useCallback(async () => {
+  const fetchConnections = useCallback(async (isCancelled: () => boolean = () => false) => {
     try {
       const resp = await getConnections();
-      setConnections(resp.connections);
-      setFetchError(undefined);
+      if (!isCancelled()) {
+        setConnections(resp.connections);
+        setFetchError(undefined);
+      }
     } catch (err) {
-      setFetchError(formatError(err));
+      if (!isCancelled()) {
+        setFetchError(formatError(err));
+      }
     }
   }, []);
   useInterval(fetchConnections, 5000);

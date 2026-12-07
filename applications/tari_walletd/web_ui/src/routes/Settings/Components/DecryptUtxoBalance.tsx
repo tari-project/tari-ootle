@@ -37,15 +37,7 @@ import { formatDecryptedBalance, validateDecryptUtxoForm } from "./decryptBalanc
 
 import SearchedRange from "./SearchedRange";
 
-const KEY_BRANCHES: KeyBranch[] = [
-  "account",
-  "transaction",
-  "elgamal_encryption_view_key",
-  "stealth_mask",
-  "confidential_mask",
-  "nonce",
-  "view_only_key",
-];
+const KEY_BRANCHES: KeyBranch[] = ["elgamal_encryption_view_key", "view_only_key", "account"];
 
 function DecryptUtxoBalanceForm() {
   const [formState, setFormState] = useState<{

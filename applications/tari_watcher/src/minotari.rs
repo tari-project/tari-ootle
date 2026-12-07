@@ -15,6 +15,7 @@ use tari_ootle_common_types::layer_one_transaction::{
     ValidatorExitParams,
     ValidatorRegistrationParams,
 };
+use tari_template_lib_types::crypto::RistrettoPublicKeyBytes;
 use tari_transaction_components::transaction_components::{MemoField, memo_field::TxType};
 use tonic::transport::Channel;
 use url::Url;
@@ -26,6 +27,7 @@ pub struct MinotariNodes {
     node_grpc_address: Url,
     wallet_grpc_address: Url,
     node_registration_file: PathBuf,
+    sidechain_id: Option<String>,
     current_height: u64,
 }
 
@@ -46,8 +48,28 @@ impl MinotariNodes {
             node_grpc_address,
             wallet_grpc_address,
             node_registration_file,
+            sidechain_id: None,
             current_height: 0,
         }
+    }
+
+    pub fn with_sidechain_id(mut self, sidechain_id: Option<String>) -> Self {
+        self.sidechain_id = sidechain_id;
+        self
+    }
+
+    pub(crate) fn build_active_validator_nodes_request(&self) -> anyhow::Result<grpc::GetActiveValidatorNodesRequest> {
+        let sidechain_id = match self.sidechain_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(hex) => RistrettoPublicKeyBytes::from_hex(hex)
+                .map_err(|err| anyhow!("Invalid sidechain_id '{hex}': {err}"))?
+                .as_bytes()
+                .to_vec(),
+            None => vec![],
+        };
+        Ok(grpc::GetActiveValidatorNodesRequest {
+            height: self.current_height,
+            sidechain_id,
+        })
     }
 
     async fn connect_wallet(&self) -> anyhow::Result<WalletGrpcClient<Channel>> {
@@ -82,14 +104,12 @@ impl MinotariNodes {
     }
 
     pub async fn get_active_validator_nodes(&self) -> anyhow::Result<Vec<GetActiveValidatorNodesResponse>> {
-        let height = self.current_height;
+        let request = self.build_active_validator_nodes_request()?;
+        let height = request.height;
         let mut stream = self
             .connect_node()
             .await?
-            .get_active_validator_nodes(grpc::GetActiveValidatorNodesRequest {
-                height,
-                sidechain_id: vec![],
-            })
+            .get_active_validator_nodes(request)
             .await?
             .into_inner();
 
@@ -230,5 +250,51 @@ impl MinotariNodes {
         };
 
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_nodes(sidechain_id: Option<String>) -> MinotariNodes {
+        MinotariNodes::new(
+            Url::parse("http://127.0.0.1:18142").unwrap(),
+            Url::parse("http://127.0.0.1:18143").unwrap(),
+            PathBuf::from("registration.json"),
+        )
+        .with_sidechain_id(sidechain_id)
+    }
+
+    #[test]
+    fn build_active_validator_nodes_request_defaults_to_empty_sidechain_id() {
+        let req = test_nodes(None).build_active_validator_nodes_request().unwrap();
+        assert!(req.sidechain_id.is_empty());
+
+        let blank_req = test_nodes(Some("   ".to_string()))
+            .build_active_validator_nodes_request()
+            .unwrap();
+        assert!(blank_req.sidechain_id.is_empty());
+    }
+
+    #[test]
+    fn build_active_validator_nodes_request_decodes_configured_hex_sidechain_id() {
+        let hex_key = "ab".repeat(32);
+        let req = test_nodes(Some(format!("  {hex_key}  ")))
+            .build_active_validator_nodes_request()
+            .unwrap();
+        assert_eq!(req.sidechain_id, vec![0xab; 32]);
+    }
+
+    #[test]
+    fn build_active_validator_nodes_request_rejects_invalid_sidechain_id() {
+        let err = test_nodes(Some("not-valid-hex".to_string()))
+            .build_active_validator_nodes_request()
+            .unwrap_err();
+        assert!(err.to_string().contains("Invalid sidechain_id"), "{err}");
+
+        let short_err = test_nodes(Some("abcd".to_string()))
+            .build_active_validator_nodes_request()
+            .unwrap_err();
+        assert!(short_err.to_string().contains("Invalid sidechain_id"), "{short_err}");
     }
 }

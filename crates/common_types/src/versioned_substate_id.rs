@@ -417,12 +417,6 @@ impl TryFrom<SubstateRequirement> for VersionedSubstateId {
     }
 }
 
-impl Borrow<SubstateId> for VersionedSubstateId {
-    fn borrow(&self) -> &SubstateId {
-        &self.substate_id
-    }
-}
-
 impl AsRef<SubstateId> for VersionedSubstateId {
     fn as_ref(&self) -> &SubstateId {
         &self.substate_id
@@ -517,7 +511,10 @@ pub enum VersionedSubstateIdError {
 
 #[cfg(test)]
 mod tests {
-    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::{
+        collections::HashSet,
+        hash::{DefaultHasher, Hash, Hasher},
+    };
 
     use indexmap::IndexSet;
     use tari_template_lib_types::{ComponentAddress, NonFungibleAddress, NonFungibleId, ObjectKey, ResourceAddress};
@@ -548,12 +545,44 @@ mod tests {
         let h = hash(&s2);
         assert_ne!(ha, h);
 
-        let mut set = IndexSet::new();
-        set.extend([VersionedSubstateId::new(s1.clone(), SubstateVersion::ZERO)]);
-        assert!(set.contains(&s1));
-        let mut set = IndexSet::new();
-        set.extend([SubstateRequirement::versioned(s1.clone(), SubstateVersion::ZERO)]);
-        assert!(set.contains(&s1));
+        // Insert two distinct entries so IndexSet exercises hash lookup rather than its 1-element fast path.
+        let mut ref_set = IndexSet::new();
+        ref_set.extend([
+            VersionedSubstateIdRef::new(&s1, SubstateVersion::ZERO),
+            VersionedSubstateIdRef::new(&s2, SubstateVersion::ZERO),
+        ]);
+        assert!(ref_set.contains(&s1));
+        assert!(ref_set.contains(&s2));
+
+        let mut req_set = IndexSet::new();
+        req_set.extend([
+            SubstateRequirement::versioned(s1.clone(), SubstateVersion::ZERO),
+            SubstateRequirement::versioned(s2.clone(), SubstateVersion::ZERO),
+        ]);
+        assert!(req_set.contains(&s1));
+        assert!(req_set.contains(&s2));
+
+        let mut req_hash_set = HashSet::new();
+        req_hash_set.insert(SubstateRequirement::versioned(s1.clone(), SubstateVersion::ZERO));
+        req_hash_set.insert(SubstateRequirement::versioned(s2.clone(), SubstateVersion::ZERO));
+        assert!(req_hash_set.contains(&s1));
+        assert!(req_hash_set.contains(&s2));
+    }
+
+    #[test]
+    fn versioned_substate_id_distinguishes_versions_in_hash_sets() {
+        let s1 = SubstateId::Component(ComponentAddress::new(ObjectKey::from_array([1; 32])));
+        let v0 = VersionedSubstateId::new(s1.clone(), SubstateVersion::ZERO);
+        let v1 = VersionedSubstateId::new(s1, SubstateVersion::new(1));
+        assert_ne!(v0, v1);
+        assert_ne!(hash(&v0), hash(&v1));
+
+        let mut set = HashSet::new();
+        set.insert(v0.clone());
+        set.insert(v1.clone());
+        assert_eq!(set.len(), 2);
+        assert!(set.contains(&v0));
+        assert!(set.contains(&v1));
     }
 
     #[test]

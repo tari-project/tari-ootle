@@ -758,25 +758,7 @@ fn render_capacity(out: &mut String, report: &Report) {
 
     let _ = writeln!(out, "\nNETWORK REQUIREMENTS (derived; not graded — same on every host)");
     let _ = writeln!(out, "{}", "-".repeat(78));
-    let _ = writeln!(
-        out,
-        "  {:<24} {:>8} {:>10} {:>11} {:>11}",
-        "scenario", "interval", "follow", "propose", "disk/epoch"
-    );
-    for sc in &cap.scenarios {
-        let _ = writeln!(
-            out,
-            "  {:<24} {:>7.2}s {:>7.1} Mbps {:>6.1} Mbps {:>11}",
-            sc.name,
-            sc.block_interval_secs,
-            sc.follow_mbps,
-            sc.propose_burst_mbps,
-            human_bytes(sc.history_ceiling_bytes),
-        );
-        for line in wrap(&sc.basis, 68) {
-            let _ = writeln!(out, "    {line}");
-        }
-    }
+    render_capacity_scenarios(out, cap);
     let _ = writeln!(
         out,
         "\n  follow   = sustained; forwarding to the mesh, receiving and votes. NOT self-paced — the"
@@ -934,4 +916,66 @@ pub fn render_comparison(baseline: &Report, current: &Report) -> String {
     );
 
     out
+}
+
+fn render_capacity_scenarios(out: &mut String, cap: &CapacityProjection) {
+    let _ = writeln!(
+        out,
+        "  {:<24} {:>8} {:>10} {:>11} {:>11} {:>12}",
+        "scenario", "interval", "follow", "propose", "disk/epoch", "disk ceiling"
+    );
+    for sc in &cap.scenarios {
+        let _ = writeln!(
+            out,
+            "  {:<24} {:>7.2}s {:>7.1} Mbps {:>6.1} Mbps {:>11} {:>12}",
+            sc.name,
+            sc.block_interval_secs,
+            sc.follow_mbps,
+            sc.propose_burst_mbps,
+            human_bytes(sc.bytes_per_epoch),
+            human_bytes(sc.history_ceiling_bytes),
+        );
+        for line in wrap(&sc.basis, 68) {
+            let _ = writeln!(out, "    {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capacity::Scenario;
+
+    #[test]
+    fn render_capacity_scenarios_distinguishes_disk_per_epoch_from_history_ceiling() {
+        let cap = CapacityProjection {
+            scenarios: vec![Scenario {
+                name: "busy (saturated)".to_string(),
+                basis: "measured interval".to_string(),
+                block_interval_secs: 2.0,
+                blocks_per_epoch: 1_000,
+                forward_mbps: 10.0,
+                download_mbps: 5.0,
+                follow_mbps: 15.0,
+                propose_burst_mbps: 30.0,
+                bytes_per_epoch: 100 * 1024 * 1024,
+                history_ceiling_bytes: 400 * 1024 * 1024,
+            }],
+            gossip_mbps_per_tps: 0.01,
+            epoch_secs: 2_000.0,
+            epoch_history_length: 4,
+            propose_target_secs: 1.0,
+        };
+
+        let mut out = String::new();
+        render_capacity_scenarios(&mut out, &cap);
+        assert!(out.contains("disk/epoch"), "missing disk/epoch header:\n{out}");
+        assert!(out.contains("disk ceiling"), "missing disk ceiling header:\n{out}");
+        let row = out
+            .lines()
+            .find(|line| line.contains("busy (saturated)"))
+            .expect("scenario row missing");
+        assert!(row.contains("100.0 MiB"), "expected per-epoch bytes on row: {row}");
+        assert!(row.contains("400.0 MiB"), "expected ceiling bytes on row: {row}");
+    }
 }

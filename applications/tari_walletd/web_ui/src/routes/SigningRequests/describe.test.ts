@@ -4,7 +4,12 @@
 import type { Instruction, InstructionArg, StealthTransferStatement } from "@tari-project/ootle-ts-bindings";
 import { encode, Tag } from "cbor2";
 import { describe, expect, it } from "vitest";
-import { describeFee, describeInstructions } from "./describe";
+import {
+  BURN_RATE_GOVERNANCE_COMPONENT_ADDRESS,
+  describeFee,
+  describeGovernanceCall,
+  describeInstructions,
+} from "./describe";
 
 const RESOURCE_ADDRESS_TAG = 131;
 const RESOURCE_HEX = "ab".repeat(32);
@@ -202,5 +207,59 @@ describe("describeInstructions", () => {
       undescribed: 3,
     });
     expect(describeFee(instructions[2], [])).toBeNull();
+  });
+});
+
+describe("describeGovernanceCall", () => {
+  const govCall = (method: string, args: InstructionArg[]) =>
+    call(BURN_RATE_GOVERNANCE_COMPONENT_ADDRESS, method, args);
+
+  it("describes valid set_burn_rate, set_council, and retire calls", () => {
+    expect(describeGovernanceCall(govCall("set_burn_rate", [lit(250), lit(42)]), [])).toEqual({
+      headline: "Set the exhaust burn rate to 2.50% (250 bps) from epoch 42",
+      details: [],
+    });
+
+    const memberA = new Uint8Array([0x01, 0x02]);
+    const memberB = new Uint8Array([0xaa, 0xbb]);
+    expect(describeGovernanceCall(govCall("set_council", [lit(2), lit([memberA, memberB])]), [])).toEqual({
+      headline: "Replace the council: 2 of 2 members must sign from now on",
+      details: ["0102", "aabb"],
+    });
+
+    expect(describeGovernanceCall(govCall("retire", []), [])).toEqual({
+      headline: "Retire burn-rate governance: the council is dismissed and the release schedule sets the rate",
+      details: [],
+    });
+  });
+
+  it("falls back to undecodable for negative integers, non-byte council entries, and extra arguments", () => {
+    const undecodable = (method: string) => ({
+      headline: `Call "${method}" on burn-rate governance (its arguments could not be decoded)`,
+      details: [],
+    });
+
+    expect(describeGovernanceCall(govCall("set_burn_rate", [lit(-50), lit(10)]), [])).toEqual(
+      undecodable("set_burn_rate"),
+    );
+    expect(describeGovernanceCall(govCall("set_burn_rate", [lit(50), lit(-1)]), [])).toEqual(
+      undecodable("set_burn_rate"),
+    );
+    expect(describeGovernanceCall(govCall("set_burn_rate", [lit(50), lit(10), lit(99)]), [])).toEqual(
+      undecodable("set_burn_rate"),
+    );
+
+    const member = new Uint8Array([0x01, 0x02]);
+    expect(describeGovernanceCall(govCall("set_council", [lit(-1), lit([member])]), [])).toEqual(
+      undecodable("set_council"),
+    );
+    expect(describeGovernanceCall(govCall("set_council", [lit(1), lit(["attacker-note"])]), [])).toEqual(
+      undecodable("set_council"),
+    );
+    expect(describeGovernanceCall(govCall("set_council", [lit(1), lit([member]), lit(0)]), [])).toEqual(
+      undecodable("set_council"),
+    );
+
+    expect(describeGovernanceCall(govCall("retire", [lit(1)]), [])).toEqual(undecodable("retire"));
   });
 });

@@ -38,83 +38,7 @@ import ValidatorNode from "./routes/VN/ValidatorNode";
 import WatchedSubstates from "./routes/WatchedSubstates/WatchedSubstates";
 import Layout from "./theme/LayoutMain";
 
-export const breadcrumbRoutes = [
-  {
-    label: "Home",
-    path: "/",
-    dynamic: false,
-  },
-  {
-    label: "Connections",
-    path: "/connections",
-    dynamic: false,
-  },
-  {
-    label: "Economics",
-    path: "/economics",
-    dynamic: false,
-  },
-  {
-    label: "Transactions",
-    path: "/transactions",
-    dynamic: false,
-  },
-  {
-    label: "Transaction",
-    path: "/transactions/:transaction_id",
-    dynamic: true,
-  },
-  {
-    label: "Resources",
-    path: "/:resourceAddress",
-    dynamic: true,
-  },
-  {
-    label: "Events",
-    path: "/events",
-    dynamic: false,
-  },
-  {
-    label: "Substates",
-    path: "/substates",
-    dynamic: false,
-  },
-  {
-    label: "Templates",
-    path: "/templates",
-    dynamic: false,
-  },
-  {
-    label: "Watched Substates",
-    path: "/watched",
-    dynamic: false,
-  },
-  {
-    label: "Validators",
-    path: "/validators",
-    dynamic: false,
-  },
-  {
-    label: "Sync",
-    path: "/sync",
-    dynamic: false,
-  },
-  {
-    label: "Transaction Receipts",
-    path: "/transaction-receipts",
-    dynamic: false,
-  },
-  {
-    label: "Transaction Receipt",
-    path: "/transaction-receipts/:receipt_address",
-    dynamic: true,
-  },
-  {
-    label: "Error",
-    path: "*",
-    dynamic: false,
-  },
-];
+export { breadcrumbRoutes } from "./breadcrumbRoutes";
 export default function App() {
   return (
     <div>
@@ -123,7 +47,6 @@ export default function App() {
           <Route index element={<ValidatorNode />} />
           <Route path="connections" element={<Connections />} />
           <Route path="economics" element={<Economics />} />
-          <Route path=":resourceAddress" element={<Resources />} />
           <Route path="transactions" element={<RecentTransactions />} />
           <Route path="transactions/:transaction_id" element={<TransactionDetails />} />
           <Route path="events" element={<Events />} />
@@ -134,6 +57,7 @@ export default function App() {
           <Route path="sync" element={<Sync />} />
           <Route path="transaction-receipts" element={<TransactionReceipts />} />
           <Route path="transaction-receipts/:receipt_address" element={<TransactionReceiptDetails />} />
+          <Route path=":resourceAddress" element={<Resources />} />
           <Route path="*" element={<ErrorPage />} />
         </Route>
       </Routes>

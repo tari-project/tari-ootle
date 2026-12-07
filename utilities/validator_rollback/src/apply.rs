@@ -13,6 +13,7 @@ use clap::Args as ClapArgs;
 use tari_ootle_common_types::{Epoch, ShardGroup, optional::Optional, shard::Shard};
 use tari_ootle_p2p::PeerAddress;
 use tari_ootle_storage::{
+    ShardScopedTreeStoreReader,
     StateStore,
     StateStoreReadTransaction,
     StateStoreWriteTransaction,
@@ -25,7 +26,15 @@ use tari_state_store_rocksdb::{
     column_families::bookkeeping::{CURRENT_SCHEMA_VERSION, DatabaseMigrationVersion},
     writer::RocksDbStateStoreWriteTransaction,
 };
-use tari_state_tree::Version;
+use tari_state_tree::{
+    JellyfishMerkleTree,
+    JmtHashScheme,
+    NodeKey,
+    SPARSE_MERKLE_PLACEHOLDER_HASH,
+    TreeHash,
+    Version,
+    jmt_hash_scheme,
+};
 
 use crate::{
     audit::AuditWriter,
@@ -170,9 +179,25 @@ pub fn run_with_options(opts: ApplyOptions) -> anyhow::Result<ApplyOutcome> {
     let (checkpoint, shard_group) = locate_checkpoint(&store, target_epoch, opts.shard_group)?;
     let pre_rollback_tip = tip_epoch_and_block(&store)?;
 
-    let state_versions: Vec<(Shard, u64)> = iter::once(Shard::global())
+    let scheme = jmt_hash_scheme(
+        checkpoint
+            .protocol_version()
+            .with_context(|| format!("invalid protocol version on checkpoint at epoch {}", target_epoch.0))?,
+    );
+
+    let shard_targets: Vec<(Shard, Version, TreeHash)> = iter::once(Shard::global())
         .chain(shard_group.shard_iter())
-        .map(|shard| (shard, checkpoint.get_shard_state_version(shard)))
+        .map(|shard| {
+            (
+                shard,
+                checkpoint.get_shard_state_version(shard),
+                checkpoint.get_shard_root(shard),
+            )
+        })
+        .collect();
+    let state_versions: Vec<(Shard, u64)> = shard_targets
+        .iter()
+        .map(|(shard, version, _)| (*shard, *version))
         .collect();
 
     // Read-only audit generation.
@@ -200,7 +225,7 @@ pub fn run_with_options(opts: ApplyOptions) -> anyhow::Result<ApplyOutcome> {
             .to_string(),
     });
     let mut tx = store.create_write_tx()?;
-    if let Err(err) = stage_rollback(&mut tx, &state_versions, target_epoch, history.as_ref()) {
+    if let Err(err) = stage_rollback(&mut tx, &shard_targets, scheme, target_epoch, history.as_ref()) {
         return Err(rollback_after_error(&mut tx, err));
     }
     if opts.dry_run {
@@ -266,16 +291,17 @@ pub fn run_with_options(opts: ApplyOptions) -> anyhow::Result<ApplyOutcome> {
     Ok(outcome)
 }
 
-/// Stages the rollback in `tx`: rewinds every shard in `state_versions`, then, when `history` is given, deletes the
+/// Stages the rollback in `tx`: rewinds every shard in `shard_targets`, then, when `history` is given, deletes the
 /// blocks after `target_epoch` and records `history`.
 fn stage_rollback(
     tx: &mut RocksDbStateStoreWriteTransaction<'_, PeerAddress>,
-    state_versions: &[(Shard, u64)],
+    shard_targets: &[(Shard, Version, TreeHash)],
+    scheme: JmtHashScheme,
     target_epoch: Epoch,
     history: Option<&RollbackHistoryEntry>,
 ) -> anyhow::Result<()> {
-    for (shard, version) in state_versions {
-        rewind_shard(tx, *shard, *version)?;
+    for &(shard, version, expected_root) in shard_targets {
+        rewind_shard(tx, shard, version, expected_root, scheme)?;
     }
     if let Some(history) = history {
         rollback_delete_after_epoch(tx, target_epoch).context("rollback_delete_after_epoch")?;
@@ -335,15 +361,22 @@ fn write_audit_file(
 
 /// Rewinds `shard`'s state tree and substates to `version`.
 ///
-/// A rewind across a destruction whose value epoch GC has pruned restores the substate without its value. Consensus
-/// cannot execute against it and state sync never reports the node up to date, so the rollback is refused.
-fn rewind_shard<TTx>(tx: &mut TTx, shard: Shard, version: Version) -> anyhow::Result<()>
+/// A rewind is refused if `StateTreeGc` has pruned JMT nodes required by `version` (so the surviving tree no longer
+/// exists, has missing nodes, or does not match `expected_root`) or if epoch GC has pruned a restored substate's value.
+fn rewind_shard<TTx>(
+    tx: &mut TTx,
+    shard: Shard,
+    version: Version,
+    expected_root: TreeHash,
+    scheme: JmtHashScheme,
+) -> anyhow::Result<()>
 where
     TTx: StateStoreWriteTransaction + Deref,
     TTx::Target: StateStoreReadTransaction,
 {
     tx.state_tree_truncate_to_version(shard, version)
         .with_context(|| format!("state_tree_truncate_to_version(shard={shard}, version={version})"))?;
+    verify_shard_state_tree(&**tx, shard, version, expected_root, scheme)?;
     tx.substates_rewind_to_state_version(shard, version)
         .with_context(|| format!("substates_rewind_to_state_version(shard={shard}, version={version})"))?;
     if let Some((address, created_at)) = tx
@@ -355,6 +388,57 @@ where
              without its value, which epoch GC has pruned; roll back to a later epoch"
         );
     }
+    Ok(())
+}
+
+/// Verifies that `shard`'s truncated state tree at `version` has its root and every referenced node intact and matches
+/// `expected_root` from the target checkpoint.
+fn verify_shard_state_tree<TTx: StateStoreReadTransaction>(
+    tx: &TTx,
+    shard: Shard,
+    version: Version,
+    expected_root: TreeHash,
+    scheme: JmtHashScheme,
+) -> anyhow::Result<()> {
+    let latest_version = tx
+        .state_tree_versions_get_latest(shard)
+        .with_context(|| format!("state_tree_versions_get_latest(shard={shard})"))?;
+    let Some(latest) = latest_version else {
+        if expected_root != SPARSE_MERKLE_PLACEHOLDER_HASH {
+            bail!(
+                "rolling {shard} back to v{version} leaves no surviving state tree (expected root {expected_root}); \
+                 its JMT nodes have been pruned by state tree GC; roll back to a later pinned epoch or resync"
+            );
+        }
+        return Ok(());
+    };
+    if latest != version {
+        bail!(
+            "rolling {shard} back to v{version} left state tree at v{latest} instead of v{version}; the target \
+             version's JMT nodes have been pruned by state tree GC; roll back to a later pinned epoch or resync"
+        );
+    }
+    let scoped_store = ShardScopedTreeStoreReader::new(tx, shard);
+    let jmt = JellyfishMerkleTree::new(&scoped_store, scheme);
+    let actual_root = jmt.get_root_hash(version).with_context(|| {
+        format!(
+            "state tree root for {shard} at v{version} is missing or unreadable (pruned by state tree GC); roll back \
+             to a later pinned epoch or resync"
+        )
+    })?;
+    if actual_root != expected_root {
+        bail!(
+            "state tree root mismatch for {shard} at v{version}: got {actual_root}, expected {expected_root} from \
+             checkpoint"
+        );
+    }
+    jmt.get_all_nodes_referenced(NodeKey::new_empty_path(version))
+        .with_context(|| {
+            format!(
+                "state tree for {shard} at v{version} has missing or inconsistent nodes (pruned by state tree GC); \
+                 roll back to a later pinned epoch or resync"
+            )
+        })?;
     Ok(())
 }
 
@@ -437,13 +521,17 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
     use tari_engine_types::{SubstateVersion, substate::SubstateId};
-    use tari_ootle_storage::consensus_models::{
-        BlockHeaderMetadata,
-        EndOfEpochCommand,
-        SubstateCreated,
-        SubstateDestroyed,
-        SubstateRecord,
-        TreeRootSummary,
+    use tari_ootle_common_types::VersionedSubstateId;
+    use tari_ootle_storage::{
+        ShardScopedTreeStoreWriter,
+        consensus_models::{
+            BlockHeaderMetadata,
+            EndOfEpochCommand,
+            SubstateCreated,
+            SubstateDestroyed,
+            SubstateRecord,
+            TreeRootSummary,
+        },
     };
     use tari_state_store_rocksdb::column_families::{
         state_transition::{
@@ -452,9 +540,15 @@ mod tests {
             StateTransitionRecordData,
             StateTransitionType,
         },
+        state_tree::StateTreeCf,
         substate::SubstateCf,
     };
-    use tari_state_tree::{SPARSE_MERKLE_PLACEHOLDER_HASH, TransitionAccumulator, TreeHash, compute_proof_for_hashes};
+    use tari_state_tree::{
+        SpreadPrefixStateTree,
+        SubstateTreeChange,
+        TransitionAccumulator,
+        compute_proof_for_hashes,
+    };
     use tari_template_lib_types::{ComponentAddress, Hash32, ObjectKey};
 
     use super::*;
@@ -481,6 +575,15 @@ mod tests {
     }
 
     fn test_checkpoint(epoch: Epoch, shard: Shard, state_version: Version) -> EpochCheckpoint {
+        test_checkpoint_with_root(epoch, shard, state_version, SPARSE_MERKLE_PLACEHOLDER_HASH)
+    }
+
+    fn test_checkpoint_with_root(
+        epoch: Epoch,
+        shard: Shard,
+        state_version: Version,
+        root_hash: TreeHash,
+    ) -> EpochCheckpoint {
         let zeros = "0000000000000000000000000000000000000000000000000000000000000000";
         let key = TreeHash::new([1; 32]);
         let (_, inclusion_proof) = compute_proof_for_hashes([key].into_iter(), key).unwrap();
@@ -522,7 +625,7 @@ mod tests {
         EpochCheckpoint::new(
             proof,
             [(shard, TreeRootSummary {
-                root_hash: SPARSE_MERKLE_PLACEHOLDER_HASH,
+                root_hash,
                 state_version,
                 transition_acc: TransitionAccumulator::zero(),
             })]
@@ -649,5 +752,165 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.substates_removed, 1);
         assert!(ok_audit.exists());
+    }
+
+    fn up_change(seed: u8) -> SubstateTreeChange {
+        let substate_id =
+            SubstateId::Component(ComponentAddress::new(ObjectKey::from_array([seed; ObjectKey::LENGTH])));
+        SubstateTreeChange::Up {
+            id: VersionedSubstateId::new(substate_id, SubstateVersion::ZERO),
+            value_hash: Hash32::from_array([seed; Hash32::LENGTH]),
+        }
+    }
+
+    fn seed_two_version_state_tree(db_path: &Path, shard: Shard) -> (TreeHash, TreeHash) {
+        let store: RocksDbStateStore<PeerAddress> =
+            RocksDbStateStore::open(db_path, DatabaseOptions::default()).unwrap();
+        store
+            .with_write_tx(|tx| -> anyhow::Result<(TreeHash, TreeHash)> {
+                tx.db()
+                    .cf(DatabaseMigrationVersion)?
+                    .put(&ByteColumn, &CURRENT_SCHEMA_VERSION, "test")?;
+
+                let v1_root = {
+                    let mut writer = ShardScopedTreeStoreWriter::new(tx, shard);
+                    let root = SpreadPrefixStateTree::new(&mut writer)
+                        .batch_put_substate_changes(None, 1, [up_change(1), up_change(2)])?;
+                    writer.set_state_version(1)?;
+                    root
+                };
+                let v2_root = {
+                    let mut writer = ShardScopedTreeStoreWriter::new(tx, shard);
+                    let root = SpreadPrefixStateTree::new(&mut writer)
+                        .batch_put_substate_changes(Some(1), 2, [up_change(3)])?;
+                    writer.set_state_version(2)?;
+                    root
+                };
+
+                tx.epoch_checkpoint_save(&test_checkpoint_with_root(Epoch(1), shard, 1, v1_root))?;
+                tx.epoch_checkpoint_save(&test_checkpoint_with_root(Epoch(2), shard, 2, v2_root))?;
+                Ok((v1_root, v2_root))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn run_with_options_rejects_pruned_state_tree_before_creating_audit_file() {
+        let tmp = TempTestDir::new("pruned_state_tree");
+        let db_path = tmp.0.join("db");
+        let shard = Shard::from_u32(1);
+        seed_two_version_state_tree(&db_path, shard);
+
+        // Case 1: target root survives, but a child node referenced by v1 is pruned.
+        {
+            let store: RocksDbStateStore<PeerAddress> =
+                RocksDbStateStore::open(&db_path, DatabaseOptions::default()).unwrap();
+            let child_key = store
+                .with_read_tx(|tx| -> anyhow::Result<NodeKey> {
+                    let reader = ShardScopedTreeStoreReader::new(tx, shard);
+                    let jmt = JellyfishMerkleTree::new(&reader, JmtHashScheme::V1);
+                    let nodes = jmt.get_all_nodes_referenced(NodeKey::new_empty_path(1))?;
+                    let child = nodes
+                        .into_iter()
+                        .find(|k| !k.nibble_path().is_empty())
+                        .expect("2-leaf JMT must contain non-root child nodes");
+                    Ok(child)
+                })
+                .unwrap();
+            store
+                .with_write_tx(|tx| -> anyhow::Result<()> {
+                    tx.db().cf(StateTreeCf)?.delete(&(shard, child_key), "test")?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        for (label, dry_run) in [("child_dry_run", true), ("child_live", false)] {
+            let audit_out = tmp.0.join(format!("audit_{label}.bin"));
+            let err = run_with_options(ApplyOptions {
+                state_db: db_path.clone(),
+                target_epoch: 1,
+                shard_group: None,
+                audit_out: Some(audit_out.clone()),
+                dry_run,
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("pruned by state tree GC"),
+                "unexpected error ({label}): {err}"
+            );
+            assert!(!audit_out.exists(), "audit file must not be created ({label})");
+        }
+
+        // Case 2: target root itself is pruned.
+        {
+            let store: RocksDbStateStore<PeerAddress> =
+                RocksDbStateStore::open(&db_path, DatabaseOptions::default()).unwrap();
+            store
+                .with_write_tx(|tx| -> anyhow::Result<()> {
+                    tx.db()
+                        .cf(StateTreeCf)?
+                        .delete(&(shard, NodeKey::new_empty_path(1)), "test")?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        for (label, dry_run) in [("root_dry_run", true), ("root_live", false)] {
+            let audit_out = tmp.0.join(format!("audit_{label}.bin"));
+            let err = run_with_options(ApplyOptions {
+                state_db: db_path.clone(),
+                target_epoch: 1,
+                shard_group: None,
+                audit_out: Some(audit_out.clone()),
+                dry_run,
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("pruned by state tree GC"),
+                "unexpected error ({label}): {err}"
+            );
+            assert!(!audit_out.exists(), "audit file must not be created ({label})");
+        }
+
+        // Rejected rollbacks must leave the store untouched at v2.
+        let store: RocksDbStateStore<PeerAddress> =
+            RocksDbStateStore::open(&db_path, DatabaseOptions::default()).unwrap();
+        let latest = store
+            .with_read_tx(|tx| tx.state_tree_versions_get_latest(shard))
+            .unwrap();
+        assert_eq!(latest, Some(2));
+    }
+
+    #[test]
+    fn run_with_options_succeeds_when_target_state_tree_is_intact() {
+        let tmp = TempTestDir::new("intact_state_tree");
+        let db_path = tmp.0.join("db");
+        let shard = Shard::from_u32(1);
+        let (v1_root, _) = seed_two_version_state_tree(&db_path, shard);
+
+        let audit_out = tmp.0.join("audit_intact.bin");
+        let outcome = run_with_options(ApplyOptions {
+            state_db: db_path.clone(),
+            target_epoch: 1,
+            shard_group: None,
+            audit_out: Some(audit_out.clone()),
+            dry_run: false,
+        })
+        .unwrap();
+        assert_eq!(outcome.target_epoch, Epoch(1));
+        assert!(audit_out.exists());
+
+        let store: RocksDbStateStore<PeerAddress> =
+            RocksDbStateStore::open(&db_path, DatabaseOptions::default()).unwrap();
+        store
+            .with_read_tx(|tx| -> anyhow::Result<()> {
+                assert_eq!(tx.state_tree_versions_get_latest(shard)?, Some(1));
+                let reader = ShardScopedTreeStoreReader::new(tx, shard);
+                let jmt = JellyfishMerkleTree::new(&reader, JmtHashScheme::V1);
+                assert_eq!(jmt.get_root_hash(1)?, v1_root);
+                Ok(())
+            })
+            .unwrap();
     }
 }

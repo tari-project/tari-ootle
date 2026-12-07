@@ -1096,14 +1096,9 @@ pub async fn handle_create_free_test_coins(
     );
 
     let mut events = context.notifier().subscribe();
-    // Always link the transaction to the funded account. The NewAccount kind is only attached once the
-    // account is confirmed on-chain (unchanged behaviour for the account monitor).
-    let mut tx_context = TransactionContext::with_accounts([*account.component_address()]);
-    if account.is_confirmed_on_chain() {
-        tx_context = tx_context.with_kind(TransactionContextKind::NewAccount(NewAccountData {
-            address: *account.component_address(),
-        }));
-    }
+    // Link the transaction to the funded account, and mark it as creating a new account when the
+    // account is not yet on-chain so the account monitor emits AccountCreatedOnChain once it commits.
+    let tx_context = free_test_coins_transaction_context(&account);
     let tx_id = context
         .transaction_service()
         .submit_transaction_with_opts(transaction, Some(tx_context), None)
@@ -1177,6 +1172,16 @@ fn faucet_claim_receipt_address(account: &ComponentAddress) -> NonFungibleAddres
         XTR_FAUCET_CLAIM_RESOURCE_ADDRESS,
         NonFungibleId::from_u256(account.as_object_key().into_array()),
     )
+}
+
+fn free_test_coins_transaction_context(account: &AccountWithAddress) -> TransactionContext {
+    let mut tx_context = TransactionContext::with_accounts([*account.component_address()]);
+    if !account.is_confirmed_on_chain() {
+        tx_context = tx_context.with_kind(TransactionContextKind::NewAccount(NewAccountData {
+            address: *account.component_address(),
+        }));
+    }
+    tx_context
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4379,5 +4384,197 @@ mod create_account_handler_tests {
 
         let err = create(Some(1000)).await.unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod free_test_coins_tests {
+    use tari_engine_types::{
+        commit_result::{FinalizeResult, TransactionResult},
+        component::{Component, ComponentBody, ComponentHeader},
+        fees::FeeReceipt,
+        indexed_value::IndexedValue,
+        resource::Resource,
+        resource_container::ResourceContainer,
+        substate::{Substate, SubstateDiff, SubstateValue},
+        vault::Vault,
+    };
+    use tari_ootle_common_types::{SubstateVersion, VersionedSubstateIdRef};
+    use tari_ootle_transaction::TransactionId;
+    use tari_ootle_wallet_sdk::models::{TransactionFinalizedEvent, TransactionStatus, WalletEvent, WalletTransaction};
+    use tari_ootle_wallet_sdk_services::account_monitor::AccountScanner;
+    use tari_template_lib_types::{
+        Hash32,
+        Metadata,
+        SubstateOwnerRule,
+        VaultId,
+        access_rules::{ComponentAccessRules, ResourceAccessRules},
+    };
+
+    use super::*;
+    use crate::handlers::test_support::{FakeIndexer, TestDaemon};
+
+    fn account_substate(vaults: &[VaultId]) -> SubstateValue {
+        let body = if vaults.is_empty() {
+            ComponentBody::empty()
+        } else {
+            let state = IndexedValue::from_type(&vaults.to_vec()).unwrap().into_value();
+            ComponentBody::from_cbor_value(state)
+        };
+        Component {
+            header: ComponentHeader {
+                template_address: ACCOUNT_TEMPLATE_ADDRESS,
+                owner_rule: SubstateOwnerRule::None,
+                access_rules: ComponentAccessRules::new(),
+                entity_id: Default::default(),
+                upgrade_rule: Default::default(),
+                rules_updater: None,
+            },
+            body,
+        }
+        .into()
+    }
+
+    async fn setup_faucet_daemon() -> (FakeIndexer, TestDaemon, ComponentAddress) {
+        let indexer = FakeIndexer::spawn().await;
+        let daemon = TestDaemon::start_with_transaction_service().await;
+        let sdk = daemon.context.wallet_sdk();
+        sdk.get_network_interface()
+            .set_endpoints(vec![indexer.url.clone()])
+            .unwrap();
+        sdk.resources_api()
+            .upsert_resource(
+                &TARI_TOKEN,
+                &Resource::new(
+                    ResourceType::Fungible,
+                    SubstateOwnerRule::None,
+                    ResourceAccessRules::new(),
+                    Metadata::new(),
+                    None,
+                    None,
+                    6,
+                    false,
+                ),
+            )
+            .unwrap();
+
+        let created = handle_create(&daemon.context, Some(&daemon.session), AccountsCreateRequest {
+            account_name: Some("faucet".to_string()),
+            is_default: None,
+            key_index: None,
+        })
+        .await
+        .unwrap();
+        let address = *created.account.component_address();
+        assert!(!created.account.is_confirmed_on_chain());
+        (indexer, daemon, address)
+    }
+
+    async fn wait_for_stored_tx(
+        daemon: &TestDaemon,
+        address: ComponentAddress,
+        exclude: Option<TransactionId>,
+    ) -> WalletTransaction {
+        loop {
+            if let Some(found) = daemon
+                .context
+                .wallet_sdk()
+                .transaction_api()
+                .fetch_all(None, Some(address))
+                .unwrap()
+                .into_iter()
+                .find(|tx| Some(tx.id) != exclude)
+            {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn finalize_commit(daemon: &TestDaemon, tx_id: TransactionId, diff: SubstateDiff) {
+        daemon.context.notifier().notify(TransactionFinalizedEvent {
+            transaction_id: tx_id,
+            finalize: FinalizeResult::new(
+                Hash32::from_array(tx_id.into_array()),
+                vec![],
+                vec![],
+                TransactionResult::Accept(diff),
+                FeeReceipt::default(),
+            ),
+            final_fee: 0,
+            status: TransactionStatus::Accepted,
+        });
+    }
+
+    #[tokio::test]
+    async fn free_test_coins_attaches_new_account_context_only_while_off_chain() {
+        let (_indexer, daemon, address) = setup_faucet_daemon().await;
+        let sdk = daemon.context.wallet_sdk();
+        let notifier = daemon.context.notifier();
+        let mut events = notifier.subscribe();
+        let scanner = AccountScanner::new(notifier.clone(), sdk.clone());
+        let req = AccountsCreateFreeTestCoinsRequest {
+            account: ComponentAddressOrName::from(address),
+            max_fee: 1000,
+        };
+
+        let first_claim = handle_create_free_test_coins(&daemon.context, Some(&daemon.session), req.clone());
+        let complete_first = async {
+            let stored = wait_for_stored_tx(&daemon, address, None).await;
+            assert_eq!(stored.new_account_info.as_ref().map(|d| d.address), Some(address));
+            let mut diff = SubstateDiff::new();
+            diff.up(
+                SubstateId::Component(address),
+                Substate::new(SubstateVersion::ZERO, account_substate(&[])),
+            );
+            scanner
+                .process_result(stored.id, &diff, stored.new_account_info)
+                .await
+                .unwrap();
+            finalize_commit(&daemon, stored.id, diff);
+            stored.id
+        };
+        let (first_resp, first_tx_id) = tokio::join!(first_claim, complete_first);
+        assert!(first_resp.unwrap().account.is_confirmed_on_chain());
+
+        let account_id = SubstateId::Component(address);
+        sdk.substate_api()
+            .save_root(VersionedSubstateIdRef::new(&account_id, SubstateVersion::ZERO), [])
+            .unwrap();
+
+        let second_claim = handle_create_free_test_coins(&daemon.context, Some(&daemon.session), req);
+        let complete_second = async {
+            let stored = wait_for_stored_tx(&daemon, address, Some(first_tx_id)).await;
+            assert!(stored.new_account_info.is_none());
+            let vault_id = VaultId::from_array([0x42; 32]);
+            let mut diff = SubstateDiff::new();
+            diff.up(
+                SubstateId::Component(address),
+                Substate::new(SubstateVersion::new(1), account_substate(&[vault_id])),
+            );
+            diff.up(
+                SubstateId::Vault(vault_id),
+                Substate::new(
+                    SubstateVersion::ZERO,
+                    Vault::new(ResourceContainer::public_fungible(TARI_TOKEN, 1000u64)).into(),
+                ),
+            );
+            scanner
+                .process_result(stored.id, &diff, stored.new_account_info)
+                .await
+                .unwrap();
+            finalize_commit(&daemon, stored.id, diff);
+        };
+        let (second_resp, ()) = tokio::join!(second_claim, complete_second);
+        let second_tx_id = second_resp.unwrap().transaction_id;
+
+        let mut created_events = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let WalletEvent::AccountCreatedOnChain(ev) = event {
+                created_events.push(ev._created_by_tx);
+            }
+        }
+        assert_eq!(created_events, [first_tx_id]);
+        assert_ne!(first_tx_id, second_tx_id);
     }
 }

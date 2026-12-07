@@ -6,9 +6,16 @@
 use tari_ootle_transaction::Network;
 use tari_template_lib::types::{
     SubstateOwnerRule,
+    access_rules::MAX_ACCESS_RULE_NODES,
     crypto::RistrettoPublicKeyBytes,
     governance::{council_owner_rule, no_council_owner_rule},
 };
+
+/// Maximum number of members a genesis council may seat.
+///
+/// The council's owner rule encodes as `RestrictedAccessRule::Require(RequireRule::MOfN(..))`, which consumes one node
+/// for `Require` plus one per member against [`MAX_ACCESS_RULE_NODES`].
+pub const MAX_GENESIS_COUNCIL_MEMBERS: usize = MAX_ACCESS_RULE_NODES - 1;
 
 /// The threshold and membership of a burn rate council.
 ///
@@ -53,6 +60,12 @@ impl GenesisCouncil {
             return Err(GenesisCouncilError::Unmeetable {
                 threshold: self.threshold,
                 members,
+            });
+        }
+        if members > MAX_GENESIS_COUNCIL_MEMBERS {
+            return Err(GenesisCouncilError::TooManyMembers {
+                members,
+                max: MAX_GENESIS_COUNCIL_MEMBERS,
             });
         }
         if let Some(member) = self
@@ -118,6 +131,8 @@ pub enum GenesisCouncilError {
     Unmeetable { threshold: u16, members: usize },
     #[error("The council lists member {member} more than once")]
     DuplicateMember { member: RistrettoPublicKeyBytes },
+    #[error("A council of {members} exceeds the maximum of {max} members")]
+    TooManyMembers { members: usize, max: usize },
 }
 
 #[cfg(test)]
@@ -234,5 +249,41 @@ mod tests {
             resolve_genesis_council(Network::LocalNet, Some(council)),
             Err(GenesisCouncilError::DuplicateMember { member: duplicate }) if duplicate == member(1)
         ));
+    }
+
+    fn distinct_members(count: usize) -> Vec<RistrettoPublicKeyBytes> {
+        (0..count)
+            .map(|i| {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                RistrettoPublicKeyBytes::from_bytes(&bytes).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_configured_council_must_fit_within_the_access_rule_node_limit() {
+        let at_limit = GenesisCouncil {
+            threshold: 1,
+            members: distinct_members(MAX_GENESIS_COUNCIL_MEMBERS),
+        };
+        let resolved = resolve_genesis_council(Network::LocalNet, Some(at_limit)).unwrap();
+        let encoded = tari_bor::encode(&resolved.owner_rule()).unwrap();
+        let decoded: SubstateOwnerRule = tari_bor::decode(&encoded).unwrap();
+        assert_eq!(decoded, resolved.owner_rule());
+
+        let over_limit = GenesisCouncil {
+            threshold: 1,
+            members: distinct_members(MAX_GENESIS_COUNCIL_MEMBERS + 1),
+        };
+        assert!(matches!(
+            resolve_genesis_council(Network::LocalNet, Some(over_limit.clone())),
+            Err(GenesisCouncilError::TooManyMembers {
+                members,
+                max: MAX_GENESIS_COUNCIL_MEMBERS,
+            }) if members == MAX_ACCESS_RULE_NODES
+        ));
+        let over_encoded = tari_bor::encode(&over_limit.owner_rule()).unwrap();
+        assert!(tari_bor::decode::<SubstateOwnerRule>(&over_encoded).is_err());
     }
 }

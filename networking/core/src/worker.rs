@@ -88,7 +88,7 @@ where
     messaging_mode: MessagingMode,
     active_connections: HashMap<PeerId, Vec<Connection>>,
     pending_substream_requests: HashMap<StreamId, ReplyTx<NegotiatedSubstream<Substream>>>,
-    pending_dial_requests: HashMap<PeerId, Vec<ReplyTx<()>>>,
+    pending_dial_requests: HashMap<ConnectionId, ReplyTx<()>>,
     substream_notifiers: Notifiers<Substream>,
     topic_peers: HashMap<TopicHash, Vec<PeerId>>,
     swarm: TariSwarm<BytesCodec>,
@@ -220,18 +220,16 @@ where
         match request {
             NetworkingRequest::DialPeer { dial_opts, reply_tx } => {
                 let (tx_waiter, rx_waiter) = oneshot::channel();
-                let maybe_peer_id = dial_opts.get_peer_id();
+                let connection_id = dial_opts.connection_id();
                 info!(target: LOG_TARGET, "🤝 Dialing peer {:?}", dial_opts);
 
                 match self.swarm.dial(dial_opts) {
                     Ok(_) => {
-                        if let Some(peer_id) = maybe_peer_id {
-                            self.pending_dial_requests.entry(peer_id).or_default().push(tx_waiter);
-                        }
+                        self.pending_dial_requests.insert(connection_id, tx_waiter);
                         let _ignore = reply_tx.send(Ok(rx_waiter.into()));
                     },
                     Err(err) => {
-                        info!(target: LOG_TARGET, "🚨 Failed to dial peer: {}",  err);
+                        info!(target: LOG_TARGET, "🚨 Failed to dial peer: {}", err);
                         let _ignore = reply_tx.send(Err(err.into()));
                     },
                 }
@@ -536,22 +534,30 @@ where
                 }
             },
             SwarmEvent::OutgoingConnectionError {
-                peer_id: Some(peer_id),
+                connection_id,
+                peer_id,
                 error,
-                ..
             } => {
-                debug!(target: LOG_TARGET, "🚨 Outgoing connection error: peer_id={}, error={}", peer_id, error);
-                let Some(waiters) = self.pending_dial_requests.remove(&peer_id) else {
-                    debug!(target: LOG_TARGET, "No pending dial requests initiated by this service for peer {}", peer_id);
+                debug!(
+                    target: LOG_TARGET,
+                    "🚨 Outgoing connection error: connection_id={}, peer_id={:?}, error={}",
+                    connection_id,
+                    peer_id,
+                    error
+                );
+                let Some(waiter) = self.pending_dial_requests.remove(&connection_id) else {
+                    debug!(
+                        target: LOG_TARGET,
+                        "No pending dial request initiated by this service for connection {}",
+                        connection_id
+                    );
                     return Ok(());
                 };
                 shrink_hashmap_if_required(&mut self.pending_dial_requests);
 
-                for waiter in waiters {
-                    let _ignore = waiter.send(Err(NetworkingError::OutgoingConnectionError(error.to_string())));
-                }
+                let _ignore = waiter.send(Err(NetworkingError::OutgoingConnectionError(error.to_string())));
 
-                if matches!(error, DialError::NoAddresses) {
+                if peer_id.is_some() && matches!(error, DialError::NoAddresses) {
                     self.discover_rendezvous_peers(None);
                 }
             },
@@ -963,14 +969,18 @@ where
             user_agent: None,
         });
 
-        let Some(waiters) = self.pending_dial_requests.remove(&peer_id) else {
-            debug!(target: LOG_TARGET, "No pending dial requests initiated by this service for peer {}", peer_id);
+        let Some(waiter) = self.pending_dial_requests.remove(&connection_id) else {
+            debug!(
+                target: LOG_TARGET,
+                "No pending dial request initiated by this service for connection {} (peer {})",
+                connection_id,
+                peer_id
+            );
             return Ok(());
         };
+        shrink_hashmap_if_required(&mut self.pending_dial_requests);
 
-        for waiter in waiters {
-            let _ignore = waiter.send(Ok(()));
-        }
+        let _ignore = waiter.send(Ok(()));
 
         Ok(())
     }
@@ -1288,7 +1298,47 @@ where K: Eq + Hash {
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashSet, num::NonZeroU32};
+
+    use libp2p::core::{Endpoint, transport::PortUse};
+    use tari_shutdown::Shutdown;
+
     use super::*;
+    use crate::{Builder, NetworkingService};
+
+    #[derive(Debug, Clone)]
+    struct TestMessageSpec;
+
+    impl MessageSpec for TestMessageSpec {
+        type ConsensusGossipMessage = ();
+        type Message = ();
+        type TransactionGossipMessage = ();
+    }
+
+    fn test_worker() -> (NetworkingWorker<TestMessageSpec>, Shutdown) {
+        let keypair = identity::Keypair::generate_ed25519();
+        let config = crate::Config {
+            listeners: vec![],
+            ..Default::default()
+        };
+        let swarm =
+            tari_swarm::create_swarm::<BytesCodec>(keypair.clone(), HashSet::new(), config.swarm.clone()).unwrap();
+        let (_tx_req, rx_req) = mpsc::channel(8);
+        let (tx_events, _) = broadcast::channel(8);
+        let shutdown = Shutdown::new();
+        let worker = NetworkingWorker::new(
+            keypair,
+            rx_req,
+            tx_events,
+            MessagingMode::Disabled,
+            swarm,
+            config,
+            vec![],
+            vec![],
+            shutdown.to_signal(),
+        );
+        (worker, shutdown)
+    }
 
     #[test]
     fn address_of_peer_rejects_foreign_p2p_id() {
@@ -1297,5 +1347,159 @@ mod tests {
         let base: Multiaddr = "/ip4/1.1.1.1/tcp/1".parse().unwrap();
         assert!(is_address_of_peer(&base.clone().with(Protocol::P2p(peer)), &peer));
         assert!(!is_address_of_peer(&base.with(Protocol::P2p(other)), &peer));
+    }
+
+    #[tokio::test]
+    async fn dial_peer_without_peer_id_resolves_when_connection_is_established() {
+        let shutdown = Shutdown::new();
+        let listener_config = crate::Config {
+            listeners: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        };
+        let (listener, listener_task) = Builder::<TestMessageSpec>::new(identity::Keypair::generate_ed25519())
+            .with_config(listener_config)
+            .spawn(shutdown.to_signal())
+            .unwrap();
+
+        let dialer_config = crate::Config {
+            listeners: vec![],
+            ..Default::default()
+        };
+        let (mut dialer, dialer_task) = Builder::<TestMessageSpec>::new(identity::Keypair::generate_ed25519())
+            .with_config(dialer_config)
+            .spawn(shutdown.to_signal())
+            .unwrap();
+
+        let listen_addr = time::timeout(Duration::from_secs(5), async {
+            loop {
+                let info = listener.get_local_peer_info().await.unwrap();
+                if let Some(addr) = info.listen_addrs.into_iter().next() {
+                    return addr;
+                }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("listener did not bind within timeout");
+
+        let waiter = dialer
+            .dial_peer(DialOpts::unknown_peer_id().address(listen_addr).build())
+            .await
+            .unwrap();
+
+        let dial_result = time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("dial waiter did not resolve within timeout");
+        assert!(dial_result.is_ok(), "expected dial to succeed, got: {dial_result:?}");
+
+        let connected = dialer.get_connected_peers().await.unwrap();
+        assert!(connected.contains(listener.local_peer_id()));
+
+        shutdown.trigger();
+        listener_task.await.unwrap().unwrap();
+        dialer_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dial_peer_without_peer_id_reports_outgoing_connection_error() {
+        let (mut worker, _shutdown) = test_worker();
+        let addr: Multiaddr = "/ip4/127.0.0.1/tcp/1".parse().unwrap();
+        let dial_opts = DialOpts::unknown_peer_id().address(addr).build();
+        let connection_id = dial_opts.connection_id();
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        worker
+            .handle_request(NetworkingRequest::DialPeer { dial_opts, reply_tx })
+            .await
+            .unwrap();
+        let waiter = reply_rx.await.unwrap().unwrap();
+
+        worker
+            .on_swarm_event(SwarmEvent::OutgoingConnectionError {
+                connection_id,
+                peer_id: None,
+                error: DialError::Aborted,
+            })
+            .await
+            .unwrap();
+
+        let err = waiter.await.expect_err("expected outgoing connection error");
+        assert!(
+            matches!(err, NetworkingError::OutgoingConnectionError(_)),
+            "expected OutgoingConnectionError, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_dial_events_are_isolated_by_connection_id() {
+        let (mut worker, _shutdown) = test_worker();
+        let peer_id = PeerId::random();
+        let addr: Multiaddr = "/ip4/127.0.0.1/tcp/1".parse().unwrap();
+
+        let dial_opts_1 = DialOpts::peer_id(peer_id)
+            .addresses(vec![addr.clone()])
+            .condition(PeerCondition::Always)
+            .build();
+        let conn_1 = dial_opts_1.connection_id();
+        let (reply_tx_1, reply_rx_1) = oneshot::channel();
+        worker
+            .handle_request(NetworkingRequest::DialPeer {
+                dial_opts: dial_opts_1,
+                reply_tx: reply_tx_1,
+            })
+            .await
+            .unwrap();
+        let waiter_1 = reply_rx_1.await.unwrap().unwrap();
+
+        let dial_opts_2 = DialOpts::peer_id(peer_id)
+            .addresses(vec![addr.clone()])
+            .condition(PeerCondition::Always)
+            .build();
+        let conn_2 = dial_opts_2.connection_id();
+        let (reply_tx_2, reply_rx_2) = oneshot::channel();
+        worker
+            .handle_request(NetworkingRequest::DialPeer {
+                dial_opts: dial_opts_2,
+                reply_tx: reply_tx_2,
+            })
+            .await
+            .unwrap();
+        let waiter_2 = reply_rx_2.await.unwrap().unwrap();
+
+        // Failing conn_2 must only fail waiter_2, leaving waiter_1 pending.
+        worker
+            .on_swarm_event(SwarmEvent::OutgoingConnectionError {
+                connection_id: conn_2,
+                peer_id: Some(peer_id),
+                error: DialError::Aborted,
+            })
+            .await
+            .unwrap();
+
+        let err_2 = waiter_2.await.expect_err("expected conn_2 dial to fail");
+        assert!(
+            matches!(err_2, NetworkingError::OutgoingConnectionError(_)),
+            "expected OutgoingConnectionError for conn_2, got: {err_2:?}"
+        );
+
+        // Establishing conn_1 should resolve waiter_1 with Ok(()).
+        worker
+            .on_swarm_event(SwarmEvent::ConnectionEstablished {
+                peer_id,
+                connection_id: conn_1,
+                endpoint: ConnectedPoint::Dialer {
+                    address: addr,
+                    role_override: Endpoint::Dialer,
+                    port_use: PortUse::Reuse,
+                },
+                num_established: NonZeroU32::new(1).unwrap(),
+                concurrent_dial_errors: None,
+                established_in: Duration::from_millis(1),
+            })
+            .await
+            .unwrap();
+
+        let res_1 = waiter_1.await;
+        assert!(res_1.is_ok(), "expected conn_1 waiter to succeed, got: {res_1:?}");
     }
 }

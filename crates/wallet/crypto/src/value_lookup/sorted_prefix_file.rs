@@ -206,6 +206,16 @@ impl SortedPrefixFileLookup {
         if !(1..=8).contains(&header.value_len) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "value_len must be in 1..=8"));
         }
+        let min_value_len = SortedLookupHeader::required_value_len(header.min, header.max);
+        if header.value_len < min_value_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "value_len {} is too small for range {}..={} (requires at least {} bytes)",
+                    header.value_len, header.min, header.max, min_value_len
+                ),
+            ));
+        }
 
         let count = header
             .max
@@ -474,5 +484,30 @@ mod tests {
         write_sorted_lookup_in_memory(&mut buf, 0, 100, DEFAULT_PREFIX_LEN).unwrap();
         buf.truncate(buf.len() - 1);
         assert!(SortedPrefixFileLookup::from_buf(&buf).is_err());
+    }
+
+    #[test]
+    fn rejects_value_len_too_small_for_declared_range() {
+        let header = SortedLookupHeader::new(0, 256, DEFAULT_PREFIX_LEN, 1);
+        let mut buf = Vec::new();
+        header.encode_into(&mut buf).unwrap();
+        buf.resize(
+            SortedLookupHeader::SIZE + header.count() as usize * header.stride(),
+            0,
+        );
+
+        let Err(err) = SortedPrefixFileLookup::from_buf(&buf) else {
+            panic!("expected undersized value_len header to be rejected");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let exact_header = SortedLookupHeader::new(0, 255, DEFAULT_PREFIX_LEN, 1);
+        let mut exact_buf = Vec::new();
+        exact_header.encode_into(&mut exact_buf).unwrap();
+        exact_buf.resize(
+            SortedLookupHeader::SIZE + exact_header.count() as usize * exact_header.stride(),
+            0,
+        );
+        assert!(SortedPrefixFileLookup::from_buf(&exact_buf).is_ok());
     }
 }

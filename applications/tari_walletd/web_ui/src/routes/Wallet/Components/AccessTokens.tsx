@@ -47,9 +47,10 @@ import DialogTitle from "@mui/material/DialogTitle";
 import IconButton from "@mui/material/IconButton";
 import type { AuthSessionInfo, Permission, Permissions, RefreshTokenHash } from "@tari-project/ootle-ts-bindings";
 import { permissionToString } from "@tari-project/ootle-ts-bindings";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { IoCloseCircleOutline } from "react-icons/io5";
 import { useErrorNotification } from "../../../contexts/ErrorNotificationContext";
+import { runSingleFlightRevoke } from "./accessTokensHelpers";
 
 function formatSessionExpiry(exp: bigint | number): string {
   const date = new Date(Number(exp) * 1000);
@@ -61,6 +62,14 @@ function formatSessionExpiry(exp: bigint | number): string {
 
 function AlertDialog({ onConfirm, isRevoking }: { onConfirm: () => Promise<boolean>; isRevoking: boolean }) {
   const [open, setOpen] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleClickOpen = () => {
     setOpen(true);
@@ -77,7 +86,7 @@ function AlertDialog({ onConfirm, isRevoking }: { onConfirm: () => Promise<boole
       return;
     }
     const revoked = await onConfirm();
-    if (revoked) {
+    if (revoked && mountedRef.current) {
       setOpen(false);
     }
   };
@@ -188,6 +197,15 @@ export default function AccessTokens() {
   const { data, isLoading, error, isError } = useGetAllTokens();
   const { mutateAsync: revokeToken, isPending: isRevoking } = useAuthRevokeToken();
   const { showError, showSuccess } = useErrorNotification();
+  const revokingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const sessions = data?.sessions ?? [];
   const maxPage = Math.max(0, Math.ceil(sessions.length / rowsPerPage) - 1);
@@ -200,14 +218,20 @@ export default function AccessTokens() {
   }, [page, maxPage]);
 
   const handleRevoke = async (id: RefreshTokenHash): Promise<boolean> => {
-    try {
-      await revokeToken(id);
-      showSuccess("Access token revoked");
-      return true;
-    } catch (err: unknown) {
-      showError(err instanceof Error && err.message ? err.message : "Failed to revoke access token");
-      return false;
-    }
+    return runSingleFlightRevoke(revokingRef, async () => {
+      try {
+        await revokeToken(id);
+        if (mountedRef.current) {
+          showSuccess("Access token revoked");
+        }
+        return true;
+      } catch (err: unknown) {
+        if (mountedRef.current) {
+          showError(err instanceof Error && err.message ? err.message : "Failed to revoke access token");
+        }
+        return false;
+      }
+    });
   };
 
   const emptyRows = effectivePage > 0 ? Math.max(0, (1 + effectivePage) * rowsPerPage - sessions.length) : 0;

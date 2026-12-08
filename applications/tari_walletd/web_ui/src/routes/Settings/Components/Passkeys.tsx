@@ -36,7 +36,7 @@ import {
   Typography,
 } from "@mui/material";
 import type { WebauthnPasskeyInfo } from "@tari-project/ootle-ts-bindings";
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 
 function formatTimestamp(unixSeconds: number | null): string {
   if (unixSeconds === null || unixSeconds === undefined) {
@@ -63,6 +63,15 @@ export default function Passkeys() {
   const [renameValue, setRenameValue] = useState("");
 
   const [removeTarget, setRemoveTarget] = useState<WebauthnPasskeyInfo | null>(null);
+  const addingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const passkeys = data?.passkeys ?? [];
   const isLastPasskey = passkeys.length <= 1;
@@ -81,6 +90,8 @@ export default function Passkeys() {
 
   const handleAddPasskey = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canSubmitAddPasskey(addingRef.current)) return;
+    addingRef.current = true;
     setAdding(true);
     setDialogError(null);
     try {
@@ -88,13 +99,20 @@ export default function Passkeys() {
         label: newLabel.trim() || undefined,
         updateClientToken: false,
       });
-      void queryClient.invalidateQueries({ queryKey: WEBAUTHN_PASSKEYS_QUERY_KEY });
-      setAddDialogOpen(false);
-      setNewLabel("");
+      await queryClient.invalidateQueries({ queryKey: WEBAUTHN_PASSKEYS_QUERY_KEY });
+      if (mountedRef.current) {
+        setAddDialogOpen(false);
+        setNewLabel("");
+      }
     } catch (err) {
-      setDialogError(err instanceof Error && err.message ? err.message : "Failed to register passkey");
+      if (mountedRef.current) {
+        setDialogError(extractPasskeyError(err, "Failed to register passkey"));
+      }
     } finally {
-      setAdding(false);
+      addingRef.current = false;
+      if (mountedRef.current) {
+        setAdding(false);
+      }
     }
   };
 
@@ -113,17 +131,23 @@ export default function Passkeys() {
   const handleRenameSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!renameTarget) return;
-    const trimmed = renameValue.trim();
-    if (!trimmed) {
-      setDialogError("Passkey label must not be empty");
+    const check = validatePasskeyRename(renameValue, renameMutation.isPending);
+    if (!check.ok) {
+      if (check.error) {
+        setDialogError(check.error);
+      }
       return;
     }
     setDialogError(null);
     try {
-      await renameMutation.mutateAsync({ id: renameTarget.id, label: trimmed });
-      setRenameTarget(null);
+      await renameMutation.mutateAsync({ id: renameTarget.id, label: check.label });
+      if (mountedRef.current) {
+        setRenameTarget(null);
+      }
     } catch (err) {
-      setDialogError(err instanceof Error && err.message ? err.message : "Failed to rename passkey");
+      if (mountedRef.current) {
+        setDialogError(extractPasskeyError(err, "Failed to rename passkey"));
+      }
     }
   };
 
@@ -139,13 +163,27 @@ export default function Passkeys() {
   };
 
   const handleConfirmRemove = async () => {
-    if (!removeTarget) return;
+    const check = canConfirmPasskeyRemoval({
+      hasTarget: Boolean(removeTarget),
+      isPending: removeMutation.isPending,
+      passkeyCount: passkeys.length,
+    });
+    if (!check.ok || !removeTarget) {
+      if (!check.ok && check.error) {
+        setDialogError(check.error);
+      }
+      return;
+    }
     setDialogError(null);
     try {
       await removeMutation.mutateAsync(removeTarget.id);
-      setRemoveTarget(null);
+      if (mountedRef.current) {
+        setRemoveTarget(null);
+      }
     } catch (err) {
-      setDialogError(err instanceof Error && err.message ? err.message : "Failed to remove passkey");
+      if (mountedRef.current) {
+        setDialogError(extractPasskeyError(err, "Failed to remove passkey"));
+      }
     }
   };
 
@@ -319,7 +357,7 @@ export default function Passkeys() {
                 variant="contained"
                 color="error"
                 onClick={handleConfirmRemove}
-                disabled={removeMutation.isPending}
+                disabled={removeMutation.isPending || isLastPasskey}
               >
                 Remove
               </Button>

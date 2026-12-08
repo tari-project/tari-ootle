@@ -246,6 +246,14 @@ pub fn seal_and_encode_stealth_transfer(
 
     let (unsigned, sig_reqs) = partial.into_parts();
     let mut unsigned_v1 = unsigned.into_body();
+    if unsigned_v1.network != network.as_byte() {
+        return Err(OotleSdkError::Validation(format!(
+            "stealth partial transaction targets network byte 0x{:02x}, but seal was called with {} (0x{:02x})",
+            unsigned_v1.network,
+            internal_network,
+            network.as_byte(),
+        )));
+    }
     unsigned_v1.main_signer = tari_ootle_transaction::MainSigner::SealSigner;
 
     let plan = plan_seal(internal_network, &secrets, &sig_reqs)?;
@@ -713,5 +721,12 @@ mod tests {
         let tx = decode(&out);
         assert!(verify_all_signatures(&tx));
         assert!(tx.is_seal_signer_authorized());
+    }
+
+    #[test]
+    fn sealing_with_mismatched_network_returns_validation_error() {
+        let (partial, _, _, _) = stealth_seal_partial();
+        let err = seal_and_encode_stealth_transfer(Network::Esmeralda, partial, &stealth_keys()).unwrap_err();
+        assert_eq!(err.code(), "VALIDATION");
     }
 }

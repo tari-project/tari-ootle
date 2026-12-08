@@ -8,7 +8,7 @@ import Stack from "@mui/material/Stack";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import { alpha, useTheme } from "@mui/material/styles";
-import type { Amount, ScheduledBurnRate } from "@tari-project/ootle-ts-bindings";
+import type { ScheduledBurnRate } from "@tari-project/ootle-ts-bindings";
 import { useRef, type ReactNode } from "react";
 import {
   IoCashOutline,
@@ -22,13 +22,10 @@ import PageHeading from "../../Components/PageHeading";
 import { StyledPaper } from "../../Components/StyledComponents";
 import { useNetworkEconomics } from "../../api/hooks/useNetworkEconomics";
 import { bigintToDecimalString } from "../../utils/helpers";
+import { computeAchievedBps, normalizeBurnRateOutlook, toBigIntOrZero } from "./economicsHelpers";
 
 // 1 TARI = 1_000_000 microTARI.
 const TARI_DIVISIBILITY = 6;
-
-function toBigInt(amount: Amount): bigint {
-  return typeof amount === "bigint" ? amount : BigInt(amount);
-}
 
 function splitTari(amount: bigint): { whole: string; fraction: string } {
   try {
@@ -198,31 +195,28 @@ function BurnRateOutlook({
   retiredFrom,
 }: {
   currentEpoch: number;
-  scheduled: ScheduledBurnRate[];
-  retiredFrom: bigint | null;
+  scheduled?: ScheduledBurnRate[] | null;
+  retiredFrom?: bigint | null;
 }) {
-  if (scheduled.length === 0 && retiredFrom === null) {
+  const { items, retiredFromEpoch } = normalizeBurnRateOutlook(currentEpoch, scheduled, retiredFrom);
+  if (items.length === 0 && retiredFromEpoch === null) {
     return null;
   }
   return (
     <Stack spacing={0.5} sx={{ mt: 1.5 }}>
-      {scheduled.map((change) => {
-        const activation = Number(change.activation_epoch);
-        const remaining = activation - currentEpoch;
-        return (
-          <Typography key={activation} variant="body2" color="textSecondary">
-            Changes to{" "}
-            <Box component="span" sx={{ color: "text.primary", fontWeight: 600 }}>
-              {formatBps(change.rate_bps)}
-            </Box>{" "}
-            at epoch {activation}
-            {remaining > 0 ? ` (in ${remaining} ${remaining === 1 ? "epoch" : "epochs"})` : ""}
-          </Typography>
-        );
-      })}
-      {retiredFrom !== null && (
+      {items.map(({ activation, rateBps, remaining }) => (
+        <Typography key={activation} variant="body2" color="textSecondary">
+          Changes to{" "}
+          <Box component="span" sx={{ color: "text.primary", fontWeight: 600 }}>
+            {formatBps(rateBps)}
+          </Box>{" "}
+          at epoch {activation}
+          {remaining > 0 ? ` (in ${remaining} ${remaining === 1 ? "epoch" : "epochs"})` : ""}
+        </Typography>
+      ))}
+      {retiredFromEpoch !== null && (
         <Typography variant="body2" color="textSecondary">
-          Council retired: the release-scheduled rate governs from epoch {Number(retiredFrom)}
+          Council retired: the release-scheduled rate governs from epoch {retiredFromEpoch}
         </Typography>
       )}
     </Stack>
@@ -246,8 +240,8 @@ function Economics() {
 
 function EconomicsContent({ data }: { data: NonNullable<ReturnType<typeof useNetworkEconomics>["data"]> }) {
   const theme = useTheme();
-  const feeVolume = toBigInt(data.fee_volume);
-  const receiptBurn = toBigInt(data.receipt_exhaust_burned);
+  const feeVolume = toBigIntOrZero(data.fee_volume);
+  const receiptBurn = toBigIntOrZero(data.receipt_exhaust_burned);
   const txCount = Number(data.transaction_receipt_count);
 
   // Totals are cumulative, so the first response is the session baseline; a decrease means the
@@ -267,7 +261,7 @@ function EconomicsContent({ data }: { data: NonNullable<ReturnType<typeof useNet
 
   // Realized rate is computed from the same receipt source on both sides so it recovers the true rate `r`
   // independent of the header-sourced burn total.
-  const achievedBps = feeVolume > 0n ? Number((receiptBurn * 10000n) / feeVolume) : null;
+  const achievedBps = computeAchievedBps(receiptBurn, feeVolume);
 
   return (
     <>
@@ -288,7 +282,7 @@ function EconomicsContent({ data }: { data: NonNullable<ReturnType<typeof useNet
             component="div"
             sx={{ fontSize: { xs: "2.2rem", sm: "3rem" }, lineHeight: 1.25, mt: 0.5 }}
           >
-            <TariValue amount={toBigInt(data.total_supply)} />
+            <TariValue amount={toBigIntOrZero(data.total_supply)} />
           </Typography>
           <Typography variant="body2" color="textSecondary" sx={{ mt: 1 }}>
             Total claimed less exhaust burned
@@ -300,7 +294,7 @@ function EconomicsContent({ data }: { data: NonNullable<ReturnType<typeof useNet
         <StatTile
           icon={<IoWalletOutline />}
           label="Total claimed"
-          value={<TariValue amount={toBigInt(data.total_claimed)} />}
+          value={<TariValue amount={toBigIntOrZero(data.total_claimed)} />}
         />
       </Grid>
       <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
@@ -323,7 +317,7 @@ function EconomicsContent({ data }: { data: NonNullable<ReturnType<typeof useNet
         <StatTile
           icon={<IoShieldCheckmarkOutline />}
           label="Claimable by validators"
-          value={<TariValue amount={toBigInt(data.validator_claimable_fees)} />}
+          value={<TariValue amount={toBigIntOrZero(data.validator_claimable_fees)} />}
         />
       </Grid>
 

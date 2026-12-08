@@ -71,10 +71,7 @@ where TSock: Sink<TItem, Error = io::Error> + Stream<Item = io::Result<T>> + Unp
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if let Poll::Ready(r) = Pin::new(&mut self.inner).poll_close(cx) {
-            return Poll::Ready(r.map_err(Into::into));
-        }
-        check_for_early_close(&mut self.inner, cx)
+        Pin::new(&mut self.inner).poll_close(cx).map_err(Into::into)
     }
 }
 
@@ -114,5 +111,78 @@ impl<T> EarlyCloseError<T> {
             EarlyCloseError::UnexpectedMessage(msg) => Some(msg),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::SinkExt;
+
+    use super::*;
+
+    struct PendingCloseSock {
+        pending_close_polls: usize,
+        incoming: Option<io::Result<u8>>,
+        closed: bool,
+    }
+
+    impl Stream for PendingCloseSock {
+        type Item = io::Result<u8>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.incoming.take())
+        }
+    }
+
+    impl Sink<u8> for PendingCloseSock {
+        type Error = io::Error;
+
+        fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _item: u8) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            if self.pending_close_polls > 0 {
+                self.pending_close_polls -= 1;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.closed = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_close_completes_gracefully_after_peer_eof() {
+        let sock = PendingCloseSock {
+            pending_close_polls: 1,
+            incoming: None,
+            closed: false,
+        };
+        let mut early_close = EarlyClose::new(sock);
+
+        early_close.close().await.unwrap();
+        assert!(early_close.inner.closed);
+    }
+
+    #[tokio::test]
+    async fn poll_close_completes_when_unread_message_arrives_during_shutdown() {
+        let sock = PendingCloseSock {
+            pending_close_polls: 1,
+            incoming: Some(Ok(7)),
+            closed: false,
+        };
+        let mut early_close = EarlyClose::new(sock);
+
+        early_close.close().await.unwrap();
+        assert!(early_close.inner.closed);
     }
 }

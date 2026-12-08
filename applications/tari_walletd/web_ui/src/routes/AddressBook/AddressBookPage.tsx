@@ -26,35 +26,16 @@ import Grid from "@mui/material/Grid";
 import { DataGrid, GridColDef, GridRenderCellParams } from "@mui/x-data-grid";
 import type { AddressBookEntry } from "@tari-project/ootle-ts-bindings";
 import { validateOotleAddress } from "@tari-project/ootle-ts-bindings";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { MdAdd, MdDelete, MdEdit } from "react-icons/md";
+import {
+  buildAddressBookUpdatePayload,
+  extractAddressBookErrorMessage,
+  formatAddressBookSaveError,
+  type AddressBookFormState,
+} from "./addressBookHelpers";
 
-interface EntryFormState {
-  name: string;
-  address: string;
-  note: string;
-}
-
-const EMPTY_FORM: EntryFormState = { name: "", address: "", note: "" };
-
-function extractErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof Error) {
-    const cause = err.cause;
-    if (
-      typeof cause === "object" &&
-      cause !== null &&
-      "message" in cause &&
-      typeof cause.message === "string" &&
-      cause.message
-    ) {
-      return cause.message;
-    }
-    if (err.message) {
-      return err.message;
-    }
-  }
-  return fallback;
-}
+const EMPTY_FORM: AddressBookFormState = { name: "", address: "", note: "" };
 
 export default function AddressBookPage() {
   const { data, isLoading, isError, error } = useAddressBookList();
@@ -64,10 +45,20 @@ export default function AddressBookPage() {
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingEntry, setEditingEntry] = useState<AddressBookEntry | null>(null);
-  const [form, setForm] = useState<EntryFormState>(EMPTY_FORM);
+  const [form, setForm] = useState<AddressBookFormState>(EMPTY_FORM);
   const [formError, setFormError] = useState<string | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const saveInFlightRef = useRef(false);
+  const deleteInFlightRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const entries = data?.entries ?? [];
   const isSaving = addMutation.isPending || updateMutation.isPending;
@@ -98,7 +89,7 @@ export default function AddressBookPage() {
   };
 
   const handleSave = async () => {
-    if (isSaving) return;
+    if (isSaving || saveInFlightRef.current) return;
     if (!form.name.trim()) {
       setFormError("Name is required");
       return;
@@ -113,61 +104,64 @@ export default function AddressBookPage() {
     }
 
     setFormError(null);
+    if (editingEntry) {
+      const payload = buildAddressBookUpdatePayload(editingEntry, form);
+      if (payload === null) {
+        setDialogOpen(false);
+        return;
+      }
+      saveInFlightRef.current = true;
+      try {
+        await updateMutation.mutateAsync(payload);
+        if (mountedRef.current) {
+          setDialogOpen(false);
+        }
+      } catch (e: unknown) {
+        if (mountedRef.current) {
+          setFormError(formatAddressBookSaveError(e));
+        }
+      } finally {
+        saveInFlightRef.current = false;
+      }
+      return;
+    }
+
+    saveInFlightRef.current = true;
     try {
-      if (editingEntry) {
-        // Only send fields that actually changed. For `note` specifically,
-        // we must distinguish "unchanged" (send undefined, backend skips)
-        // from "cleared" (send empty string, backend overwrites to ""):
-        // the previous `form.note.trim() || undefined` collapsed both to
-        // undefined, so clearing a note silently did nothing. The same
-        // treatment applies to `new_name` and `address` for symmetry —
-        // trimmed comparisons prevent whitespace-only "changes" from
-        // triggering pointless UPDATEs.
-        const trimmedName = form.name.trim();
-        const trimmedAddress = form.address.trim();
-        const trimmedNote = form.note.trim();
-        const currentNote = editingEntry.note ?? "";
-        await updateMutation.mutateAsync({
-          name: editingEntry.name,
-          new_name: trimmedName !== editingEntry.name ? trimmedName : null,
-          address: trimmedAddress !== editingEntry.address ? trimmedAddress : null,
-          note: trimmedNote !== currentNote ? trimmedNote : null,
-        });
-      } else {
-        await addMutation.mutateAsync({
-          name: form.name.trim(),
-          address: form.address.trim(),
-          note: form.note.trim() || null,
-        });
+      await addMutation.mutateAsync({
+        name: form.name.trim(),
+        address: form.address.trim(),
+        note: form.note.trim() || null,
+      });
+      if (mountedRef.current) {
+        setDialogOpen(false);
       }
-      setDialogOpen(false);
     } catch (e: unknown) {
-      // The backend returns `WalletStorageError::DuplicateName { name }` for
-      // unique-constraint violations on the address book name column. The
-      // JSON-RPC layer serializes this as an error string containing
-      // "DuplicateName"; we match on that exact token rather than the
-      // sqlite-level "UNIQUE constraint failed" phrasing so the UI stays
-      // decoupled from the underlying driver error text.
-      const msg = extractErrorMessage(e, "Failed to save entry");
-      if (msg.includes("DuplicateName")) {
-        setFormError("An entry with this name already exists");
-      } else {
-        setFormError(msg);
+      if (mountedRef.current) {
+        setFormError(formatAddressBookSaveError(e));
       }
+    } finally {
+      saveInFlightRef.current = false;
     }
   };
 
   const handleDelete = async (name: string) => {
-    if (deleteMutation.isPending) return;
+    if (deleteMutation.isPending || deleteInFlightRef.current) return;
+    deleteInFlightRef.current = true;
     setDeleteError(null);
     try {
       await deleteMutation.mutateAsync({ name });
-      setDeleteConfirm(null);
+      if (mountedRef.current) {
+        setDeleteConfirm(null);
+      }
     } catch (e: unknown) {
-      setDeleteError(extractErrorMessage(e, "Failed to delete entry"));
+      if (mountedRef.current) {
+        setDeleteError(extractAddressBookErrorMessage(e, "Failed to delete entry"));
+      }
+    } finally {
+      deleteInFlightRef.current = false;
     }
   };
-
   const columns: GridColDef[] = [
     { field: "name", headerName: "Name", flex: 1, minWidth: 120 },
     { field: "address", headerName: "Address", flex: 2, minWidth: 200 },
@@ -211,7 +205,7 @@ export default function AddressBookPage() {
 
           {isError && (
             <Alert severity="error" sx={{ mb: 2 }}>
-              {extractErrorMessage(error, "Failed to load address book entries")}
+              {extractAddressBookErrorMessage(error, "Failed to load address book entries")}
             </Alert>
           )}
 

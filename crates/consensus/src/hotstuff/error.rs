@@ -337,6 +337,8 @@ pub enum ProposalValidationError {
 
     #[error("Foreign proposal for block {block_id} names the local shard group {shard_group} as its source")]
     ForeignProposalFromLocalShardGroup { block_id: BlockId, shard_group: ShardGroup },
+    #[error("Block {block_id} has {actual} commands, exceeding the maximum of {max}")]
+    TooManyCommands { block_id: BlockId, max: usize, actual: usize },
 
     #[error(
         "Foreign proposal for block {block_id} from {shard_group} carries block metadata that does not hash to the \

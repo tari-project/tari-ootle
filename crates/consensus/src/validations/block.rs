@@ -9,7 +9,7 @@ use tari_ootle_common_types::{
     Epoch,
     committee::{Committee, CommitteeInfo},
 };
-use tari_ootle_storage::consensus_models::{Block, BlockHeader};
+use tari_ootle_storage::consensus_models::{Block, BlockHeader, CommandsCommitProof};
 use tari_sidechain::FixedHash;
 
 use super::common::{
@@ -82,6 +82,13 @@ fn check_proposal<TConsensusSpec: ConsensusSpec>(
 /// is on hand to anchor the liveness state that decides it.
 pub(super) fn check_block(block: &Block) -> Result<(), ProposalValidationError> {
     check_height(block)?;
+    if block.commands().len() > CommandsCommitProof::MAX_COMMANDS {
+        return Err(ProposalValidationError::TooManyCommands {
+            block_id: *block.id(),
+            max: CommandsCommitProof::MAX_COMMANDS,
+            actual: block.commands().len(),
+        });
+    }
     for atom in block.all_foreign_proposals() {
         if atom.shard_group == block.shard_group() {
             return Err(ProposalValidationError::ForeignProposalFromLocalShardGroup {
@@ -193,6 +200,43 @@ mod tests {
                     block_id,
                     shard_group,
                 } if block_id == foreign_block_id && shard_group == local_sg
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn check_block_enforces_max_commands_matching_commit_proof_limit() {
+        use tari_consensus_types::Decision;
+        use tari_ootle_storage::consensus_models::LocalOnlyAtom;
+        use tari_ootle_transaction::TransactionId;
+
+        let local_sg = ShardGroup::new(0, 127);
+        let make_commands = |count: usize| {
+            let cmds = (0..count).map(|i| {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                Command::LocalOnly(LocalOnlyAtom {
+                    id: TransactionId::from_array(id),
+                    decision: Decision::Commit,
+                    transaction_fee: 0,
+                    leader_fee: None,
+                })
+            });
+            BlockCommands::init(cmds).unwrap()
+        };
+
+        let at_limit = block_in(local_sg, make_commands(CommandsCommitProof::MAX_COMMANDS));
+        assert!(check_block(&at_limit).is_ok());
+
+        let over_limit = block_in(local_sg, make_commands(CommandsCommitProof::MAX_COMMANDS + 1));
+        let err = check_block(&over_limit).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProposalValidationError::TooManyCommands { max, actual, .. }
+                    if max == CommandsCommitProof::MAX_COMMANDS
+                        && actual == CommandsCommitProof::MAX_COMMANDS + 1
             ),
             "{err:?}"
         );

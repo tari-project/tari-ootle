@@ -55,7 +55,7 @@ pub struct Cli {
     )]
     pub base_path: PathBuf,
     /// Network subdirectory under `--base-path` used by the wallet daemon
-    #[clap(long, env = "TARI_NETWORK", default_value_t)]
+    #[clap(long, env = "TARI_NETWORK", default_value_t = Network::MainNet)]
     pub network: Network,
     #[clap(subcommand)]
     pub command: Command,
@@ -269,5 +269,15 @@ mod tests {
         assert_eq!(token.as_str(), "tc_local_cookie_token_0123456789abcdef012345");
 
         let _unused = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_network_is_mainnet() {
+        use clap::CommandFactory;
+
+        let cmd = Cli::command();
+        let network_arg = cmd.get_arguments().find(|arg| arg.get_id() == "network").unwrap();
+        let defaults: Vec<_> = network_arg.get_default_values().iter().map(|v| v.to_str()).collect();
+        assert_eq!(defaults, vec![Some("mainnet")]);
     }
 }

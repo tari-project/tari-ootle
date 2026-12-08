@@ -77,7 +77,7 @@ mod _panic_handler {
             on_panic(error_msg, len as u32, line, column)
         }
 
-        loop {}
+        core::arch::wasm32::unreachable()
     }
 
     /// No-op for no_std WASM targets as the panic handler is registered via the attribute

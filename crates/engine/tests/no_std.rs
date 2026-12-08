@@ -65,4 +65,11 @@ fn it_panics() {
     );
 
     assert_reject_reason(reason, "Panic works in no_std!");
+
+    let wasm_points = test.last_execution_points().wasm;
+    assert!(
+        wasm_points < 1_000_000,
+        "no_std panic must trap immediately rather than spinning until metering exhaustion (consumed {wasm_points} \
+         points)"
+    );
 }

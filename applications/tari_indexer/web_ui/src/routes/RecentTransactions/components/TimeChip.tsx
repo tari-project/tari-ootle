@@ -23,15 +23,21 @@
 import { Chip, Stack, Tooltip } from "@mui/material";
 import { useTimeAgo } from "../../../hooks/useTimeAgo";
 import { formatTimestamp } from "../../../utils/helpers";
+import { buildTimeChipDisplay } from "./timeChipHelpers";
 
-function TimeChip({ timestamp }: { timestamp: string }) {
+function TimeChip({ timestamp }: { timestamp: string | null | undefined }) {
   const timeAgo = useTimeAgo(timestamp);
+  const display = buildTimeChipDisplay(timeAgo, formatTimestamp(timestamp));
+
+  if (!display) {
+    return null;
+  }
 
   return (
-    <Tooltip title={`Created at: ${formatTimestamp(timestamp)}` || ""} placement="top" arrow>
+    <Tooltip title={display.tooltip} placement="top" arrow>
       <Stack direction="row" spacing={1} alignItems="center">
         <Chip
-          label={timeAgo}
+          label={display.label}
           color="default"
           size="small"
           variant="filled"

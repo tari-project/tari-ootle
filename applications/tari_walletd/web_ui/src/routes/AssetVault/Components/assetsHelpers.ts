@@ -8,3 +8,18 @@ export function clampNftPage(page: number, totalCount: number, rowsPerPage: numb
   const maxPage = Math.ceil(totalCount / rowsPerPage) - 1;
   return Math.min(page, maxPage);
 }
+export function paginateNfts<T>(
+  items: readonly T[] | undefined,
+  page: number,
+  rowsPerPage: number,
+): { currentPage: number; totalCount: number; pageItems: T[] } {
+  const totalCount = items?.length ?? 0;
+  const currentPage = clampNftPage(page, totalCount, rowsPerPage);
+  const startIndex = currentPage * rowsPerPage;
+  const pageItems = items ? items.slice(startIndex, startIndex + rowsPerPage) : [];
+  return { currentPage, totalCount, pageItems };
+}
+
+export function shouldSyncNftPage(hasData: boolean, page: number, clampedPage: number): boolean {
+  return hasData && clampedPage !== page;
+}

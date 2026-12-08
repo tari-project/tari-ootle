@@ -31,7 +31,7 @@ import Tokens from "@routes/AssetVault/Tokens/Tokens";
 import { Account } from "@tari-project/ootle-ts-bindings";
 import { handleChangePage, handleChangeRowsPerPage, substateIdToString } from "@utils/helpers";
 import React, { useEffect, useState } from "react";
-import { clampNftPage } from "./assetsHelpers";
+import { paginateNfts, shouldSyncNftPage } from "./assetsHelpers";
 
 interface TabPanelProps {
   children?: React.ReactNode;
@@ -86,21 +86,19 @@ function Assets({ account }: { account: Account }) {
     refetch: refetchNfts,
   } = useNFTsList(accountAddress, 0, 1000);
 
-  const totalCount = allNfts?.nfts?.length || 0;
+  const hasNftsData = allNfts !== undefined;
+  const { currentPage, totalCount, pageItems } = paginateNfts(allNfts?.nfts, nftPage, nftRowsPerPage);
 
-  // Auto-adjust page if current page is out of bounds due to NFT transfers
+  // Sync page state once loaded data shrinks the valid page range
   useEffect(() => {
-    const clampedPage = clampNftPage(nftPage, totalCount, nftRowsPerPage);
-    if (clampedPage !== nftPage) {
-      setNftPage(clampedPage);
+    if (shouldSyncNftPage(hasNftsData, nftPage, currentPage)) {
+      setNftPage(currentPage);
     }
-  }, [totalCount, nftPage, nftRowsPerPage]);
+  }, [hasNftsData, nftPage, currentPage]);
 
-  const startIndex = nftPage * nftRowsPerPage;
-  const endIndex = startIndex + nftRowsPerPage;
   const nftsListData = {
     ...allNfts,
-    nfts: allNfts?.nfts?.slice(startIndex, endIndex) || [],
+    nfts: pageItems,
   };
 
   const handleChange = (_event: React.SyntheticEvent, newValue: number) => {
@@ -125,7 +123,7 @@ function Assets({ account }: { account: Account }) {
           nftsListError={nftsListError as ApiError | null}
           nftsListData={nftsListData}
           totalCount={totalCount}
-          page={nftPage}
+          page={currentPage}
           rowsPerPage={nftRowsPerPage}
           onPageChange={(event, newPage) => handleChangePage(event, newPage, setNftPage)}
           onRowsPerPageChange={(event) => handleChangeRowsPerPage(event, setNftRowsPerPage, setNftPage)}

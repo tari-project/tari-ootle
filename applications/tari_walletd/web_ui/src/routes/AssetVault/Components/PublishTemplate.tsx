@@ -48,6 +48,7 @@ import {
 import { base64FromArrayBuffer, parseFeeInput } from "@utils/helpers";
 import { DragEvent, FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { Form } from "react-router-dom";
+import { isCborMetadataFile, isJsonMetadataFile, isWasmFile } from "./publishTemplateHelpers";
 
 const MAX_WASM_SIZE = 3 * 1024 * 1024; // 3 MiB
 
@@ -170,7 +171,7 @@ function PublishTemplateDialog(props: DialogProps) {
   const processFile = useCallback((file: File) => {
     setFileError(null);
 
-    if (!file.name.endsWith(".wasm")) {
+    if (!isWasmFile(file.name)) {
       setFileError("Only .wasm files are accepted");
       return;
     }
@@ -232,6 +233,10 @@ function PublishTemplateDialog(props: DialogProps) {
     setIsDragging(false);
     dragCounterRef.current = 0;
 
+    if (disabled || isEstimating) {
+      return;
+    }
+
     const files = e.dataTransfer.files;
     if (files.length > 0) {
       processFile(files[0]);
@@ -262,15 +267,15 @@ function PublishTemplateDialog(props: DialogProps) {
     const files = e.target.files;
     if (files && files.length > 0) {
       const file = files[0];
-      const nameLower = file.name.toLowerCase();
-      if (!nameLower.endsWith(".json") && !nameLower.endsWith(".cbor")) {
+      const isJson = isJsonMetadataFile(file.name);
+      if (!isJson && !isCborMetadataFile(file.name)) {
         setFileError("Metadata must be a .json or .cbor file");
         return;
       }
       const reader = new FileReader();
       reader.onload = () => {
         const result = reader.result as ArrayBuffer;
-        if (nameLower.endsWith(".json")) {
+        if (isJson) {
           try {
             JSON.parse(new TextDecoder().decode(result));
           } catch {
@@ -296,7 +301,7 @@ function PublishTemplateDialog(props: DialogProps) {
 
   const buildMetadataPayload = () => {
     if (!formState.metadata) return null;
-    if (formState.metadataFileName?.endsWith(".cbor")) {
+    if (isCborMetadataFile(formState.metadataFileName)) {
       return { type: "RawCbor" as const, data: base64FromArrayBuffer(formState.metadata) };
     }
     // JSON file: parse and send as Literal
@@ -317,7 +322,10 @@ function PublishTemplateDialog(props: DialogProps) {
         dry_run: true,
         metadata: buildMetadataPayload(),
       });
-      const fee = resp.dry_run_fee!;
+      if (resp.dry_run_fee === null) {
+        throw new Error("Fee estimation did not return a fee");
+      }
+      const fee = resp.dry_run_fee;
       setEstimatedFee(fee);
       setFormState((prev) => ({ ...prev, maxFee: String(fee) }));
     } catch (e: unknown) {

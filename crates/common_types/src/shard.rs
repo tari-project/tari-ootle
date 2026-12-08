@@ -6,6 +6,7 @@ use std::{fmt::Display, ops::RangeInclusive};
 use borsh::BorshSerialize;
 use minicbor::{CborLen, Decode, Encode};
 use serde::{Deserialize, Serialize};
+use tari_engine_types::SubstateVersion;
 
 use crate::{NumPreshards, ShardGroup, SubstateAddress, uint::U256};
 
@@ -93,7 +94,7 @@ impl Shard {
         let end = if shard == num_shards {
             SubstateAddress::max()
         } else {
-            SubstateAddress::from_u256_zero_version(start + shard_size - U256::ONE)
+            SubstateAddress::from_u256(start + shard_size - U256::ONE, SubstateVersion::new(u64::MAX))
         };
         RangeInclusive::new(SubstateAddress::from_u256_zero_version(start), end)
     }
@@ -198,5 +199,19 @@ mod test {
 
         // Check that we didnt break early
         assert_eq!(i, 7);
+    }
+
+    #[test]
+    fn to_substate_address_range_includes_nonzero_versions_at_upper_boundary() {
+        let last_key = U256::MAX >> 1;
+        let shard1_range = Shard::from(1).to_substate_address_range(NumPreshards::P2);
+        let shard2_range = Shard::from(2).to_substate_address_range(NumPreshards::P2);
+
+        for version in [0u64, 1, u64::MAX] {
+            let addr = SubstateAddress::from_u256(last_key, SubstateVersion::new(version));
+            assert_eq!(addr.to_shard(NumPreshards::P2), Shard::from(1));
+            assert!(shard1_range.contains(&addr), "version {version} missing from shard 1");
+            assert!(!shard2_range.contains(&addr), "version {version} leaked into shard 2");
+        }
     }
 }

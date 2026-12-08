@@ -3345,16 +3345,16 @@ where
                             Ok(InvokeResult::encode(&amount)?)
                         },
                         BucketGetAmountArg::Everything => {
+                            // Revealed + locked is bounded by Amount::MAX; the commitment count is only added to
+                            // make a bucket holding commitments non-zero, so it saturates at Amount::MAX.
                             let amount = bucket
                                 .unlocked_amount()
                                 .checked_add(bucket.locked_amount())
-                                .and_then(|a| {
-                                    a.checked_add(Amount::from_usize(bucket.number_of_confidential_commitments()))
-                                })
                                 .ok_or_else(|| RuntimeError::InvariantError {
                                     function: "BucketAction::GetAmount",
                                     details: "Total amount overflowed".to_string(),
-                                })?;
+                                })?
+                                .saturating_add(Amount::from_usize(bucket.number_of_confidential_commitments()));
                             Ok(InvokeResult::encode(&amount)?)
                         },
                     }

@@ -1,13 +1,15 @@
 //   Copyright 2024 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
+use std::collections::HashSet;
+
 use ootle_byte_type::ToByteType;
 use tari_crypto::{ristretto::RistrettoSecretKey, tari_utilities::ByteArray};
 use tari_engine_types::crypto::commit_u64_amount;
 use tari_template_lib_types::{
     Amount,
-    confidential::{ConfidentialOutputStatement, ConfidentialWithdrawProof},
-    crypto::RistrettoPublicKeyBytes,
+    confidential::{ConfidentialOutputStatement, ConfidentialWithdrawProof, MAX_CONFIDENTIAL_INPUTS},
+    crypto::{PedersenCommitmentBytes, RistrettoPublicKeyBytes},
     stealth::UnspentOutput,
 };
 
@@ -29,6 +31,16 @@ pub fn create_withdraw_proof(
     change_statement: Option<&OutputWitness>,
     change_revealed_amount: Amount,
 ) -> Result<ConfidentialWithdrawProof, WalletCryptoError> {
+    if inputs.len() > MAX_CONFIDENTIAL_INPUTS {
+        return Err(WalletCryptoError::InvalidArgument {
+            name: "inputs",
+            details: format!(
+                "Number of inputs ({}) exceeds maximum allowed ({MAX_CONFIDENTIAL_INPUTS})",
+                inputs.len()
+            ),
+        });
+    }
+
     check_withdraw_balance(
         inputs,
         input_revealed_amount,
@@ -38,19 +50,40 @@ pub fn create_withdraw_proof(
         change_revealed_amount,
     )?;
 
+    if inputs.is_empty() &&
+        output_statement.is_none() &&
+        change_statement.is_none() &&
+        input_revealed_amount.is_zero()
+    {
+        return Err(WalletCryptoError::InvalidArgument {
+            name: "amounts",
+            details: "withdraw must spend confidential inputs, create confidential outputs, or move a positive \
+                      revealed amount"
+                .to_string(),
+        });
+    }
+
+    let mut seen = HashSet::with_capacity(inputs.len());
+    let (input_commitments, agg_input_mask) = inputs.iter().try_fold(
+        (Vec::with_capacity(inputs.len()), RistrettoSecretKey::default()),
+        |(mut commitments, agg_input), input| {
+            let commitment: PedersenCommitmentBytes = commit_u64_amount(&input.mask, input.value).to_byte_type();
+            if !seen.insert(commitment) {
+                return Err(WalletCryptoError::InvalidArgument {
+                    name: "inputs",
+                    details: format!("Input commitment {commitment} appears more than once"),
+                });
+            }
+            commitments.push(commitment);
+            Ok::<_, WalletCryptoError>((commitments, agg_input + &input.mask))
+        },
+    )?;
+
     let output_proof = create_output_statement(
         output_statement,
         output_revealed_amount,
         change_statement,
         change_revealed_amount,
-    )?;
-    let (input_commitments, agg_input_mask) = inputs.iter().try_fold(
-        (Vec::with_capacity(inputs.len()), RistrettoSecretKey::default()),
-        |(mut commitments, agg_input), input| {
-            let commitment = commit_u64_amount(&input.mask, input.value);
-            commitments.push(commitment.to_byte_type());
-            Ok::<_, WalletCryptoError>((commitments, agg_input + &input.mask))
-        },
     )?;
 
     let output_revealed_amount = output_proof.output_revealed_amount + output_proof.change_revealed_amount;

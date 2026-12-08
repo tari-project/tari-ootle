@@ -60,35 +60,71 @@ impl AllowedHosts {
             return true;
         }
         let host = host.to_ascii_lowercase();
-        host == "localhost" || host.ends_with(".localhost") || self.names.contains(&host)
+        let is_localhost_subdomain = host
+            .strip_suffix(".localhost")
+            .is_some_and(|sub| sub.split('.').all(|label| !label.is_empty()));
+        host == "localhost" || is_localhost_subdomain || self.names.contains(&host)
     }
 }
 
 /// Refuses a request that names a host [`AllowedHosts`] does not permit. The host comes from the
 /// request URI's authority (HTTP/2, absolute-form) or else the `Host` header. A request carrying
 /// neither is served: every browser request carries one.
-pub async fn check_host(State(allowed): State<AllowedHosts>, request: Request, next: Next) -> Response {
-    let authority = match request.uri().authority() {
-        Some(authority) => Some(Ok(authority.clone())),
-        None => request
-            .headers()
-            .get(HOST)
-            .map(|value| Authority::try_from(value.as_bytes())),
+fn parse_host_authority(raw: &[u8]) -> Option<Authority> {
+    let authority = Authority::try_from(raw).ok()?;
+    if authority.as_str().contains('@') {
+        return None;
+    }
+    Some(authority)
+}
+
+fn validate_request_host<B>(allowed: &AllowedHosts, request: &axum::http::Request<B>) -> Result<(), Option<String>> {
+    let uri_authority = match request.uri().authority() {
+        Some(authority) => {
+            if authority.as_str().contains('@') {
+                return Err(None);
+            }
+            if !allowed.permits(authority.host()) {
+                return Err(Some(authority.host().to_string()));
+            }
+            Some(authority)
+        },
+        None => None,
     };
-    match authority {
-        None => next.run(request).await,
-        Some(Ok(authority)) if allowed.permits(authority.host()) => next.run(request).await,
-        Some(Ok(authority)) => {
+
+    let mut host_headers = request.headers().get_all(HOST).iter();
+    if let Some(first) = host_headers.next() {
+        if host_headers.next().is_some() {
+            return Err(None);
+        }
+        let Some(host_authority) = parse_host_authority(first.as_bytes()) else {
+            return Err(None);
+        };
+        if !allowed.permits(host_authority.host()) {
+            return Err(Some(host_authority.host().to_string()));
+        }
+        if uri_authority.is_some_and(|u| !u.host().eq_ignore_ascii_case(host_authority.host())) {
+            return Err(Some(host_authority.host().to_string()));
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn check_host(State(allowed): State<AllowedHosts>, request: Request, next: Next) -> Response {
+    match validate_request_host(&allowed, &request) {
+        Ok(()) => next.run(request).await,
+        Err(Some(host)) => {
             warn!(
                 target: LOG_TARGET,
                 "🚫 Refused a request addressed to '{}'. Add the name to {} if this service is meant to be reached \
                  by it.",
-                authority.host(),
+                host,
                 allowed.setting
             );
             misdirected()
         },
-        Some(Err(_)) => misdirected(),
+        Err(None) => misdirected(),
     }
 }
 
@@ -147,5 +183,48 @@ mod tests {
     #[test]
     fn a_wildcard_permits_every_name() {
         assert!(allowed(&["*"]).permits("wallet.example.com"));
+    }
+
+    #[test]
+    fn empty_localhost_labels_are_refused() {
+        let allowed = allowed(&[]);
+        assert!(!allowed.permits(".localhost"));
+        assert!(!allowed.permits("..localhost"));
+        assert!(!allowed.permits("wallet..localhost"));
+        assert!(allowed.permits("sub.wallet.localhost"));
+    }
+
+    #[test]
+    fn request_host_validation_rejects_userinfo_duplicates_and_mismatches() {
+        let allowed = allowed(&[]);
+
+        let userinfo_req = axum::http::Request::builder()
+            .uri("/json_rpc")
+            .header(HOST, "evil.com@localhost")
+            .body(())
+            .unwrap();
+        assert!(validate_request_host(&allowed, &userinfo_req).is_err());
+
+        let mismatch_req = axum::http::Request::builder()
+            .uri("http://localhost:18000/json_rpc")
+            .header(HOST, "evil.com")
+            .body(())
+            .unwrap();
+        assert!(validate_request_host(&allowed, &mismatch_req).is_err());
+
+        let duplicate_req = axum::http::Request::builder()
+            .uri("/json_rpc")
+            .header(HOST, "localhost")
+            .header(HOST, "evil.com")
+            .body(())
+            .unwrap();
+        assert!(validate_request_host(&allowed, &duplicate_req).is_err());
+
+        let matching_req = axum::http::Request::builder()
+            .uri("http://localhost:18000/json_rpc")
+            .header(HOST, "localhost:18000")
+            .body(())
+            .unwrap();
+        assert!(validate_request_host(&allowed, &matching_req).is_ok());
     }
 }

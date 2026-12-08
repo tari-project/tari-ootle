@@ -237,7 +237,7 @@ impl ValidatorNodeClient {
 }
 
 fn jsonrpc_result(mut val: json::Value) -> Result<json::Value, ValidatorNodeClientError> {
-    if let Some(err) = val.get("error") {
+    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
         let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
         let message = err.get("message").and_then(|m| m.as_str()).unwrap_or("Unknown error");
         return Err(ValidatorNodeClientError::RequestFailedWithStatus {
@@ -394,5 +394,30 @@ mod tests {
         });
         let err = jsonrpc_result(payload).unwrap_err();
         assert!(matches!(err, ValidatorNodeClientError::InvalidResponse { .. }));
+    }
+
+    #[test]
+    fn jsonrpc_result_ignores_null_error_field() {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "size": 42 },
+            "error": null
+        });
+        let result = jsonrpc_result(payload).unwrap();
+        assert_eq!(result, json!({ "size": 42 }));
+    }
+
+    #[tokio::test]
+    async fn jsonrpc_success_with_null_error_deserializes_result() {
+        let url = serve_once(
+            "200 OK",
+            "application/json",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"size":42},"error":null}"#,
+        )
+        .await;
+        let mut client = ValidatorNodeClient::connect(url).unwrap();
+        let stats = client.get_mempool_stats().await.unwrap();
+        assert_eq!(stats.size, 42);
     }
 }

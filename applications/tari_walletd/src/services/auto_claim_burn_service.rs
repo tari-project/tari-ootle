@@ -129,9 +129,7 @@ impl AutoClaimBurnService {
             self.burn_proof_dir.display()
         );
 
-        if let Err(e) = tokio::fs::create_dir_all(&self.burn_proof_dir).await {
-            warn!(target: LOG_TARGET, "Failed to create burn proof directory: {}", e);
-        }
+        self.prepare_burn_proof_dir().await;
 
         // Start the watcher BEFORE scanning so files that arrive during the scan are not missed.
         let (event_tx, mut event_rx) = mpsc::channel::<notify::Result<notify::Event>>(100);
@@ -228,6 +226,27 @@ impl AutoClaimBurnService {
                 "Startup scan queued {} unclaimed burn proof(s)",
                 self.pending_claims.len()
             );
+        }
+    }
+
+    async fn prepare_burn_proof_dir(&mut self) {
+        if let Err(e) = tokio::fs::create_dir_all(&self.burn_proof_dir).await {
+            warn!(target: LOG_TARGET, "Failed to create burn proof directory: {}", e);
+        }
+        // Event paths from notify are absolute and, on macOS, symlink-resolved; the filter in
+        // on_fs_event compares against this canonical form.
+        match tokio::fs::canonicalize(&self.burn_proof_dir).await {
+            Ok(canonical) => {
+                self.burn_proof_dir = canonical;
+            },
+            Err(e) => {
+                warn!(
+                    target: LOG_TARGET,
+                    "Failed to canonicalize burn proof directory {}: {}",
+                    self.burn_proof_dir.display(),
+                    e
+                );
+            },
         }
     }
 
@@ -1014,5 +1033,44 @@ mod tests {
             None
         );
         assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_fs_event_matches_canonicalized_event_paths_after_preparing_non_canonical_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proofs_dir = tmp.path().join("proofs");
+        let claimed_dir = proofs_dir.join("claimed");
+        std::fs::create_dir_all(&claimed_dir).unwrap();
+
+        let non_canonical_dir = proofs_dir.join(".").join("..").join("proofs");
+        let canonical_dir = std::fs::canonicalize(&proofs_dir).unwrap();
+        let proof_path = canonical_dir.join("burn.json");
+        let claimed_path = canonical_dir.join("claimed").join("other.json");
+
+        assert_ne!(proof_path.parent(), Some(non_canonical_dir.as_path()));
+
+        let indexer = FakeIndexer::spawn().await;
+        let daemon = TestDaemon::start_with_indexer(&indexer, IndexerTrust::Trust).await;
+        let context = &daemon.context;
+        let mut service = AutoClaimBurnService::new(
+            context.wallet_sdk().clone(),
+            context.transaction_service().clone(),
+            non_canonical_dir,
+            u64::MAX,
+            context.notifier(),
+            context.shutdown_signal().clone(),
+        );
+        service.prepare_burn_proof_dir().await;
+
+        service
+            .on_fs_event(Ok(notify::Event {
+                kind: EventKind::Create(notify::event::CreateKind::File),
+                paths: vec![proof_path, claimed_path],
+                attrs: Default::default(),
+            }))
+            .await;
+
+        assert!(service.pending_claims.contains_key("burn.json"));
+        assert!(!service.pending_claims.contains_key("other.json"));
     }
 }

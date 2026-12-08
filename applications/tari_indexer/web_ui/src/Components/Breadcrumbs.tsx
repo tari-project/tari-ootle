@@ -24,6 +24,7 @@ import { Breadcrumbs, Link } from "@mui/material";
 import React from "react";
 import { Link as RouterLink } from "react-router-dom";
 import useBreadcrumbs from "use-react-router-breadcrumbs";
+import { resolveBreadcrumbDisplayLabel, resolveBreadcrumbPath } from "./breadcrumbsHelpers";
 
 interface BreadcrumbsItem {
   label: string;
@@ -38,22 +39,13 @@ interface BreadcrumbsProps {
 const BreadcrumbsComponent: React.FC<BreadcrumbsProps> = ({ items }) => {
   const breadcrumbs = useBreadcrumbs(items);
 
-  const links = breadcrumbs.map(({ match, breadcrumb }: any) => {
-    const breadcrumbLabel = breadcrumb?.props?.children;
-    const { label, path, dynamic } = match.route ?? {};
-    const displayLabel = dynamic
-      ? typeof breadcrumbLabel === "string"
-        ? breadcrumbLabel.toLowerCase()
-        : (breadcrumbLabel ?? label ?? match.pathname)
-      : (label ?? breadcrumbLabel ?? match.pathname);
+  const links = breadcrumbs.map(({ match, breadcrumb }: any, index: number) => {
+    const breadcrumbChildren = breadcrumb?.props?.children;
+    const breadcrumbText = typeof breadcrumbChildren === "string" ? breadcrumbChildren : null;
+    const displayLabel = resolveBreadcrumbDisplayLabel(match, breadcrumbText);
+    const to = resolveBreadcrumbPath(match);
     return (
-      <Link
-        key={match.pathname}
-        component={RouterLink}
-        to={match.pathname || path || "/"}
-        underline="none"
-        color="inherit"
-      >
+      <Link key={`${to}-${index}`} component={RouterLink} to={to} underline="none" color="inherit">
         {displayLabel}
       </Link>
     );

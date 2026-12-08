@@ -3,8 +3,8 @@
 
 use std::collections::HashSet;
 
-use ootle_byte_type::ToByteType;
-use tari_crypto::ristretto::RistrettoSecretKey;
+use ootle_byte_type::{ConvertFromByteType, ToByteType};
+use tari_crypto::ristretto::{RistrettoPublicKey, RistrettoSecretKey};
 /// The canonical digest for a
 /// [`BuiltinPredicate::HashLock`](tari_template_lib_types::stealth::BuiltinPredicate::HashLock)
 /// preimage, re-exported so a wallet can build a hashlock condition without depending on `tari_engine_types`.
@@ -144,32 +144,36 @@ where
     Outputs: IntoIterator<Item = &'a StealthOutputWitness> + Clone,
     Outputs::IntoIter: ExactSizeIterator,
 {
-    if let Some(revealed) = revealed_output &&
-        !revealed.amount.is_positive()
-    {
-        return Err(WalletCryptoError::InvalidArgument {
-            name: "revealed_output",
-            details: format!("Revealed output amount must be positive: {}", revealed.amount),
-        });
+    if let Some(revealed) = revealed_output {
+        if !revealed.amount.is_positive() {
+            return Err(WalletCryptoError::InvalidArgument {
+                name: "revealed_output",
+                details: format!("Revealed output amount must be positive: {}", revealed.amount),
+            });
+        }
+        if RistrettoPublicKey::convert_from_byte_type(&revealed.receiver).is_err() {
+            return Err(WalletCryptoError::InvalidArgument {
+                name: "revealed_output",
+                details: "Revealed output receiver is not a canonical Ristretto public key".to_string(),
+            });
+        }
     }
 
     let inputs = inputs.into_iter().collect::<Vec<_>>();
     let num_inputs = inputs.len();
-
-    let outputs_statement = create_outputs_statement(output_statements.clone(), revealed_output)?;
     let output_witnesses = output_statements.into_iter().collect::<Vec<_>>();
     let num_outputs = output_witnesses.len();
 
     let mut inputs_to_spend = Vec::with_capacity(num_inputs);
     let mut agg_input_mask = RistrettoSecretKey::default();
-    let mut seen = HashSet::with_capacity(num_inputs);
+    let mut seen_inputs = HashSet::with_capacity(num_inputs);
     for input in &inputs {
         let commitment = input.mask_and_value.to_commitment().to_byte_type();
         // The excess and the aggregate mask both fold the inputs positionally, so a UTXO listed twice would be
         // spent twice over. Rejecting it here rather than dropping it keeps the caller's mistake legible: the
         // balance proof signs the mask difference alone, so a statement whose inputs were silently deduplicated
         // would fail at the validator as an unbalanced proof.
-        if !seen.insert(commitment) {
+        if !seen_inputs.insert(commitment) {
             return Err(WalletCryptoError::InvalidArgument {
                 name: "inputs",
                 details: format!("Input commitment {commitment} appears more than once"),
@@ -182,10 +186,35 @@ where
         agg_input_mask = agg_input_mask + &input.mask_and_value.mask;
     }
 
-    let agg_output_mask = output_witnesses
-        .iter()
-        .map(|stmt| &stmt.witness.mask)
-        .fold(RistrettoSecretKey::default(), |agg, mask| agg + mask);
+    let mut agg_output_mask = RistrettoSecretKey::default();
+    let mut seen_outputs = HashSet::with_capacity(num_outputs);
+    for stmt in &output_witnesses {
+        let commitment = stmt.witness.to_commitment().to_byte_type();
+        if seen_inputs.contains(&commitment) {
+            return Err(WalletCryptoError::InvalidArgument {
+                name: "outputs",
+                details: format!("Output commitment {commitment} collides with an input commitment"),
+            });
+        }
+        if !seen_outputs.insert(commitment) {
+            return Err(WalletCryptoError::InvalidArgument {
+                name: "outputs",
+                details: format!("Output commitment {commitment} appears more than once"),
+            });
+        }
+        agg_output_mask = agg_output_mask + &stmt.witness.mask;
+    }
+
+    let requires_balance_proof = num_inputs > 0 || num_outputs > 0;
+    if requires_balance_proof && agg_input_mask == agg_output_mask {
+        return Err(WalletCryptoError::InvalidArgument {
+            name: "inputs",
+            details: "Aggregate input and output masks must differ when shielded inputs or outputs are present"
+                .to_string(),
+        });
+    }
+
+    let outputs_statement = create_outputs_statement(output_witnesses.iter().copied(), revealed_output)?;
 
     let inputs_statement = StealthInputsStatement {
         inputs: inputs_to_spend,
@@ -195,7 +224,6 @@ where
     // The claims are bound by the balance proof, so they must exist before it is signed.
     let covenant_claims = generate_covenant_claims(&inputs, &output_witnesses)?;
 
-    let requires_balance_proof = num_inputs > 0 || num_outputs > 0;
     let balance_proof = requires_balance_proof.then(|| {
         generate_stealth_balance_proof_signature(
             &agg_input_mask,
@@ -471,5 +499,101 @@ mod tests {
         validate_stealth_outputs_statement(&proof, None).unwrap_err();
         proof.outputs[0].output.minimum_value_promise = 1000;
         validate_stealth_outputs_statement(&proof, None).unwrap_err();
+    }
+
+    fn output_witness(amount: u64, mask: RistrettoSecretKey) -> StealthOutputWitness {
+        let owner_pk = RistrettoPublicKey::from_secret_key(&mask).to_byte_type();
+        StealthOutputWitness {
+            witness: OutputWitness {
+                amount,
+                minimum_value_promise: 0,
+                mask,
+                sender_public_nonce: Default::default(),
+                encrypted_data: EncryptedData::try_from(vec![0; EncryptedData::min_size()]).unwrap(),
+                resource_view_key: None,
+            },
+            auth: SpendAuthorization::Key(owner_pk),
+            tag: UtxoTag::new(0),
+        }
+    }
+
+    #[test]
+    fn it_refuses_duplicate_output_commitments() {
+        let out = output_witness(100, RistrettoSecretKey::random(&mut rand::rng()));
+        let err = create_transfer_statement(
+            std::iter::empty::<StealthInputWitness>(),
+            Amount::from(200u64),
+            [&out, &out],
+            None,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(err, WalletCryptoError::InvalidArgument { name: "outputs", .. }),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn it_refuses_output_colliding_with_input_commitment() {
+        let mask = RistrettoSecretKey::random(&mut rand::rng());
+        let input = StealthInputWitness::new(MaskAndValue {
+            mask: mask.clone(),
+            value: 100,
+        });
+        let out = output_witness(100, mask);
+        let err = create_transfer_statement([input], Amount::zero(), [&out], None).unwrap_err();
+
+        assert!(
+            matches!(err, WalletCryptoError::InvalidArgument { name: "outputs", .. }),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn it_refuses_zero_mask_excess_when_balance_proof_is_required() {
+        let mask = RistrettoSecretKey::random(&mut rand::rng());
+        let input = StealthInputWitness::new(MaskAndValue {
+            mask: mask.clone(),
+            value: 150,
+        });
+        let out = output_witness(100, mask);
+        let err = create_transfer_statement(
+            [input],
+            Amount::zero(),
+            [&out],
+            Some(RevealedOutput::new(
+                Amount::from(50u64),
+                RistrettoPublicKeyBytes::default(),
+            )),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(err, WalletCryptoError::InvalidArgument { name: "inputs", .. }),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn it_refuses_non_canonical_revealed_output_receiver() {
+        let err = create_transfer_statement(
+            std::iter::empty::<StealthInputWitness>(),
+            Amount::from(100u64),
+            &[] as &[StealthOutputWitness],
+            Some(RevealedOutput::new(
+                Amount::from(100u64),
+                RistrettoPublicKeyBytes::from_array([0xffu8; 32]),
+            )),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(err, WalletCryptoError::InvalidArgument {
+                name: "revealed_output",
+                ..
+            }),
+            "unexpected error: {err}"
+        );
     }
 }

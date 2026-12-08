@@ -204,6 +204,7 @@ async fn main() -> Result<()> {
             csv_output,
             view_key,
         } => {
+            validate_decrypt_range(min_value, max_value)?;
             let config = read_json_file::<Config, _>(cli.config)?;
             let mut sim = TrafficSim::new(config);
             sim.decrypt_utxos(
@@ -252,4 +253,55 @@ fn read_json_file<T: serde::de::DeserializeOwned, P: AsRef<Path>>(path: P) -> Re
 
 fn parse_secret_view_key(s: &str) -> Result<RistrettoSecretKey, String> {
     RistrettoSecretKey::from_hex(s).map_err(|e| format!("Invalid secret view key: {e}"))
+}
+fn validate_decrypt_range(min_value: u64, max_value: u64) -> Result<()> {
+    if min_value > max_value {
+        return Err(anyhow::anyhow!(
+            "min-value ({min_value}) must be less than or equal to max-value ({max_value})"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_decrypt_range_rejects_inverted_bounds() {
+        let err = validate_decrypt_range(500_000_000, 300_000_000).unwrap_err();
+        assert!(err.to_string().contains("min-value"), "{err}");
+        assert!(err.to_string().contains("max-value"), "{err}");
+    }
+
+    #[test]
+    fn validate_decrypt_range_accepts_equal_and_ascending_bounds() {
+        assert!(validate_decrypt_range(100, 100).is_ok());
+        assert!(validate_decrypt_range(0, 300_000_000).is_ok());
+    }
+
+    #[test]
+    fn cli_decrypt_utxos_large_min_below_default_max_is_rejected() {
+        let resource = ResourceAddress::new([1u8; 32].into()).to_string();
+        let utxo_id = "00".repeat(32);
+        let cli = Cli::try_parse_from([
+            "traffic-sim",
+            "decrypt-utxos",
+            "-r",
+            &resource,
+            "--id",
+            &utxo_id,
+            "--min-value",
+            "500000000",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::DecryptUtxos {
+                min_value, max_value, ..
+            } => {
+                assert!(validate_decrypt_range(min_value, max_value).is_err());
+            },
+            _ => panic!("expected DecryptUtxos command"),
+        }
+    }
 }

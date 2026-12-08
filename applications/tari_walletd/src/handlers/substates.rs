@@ -15,7 +15,10 @@ use tari_ootle_walletd_client::{
     },
 };
 
-use crate::handlers::{HandlerContext, helpers::not_found};
+use crate::handlers::{
+    HandlerContext,
+    helpers::{invalid_params, not_found},
+};
 
 pub async fn handle_get(
     context: &HandlerContext,
@@ -56,6 +59,22 @@ pub async fn handle_list(
 ) -> Result<SubstatesListResponse, anyhow::Error> {
     let sdk = context.wallet_sdk().clone();
     context.authorize(token, &[Permission::Substates(ReadOnly::Read)])?;
+    if let Some(limit) = req.limit &&
+        i64::try_from(limit).is_err()
+    {
+        return Err(invalid_params(
+            "limit",
+            Some(format!("limit must be at most {}", i64::MAX)),
+        ));
+    }
+    if let Some(offset) = req.offset &&
+        i64::try_from(offset).is_err()
+    {
+        return Err(invalid_params(
+            "offset",
+            Some(format!("offset must be at most {}", i64::MAX)),
+        ));
+    }
     let substates = sdk.substate_api().list_substates(
         req.filter_by_type,
         req.filter_by_template.as_ref(),
@@ -167,5 +186,70 @@ mod tests {
             remote.substate_value().as_vault().unwrap().balance(),
             remote_vault.balance()
         );
+    }
+
+    #[tokio::test]
+    async fn handle_list_rejects_limit_and_offset_above_i64_max() {
+        use axum_jrpc::error::{JsonRpcError, JsonRpcErrorReason};
+
+        let daemon = TestDaemon::start().await;
+        for byte in [0x11u8, 0x22u8] {
+            let substate_id = SubstateId::Vault(VaultId::new([byte; 32].into()));
+            daemon
+                .context
+                .wallet_sdk()
+                .substate_api()
+                .save_root(VersionedSubstateIdRef::new(&substate_id, SubstateVersion::new(0)), [])
+                .unwrap();
+        }
+
+        let overflow = i64::MAX as u64 + 1;
+        for bad_offset in [overflow, u64::MAX] {
+            let err = handle_list(&daemon.context, Some(&daemon.session), SubstatesListRequest {
+                filter_by_template: None,
+                filter_by_type: None,
+                limit: Some(1),
+                offset: Some(bad_offset),
+            })
+            .await
+            .unwrap_err();
+            let jrpc = err.downcast_ref::<JsonRpcError>().expect("JsonRpcError");
+            assert!(matches!(jrpc.error_reason(), JsonRpcErrorReason::InvalidParams));
+            assert!(err.to_string().contains("offset"), "{err}");
+        }
+
+        for bad_limit in [overflow, u64::MAX] {
+            let err = handle_list(&daemon.context, Some(&daemon.session), SubstatesListRequest {
+                filter_by_template: None,
+                filter_by_type: None,
+                limit: Some(bad_limit),
+                offset: None,
+            })
+            .await
+            .unwrap_err();
+            let jrpc = err.downcast_ref::<JsonRpcError>().expect("JsonRpcError");
+            assert!(matches!(jrpc.error_reason(), JsonRpcErrorReason::InvalidParams));
+            assert!(err.to_string().contains("limit"), "{err}");
+        }
+
+        let page = handle_list(&daemon.context, Some(&daemon.session), SubstatesListRequest {
+            filter_by_template: None,
+            filter_by_type: None,
+            limit: Some(1),
+            offset: Some(1),
+        })
+        .await
+        .unwrap();
+        assert_eq!(page.substates.len(), 1);
+
+        let beyond = handle_list(&daemon.context, Some(&daemon.session), SubstatesListRequest {
+            filter_by_template: None,
+            filter_by_type: None,
+            limit: Some(1),
+            offset: Some(i64::MAX as u64),
+        })
+        .await
+        .unwrap();
+        assert!(beyond.substates.is_empty());
     }
 }

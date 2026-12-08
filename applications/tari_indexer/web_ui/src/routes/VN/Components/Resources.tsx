@@ -29,6 +29,7 @@ import CopyToClipboard from "../../../Components/CopyToClipboard";
 import FetchStatusCheck from "../../../Components/FetchStatusCheck";
 import { useDecoder } from "../../../utils/encoded";
 import { formatCurrency } from "../../../utils/helpers";
+import { getResourceSymbol } from "./resourceHelpers";
 
 function Resources() {
   const { resourceAddress } = useParams();
@@ -55,6 +56,8 @@ function Resources() {
     return substate.Resource;
   }, [substateData, decodeSubstateValue]);
 
+  const tokenSymbol = getResourceSymbol(resource?.metadata);
+
   return (
     <FetchStatusCheck
       isLoading={isLoading}
@@ -80,7 +83,7 @@ function Resources() {
               <Stack direction="row" alignItems="baseline" spacing={1}>
                 <Typography variant="subtitle2">Token Symbol:</Typography>
                 <Typography variant="body2" color="text.secondary">
-                  {resource?.metadata?.SYMBOL || "<none>"}
+                  {tokenSymbol ?? "<none>"}
                 </Typography>
               </Stack>
             </Grid>
@@ -97,7 +100,7 @@ function Resources() {
                 <Typography variant="subtitle2">Total Supply:</Typography>
                 <Typography variant="body2" color="text.secondary">
                   {resource?.total_supply !== null && resource?.total_supply !== undefined
-                    ? formatCurrency(resource.total_supply, resource.divisibility, resource.metadata?.SYMBOL)
+                    ? formatCurrency(resource.total_supply, resource.divisibility, tokenSymbol)
                     : "--"}
                 </Typography>
               </Stack>

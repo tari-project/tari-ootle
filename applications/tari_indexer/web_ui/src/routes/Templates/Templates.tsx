@@ -44,19 +44,7 @@ import CopyToClipboard from "../../Components/CopyToClipboard";
 import PageHeading from "../../Components/PageHeading";
 import { StyledPaper } from "../../Components/StyledComponents";
 import { useGetTemplateDefinition } from "../../api/hooks/useTemplates";
-
-function stripTemplatePrefix(id: string): string {
-  return id.startsWith("template_") ? id.slice("template_".length) : id;
-}
-
-function validateTemplateAddress(id: string): string | null {
-  if (!id) return null;
-  const hex = stripTemplatePrefix(id);
-  if (!/^[a-fA-F0-9]{64}$/.test(hex)) {
-    return "Template address must be a 64-character hex string, optionally prefixed with 'template_'.";
-  }
-  return null;
-}
+import { resolveTemplateFetchSubmission, stripTemplatePrefix, validateTemplateAddress } from "./templateLookupHelpers";
 
 function formatType(type: Type): string {
   if (typeof type === "string") {
@@ -211,20 +199,19 @@ function TemplatesLayout() {
   }, [searchParams]);
 
   const handleFetch = useCallback(() => {
-    const trimmed = addressInput.trim();
-    if (!trimmed) return;
-    const err = validateTemplateAddress(trimmed);
-    if (err) {
-      setValidationError(err);
+    const submission = resolveTemplateFetchSubmission(addressInput, isLoading);
+    if (submission.kind === "ignore") return;
+    if (submission.kind === "invalid") {
+      setValidationError(submission.error);
+      setFetchAddress(null);
       return;
     }
     setValidationError(null);
-    const hex = stripTemplatePrefix(trimmed);
     // Remove any cached (possibly errored) query so it always refetches
-    queryClient.removeQueries({ queryKey: ["templateDefinition", hex] });
-    setFetchAddress(hex);
-    setSearchParams({ address: hex });
-  }, [addressInput, setSearchParams, queryClient]);
+    queryClient.removeQueries({ queryKey: ["templateDefinition", submission.hex] });
+    setFetchAddress(submission.hex);
+    setSearchParams({ address: submission.hex });
+  }, [addressInput, isLoading, setSearchParams, queryClient]);
 
   const handleClear = useCallback(() => {
     setAddressInput("");

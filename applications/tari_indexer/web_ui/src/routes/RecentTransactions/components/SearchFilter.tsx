@@ -30,10 +30,9 @@ import MenuItem from "@mui/material/MenuItem";
 import Select from "@mui/material/Select";
 import TextField from "@mui/material/TextField";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { FilterItemOption, resolveFilterLabel } from "./searchFilterHelpers";
 
-interface IFilterItems {
-  title: string;
-  value: string;
+interface IFilterItems extends FilterItemOption {
   filterFn: (value: string, row: any) => boolean;
 }
 
@@ -59,8 +58,8 @@ const TransactionFilter = ({
   const [formState, setFormState] = useState({ searchValue: "" });
   const [filterBy, setFilterBy] = useState(defaultSearch);
   const [showClearBtn, setShowClearBtn] = useState(false);
-  const [initialUpdate, setInitialUpdate] = useState(true);
-  const filterInputRef = useRef<any>(null);
+  const prevFilterByRef = useRef(filterBy);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
   const stateObjectRef = useRef(stateObject);
   const filterItemsRef = useRef(filterItems);
   const searchStateRef = useRef({ searchValue: formState.searchValue, filterBy });
@@ -131,12 +130,14 @@ const TransactionFilter = ({
   // once selected filter, focus on input
 
   useEffect(() => {
-    if (filterBy !== "" && !initialUpdate) {
-      filterInputRef.current.focus();
-    } else {
-      setInitialUpdate(false);
+    if (prevFilterByRef.current === filterBy) {
+      return;
     }
-  }, [filterBy, initialUpdate]);
+    prevFilterByRef.current = filterBy;
+    if (filterBy !== "") {
+      filterInputRef.current?.focus();
+    }
+  }, [filterBy]);
 
   // search function when enter is pressed
   const confirmSearch = () => {
@@ -160,7 +161,9 @@ const TransactionFilter = ({
         <Select
           value={filterBy}
           label="Filter By"
-          renderValue={(selected) => (selected.length === 0 ? <em>Filter By</em> : selected)}
+          renderValue={(selected) =>
+            selected.length === 0 ? <em>Filter By</em> : resolveFilterLabel(selected, filterItems)
+          }
           onChange={onSelectChange}
           size="medium"
           name="filterBy"

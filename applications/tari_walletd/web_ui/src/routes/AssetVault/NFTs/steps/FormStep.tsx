@@ -103,7 +103,7 @@ export default function FormStep({
     if (transferFormState.targetAccountAddress && !isAddressValid) {
       errors.push("Invalid address format");
     }
-    if (!preSelectedNftId && transferFormState.nfts.length === 0) {
+    if (!preSelectedNftId && !hasBatchSelection && transferFormState.nfts.length === 0) {
       errors.push("Please select at least one NFT");
     }
     return errors;
@@ -149,11 +149,14 @@ export default function FormStep({
               onChange={onPayerAccountChange}
               variant="outlined"
             >
-              {accounts.map((account) => (
-                <MenuItem key={account.account.name} value={substateIdToString(account.account.component_address)}>
-                  {account.account.name} {account.account.is_default ? "(default)" : ""}
-                </MenuItem>
-              ))}
+              {accounts.map((account) => {
+                const accountAddress = substateIdToString(account.account.component_address);
+                return (
+                  <MenuItem key={accountAddress} value={accountAddress}>
+                    {account.account.name || accountAddress} {account.account.is_default ? "(default)" : ""}
+                  </MenuItem>
+                );
+              })}
             </Select>
           </>
         )}
@@ -162,7 +165,7 @@ export default function FormStep({
           name="targetAccountAddress"
           label="To Account address"
           value={transferFormState.targetAccountAddress}
-          onChange={(v) => updateFormValue("targetAccountAddress", v, true)}
+          onChange={(v) => updateFormValue("targetAccountAddress", v, validateOotleAddress(v))}
           disabled={formDisabled}
           required
           error={transferFormState.targetAccountAddress !== "" && !isAddressValid}

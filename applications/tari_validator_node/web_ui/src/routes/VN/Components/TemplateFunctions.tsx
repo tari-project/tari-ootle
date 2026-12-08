@@ -41,7 +41,8 @@ function formatType(type: Type): string {
   if ("Option" in type) return `Option<${formatType(type.Option)}>`;
   if ("Tuple" in type) return `(${type.Tuple.map(formatType).join(", ")})`;
   if ("WellKnown" in type) return type.WellKnown;
-  return type.Other.name;
+  if ("Other" in type) return type.Other.name;
+  return JSON.stringify(type);
 }
 
 function TemplateFunctions() {
@@ -108,7 +109,7 @@ function TemplateFunctions() {
                     ...fn.arguments.map((a) => a.name + ":" + formatType(a.arg_type)),
                   ].join(", ")}
                 </DataTableCell>
-                <DataTableCell>{fn.output}</DataTableCell>
+                <DataTableCell>{formatType(fn.output)}</DataTableCell>
               </TableRow>
             ))}
           </TableBody>

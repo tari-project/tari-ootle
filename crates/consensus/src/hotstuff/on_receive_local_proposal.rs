@@ -101,17 +101,25 @@ pub struct OnReceiveLocalProposalHandler<TConsensusSpec: ConsensusSpec> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UnvotedCatchUpBlock {
     block_id: BlockId,
+    epoch: Epoch,
     height: NodeHeight,
     decision: QuorumDecision,
 }
 
 impl UnvotedCatchUpBlock {
-    /// Records `block_id` as the pending unvoted catch-up block unless a strictly higher catch-up block is already
-    /// held, preventing an out-of-order or past catch-up delivery from clobbering the latest block's withheld vote.
-    fn record(slot: &mut Option<Self>, block_id: BlockId, height: NodeHeight, decision: QuorumDecision) {
-        if slot.is_none_or(|prev| height >= prev.height) {
+    /// Records `block_id` as the pending unvoted catch-up block unless a strictly newer `(epoch, height)` catch-up
+    /// block is already held, preventing an out-of-order or past delivery from clobbering the latest withheld vote.
+    fn record(
+        slot: &mut Option<Self>,
+        block_id: BlockId,
+        epoch: Epoch,
+        height: NodeHeight,
+        decision: QuorumDecision,
+    ) {
+        if slot.is_none_or(|prev| (epoch, height) >= (prev.epoch, prev.height)) {
             *slot = Some(Self {
                 block_id,
+                epoch,
                 height,
                 decision,
             });
@@ -644,6 +652,7 @@ impl<TConsensusSpec: ConsensusSpec> OnReceiveLocalProposalHandler<TConsensusSpec
                     UnvotedCatchUpBlock::record(
                         &mut self.unvoted_catch_up_block,
                         *valid_block.id(),
+                        valid_block.epoch(),
                         valid_block.height(),
                         decision,
                     );
@@ -1414,32 +1423,84 @@ mod tests {
         let block_4 = BlockId::from([4; 32]);
         let block_11 = BlockId::from([11; 32]);
 
-        UnvotedCatchUpBlock::record(&mut slot, block_10, NodeHeight(10), QuorumDecision::Accept);
+        UnvotedCatchUpBlock::record(&mut slot, block_10, Epoch(1), NodeHeight(10), QuorumDecision::Accept);
         assert_eq!(
             slot,
             Some(UnvotedCatchUpBlock {
                 block_id: block_10,
+                epoch: Epoch(1),
                 height: NodeHeight(10),
                 decision: QuorumDecision::Accept,
             })
         );
 
-        UnvotedCatchUpBlock::record(&mut slot, block_4, NodeHeight(4), QuorumDecision::Accept);
+        UnvotedCatchUpBlock::record(&mut slot, block_4, Epoch(1), NodeHeight(4), QuorumDecision::Accept);
         assert_eq!(
             slot,
             Some(UnvotedCatchUpBlock {
                 block_id: block_10,
+                epoch: Epoch(1),
                 height: NodeHeight(10),
                 decision: QuorumDecision::Accept,
             })
         );
 
-        UnvotedCatchUpBlock::record(&mut slot, block_11, NodeHeight(11), QuorumDecision::Accept);
+        UnvotedCatchUpBlock::record(&mut slot, block_11, Epoch(1), NodeHeight(11), QuorumDecision::Accept);
         assert_eq!(
             slot,
             Some(UnvotedCatchUpBlock {
                 block_id: block_11,
+                epoch: Epoch(1),
                 height: NodeHeight(11),
+                decision: QuorumDecision::Accept,
+            })
+        );
+    }
+
+    #[test]
+    fn a_newer_epoch_catch_up_block_replaces_a_higher_height_from_an_earlier_epoch() {
+        let mut slot = None;
+        let old_epoch_high = BlockId::from([100; 32]);
+        let next_epoch_low = BlockId::from([1; 32]);
+        let old_epoch_higher = BlockId::from([200; 32]);
+
+        UnvotedCatchUpBlock::record(
+            &mut slot,
+            old_epoch_high,
+            Epoch(1),
+            NodeHeight(500),
+            QuorumDecision::Accept,
+        );
+        UnvotedCatchUpBlock::record(
+            &mut slot,
+            next_epoch_low,
+            Epoch(2),
+            NodeHeight(1),
+            QuorumDecision::Accept,
+        );
+        assert_eq!(
+            slot,
+            Some(UnvotedCatchUpBlock {
+                block_id: next_epoch_low,
+                epoch: Epoch(2),
+                height: NodeHeight(1),
+                decision: QuorumDecision::Accept,
+            })
+        );
+
+        UnvotedCatchUpBlock::record(
+            &mut slot,
+            old_epoch_higher,
+            Epoch(1),
+            NodeHeight(999),
+            QuorumDecision::Accept,
+        );
+        assert_eq!(
+            slot,
+            Some(UnvotedCatchUpBlock {
+                block_id: next_epoch_low,
+                epoch: Epoch(2),
+                height: NodeHeight(1),
                 decision: QuorumDecision::Accept,
             })
         );

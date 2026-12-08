@@ -26,9 +26,11 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import type { RefreshTokenHash } from "@tari-project/ootle-ts-bindings";
 import { authGetAllJwt, authRevoke } from "@utils/json_rpc";
 
+export const JWTS_LIST_QUERY_KEY = ["jwts_list"] as const;
+
 export const useGetAllTokens = () => {
   return useQuery({
-    queryKey: ["jwts_list"],
+    queryKey: JWTS_LIST_QUERY_KEY,
     queryFn: () => {
       return authGetAllJwt({});
     },
@@ -42,11 +44,8 @@ export const useAuthRevokeToken = () => {
   return useMutation({
     mutationFn: revokeToken,
     onError: (error: ApiError) => {
-      error;
       console.error(error);
     },
-    onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: ["jwts_list"] });
-    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: JWTS_LIST_QUERY_KEY }),
   });
 };

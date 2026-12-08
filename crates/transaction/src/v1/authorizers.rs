@@ -21,10 +21,18 @@ use crate::TransactionSignature;
 /// whole set before it signs. It borsh-encodes as a `Vec` of keys, identically to the key list
 /// a verifier reads off the signatures (see [`SignatureKeys`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, borsh::BorshSerialize)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(from = "Vec<RistrettoPublicKeyBytes>"))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct AuthorizerSet(Vec<RistrettoPublicKeyBytes>);
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for AuthorizerSet {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: serde::Deserializer<'de> {
+        ootle_serde::bounded_seq::deserialize::<{ crate::MAX_SIGNATURES_PER_TRANSACTION }, _, _>(deserializer)
+            .map(Self::from)
+    }
+}
 
 impl AuthorizerSet {
     pub const fn new() -> Self {
@@ -228,5 +236,27 @@ mod tests {
         let mut list = vec![sig(3), first.clone(), repeat, sig(2)];
         canonicalize_authorization_list(&mut list);
         assert_eq!(list, vec![first, sig(2), sig(3)]);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn authorizer_set_deserializes_up_to_max_signatures() {
+        let mut at_limit: Vec<RistrettoPublicKeyBytes> = (0..crate::MAX_SIGNATURES_PER_TRANSACTION)
+            .map(|i| {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                RistrettoPublicKeyBytes::from_bytes(&bytes).unwrap()
+            })
+            .collect();
+        at_limit.reverse();
+        let json = serde_json::to_string(&at_limit).unwrap();
+        let decoded: AuthorizerSet = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.len(), crate::MAX_SIGNATURES_PER_TRANSACTION);
+        assert!(decoded.keys().windows(2).all(|w| w[0] < w[1]));
+
+        let mut over_limit = at_limit;
+        over_limit.push(key(0xff));
+        let over_json = serde_json::to_string(&over_limit).unwrap();
+        assert!(serde_json::from_str::<AuthorizerSet>(&over_json).is_err());
     }
 }

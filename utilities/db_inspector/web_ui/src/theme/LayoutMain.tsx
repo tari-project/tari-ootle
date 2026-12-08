@@ -22,7 +22,7 @@
 
 import MenuOpenOutlinedIcon from "@mui/icons-material/MenuOpenOutlined";
 import MenuOutlinedIcon from "@mui/icons-material/MenuOutlined";
-import { ThemeProvider } from "@mui/material";
+import { ThemeProvider, useMediaQuery } from "@mui/material";
 import MuiAppBar, { AppBarProps as MuiAppBarProps } from "@mui/material/AppBar";
 import Box from "@mui/material/Box";
 import Container from "@mui/material/Container";
@@ -39,6 +39,7 @@ import MenuItems from "../components/MenuItems";
 import useThemeStore from "../store/theme";
 import { lightAlpha } from "./colors";
 import { componentSettings, dark, light } from "./theme";
+import { resolveThemeMode } from "./themeMode";
 
 const drawerWidth = 300;
 
@@ -95,18 +96,19 @@ const Drawer = styled(MuiDrawer, {
 export default function Layout() {
   const [open, setOpen] = useState(false);
   const { themeMode } = useThemeStore();
+  const prefersDark = useMediaQuery("(prefers-color-scheme: dark)");
+  const effectiveMode = resolveThemeMode(themeMode, prefersDark);
 
   const toggleDrawer = () => {
     setOpen(!open);
   };
 
   const theme = useMemo(() => {
-    const themeOptions = (mode: string) => (mode === "light" ? light : dark);
     return createTheme({
-      ...themeOptions(themeMode),
+      ...(effectiveMode === "light" ? light : dark),
       ...componentSettings,
     });
-  }, [themeMode]);
+  }, [effectiveMode]);
 
   return (
     <ThemeProvider theme={theme}>

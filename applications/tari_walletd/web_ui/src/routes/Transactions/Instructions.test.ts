@@ -4,7 +4,7 @@
 import type { Instruction } from "@tari-project/ootle-ts-bindings";
 import { encode } from "cbor2";
 import { describe, expect, it } from "vitest";
-import { inspectify, toJsonFriendly } from "./Instructions";
+import { inspectify, summarize, toJsonFriendly } from "./Instructions";
 
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
 
@@ -77,5 +77,72 @@ describe("inspectify", () => {
         args: [{ Literal: "0xff" }],
       },
     });
+  });
+
+  it("decodes literal and blob migration arguments on UpdateComponentTemplate", () => {
+    const literalHex = hex(encode(42));
+    const blobBase64 = Buffer.from(encode("v2-state")).toString("base64");
+    const withMigrate: Instruction = {
+      UpdateComponentTemplate: {
+        component: { Address: "component_01" },
+        new_template: "cd".repeat(32),
+        migrate: {
+          name: "migrate_v2",
+          args: [{ Literal: literalHex }, { Blob: 0 }, { Workspace: { id: 1, offset: null } }],
+        },
+      },
+    };
+
+    const inspected = inspectify(withMigrate, [blobBase64]);
+    expect(inspected).toEqual({
+      UpdateComponentTemplate: {
+        component: { Address: "component_01" },
+        new_template: "cd".repeat(32),
+        migrate: {
+          name: "migrate_v2",
+          args: [{ Literal: 42 }, { Blob: { index: 0, value: "v2-state" } }, { Workspace: { id: 1, offset: null } }],
+        },
+      },
+    });
+    expect(() => JSON.stringify(inspected)).not.toThrow();
+
+    const withoutMigrate: Instruction = {
+      UpdateComponentTemplate: {
+        component: { Address: "component_01" },
+        new_template: "cd".repeat(32),
+        migrate: null,
+      },
+    };
+    expect(inspectify(withoutMigrate, [])).toBe(withoutMigrate);
+  });
+});
+
+describe("summarize", () => {
+  it("includes migration function name and decoded arguments on UpdateComponentTemplate", () => {
+    const literalHex = hex(encode(42));
+    const blobBase64 = Buffer.from(encode("v2")).toString("base64");
+    const withMigrate: Instruction = {
+      UpdateComponentTemplate: {
+        component: { Address: "component_01" },
+        new_template: "cd".repeat(32),
+        migrate: {
+          name: "migrate_v2",
+          args: [{ Literal: literalHex }, { Blob: 0 }],
+        },
+      },
+    };
+    const expectedTemplate = `template_${"cd".repeat(32)}`;
+    expect(summarize(withMigrate, [blobBase64])).toBe(
+      `UpdateComponentTemplate(component_01 -> ${expectedTemplate}, migrate "migrate_v2", Lit(42), Blob(#0: "v2"))`,
+    );
+
+    const withoutMigrate: Instruction = {
+      UpdateComponentTemplate: {
+        component: { Address: "component_01" },
+        new_template: "cd".repeat(32),
+        migrate: null,
+      },
+    };
+    expect(summarize(withoutMigrate, [])).toBe(`UpdateComponentTemplate(component_01 -> template_${"cd".repeat(32)})`);
   });
 });

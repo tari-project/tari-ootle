@@ -131,7 +131,7 @@ function formatArg(arg: InstructionArg, blobs: Blobs | undefined): string {
 /// One-line call-style rendering of an instruction, e.g.
 /// `Call(component_21f1…, "pay_fee", Lit(956))`. The expandable JSON
 /// below the row remains the full-fidelity view.
-function summarize(instruction: Instruction, blobs: Blobs | undefined): string {
+export function summarize(instruction: Instruction, blobs: Blobs | undefined): string {
   const formatArgs = (args: Array<InstructionArg>) =>
     args.length ? ", " + args.map((arg) => formatArg(arg, blobs)).join(", ") : "";
   if (typeof instruction === "string") {
@@ -193,9 +193,10 @@ function summarize(instruction: Instruction, blobs: Blobs | undefined): string {
     return `PayFeeFromBucket(${workspaceId(instruction.PayFeeFromBucket.bucket)})`;
   }
   if ("UpdateComponentTemplate" in instruction) {
-    const { component, new_template } = instruction.UpdateComponentTemplate;
+    const { component, new_template, migrate } = instruction.UpdateComponentTemplate;
     const target = "Address" in component ? component.Address : `$${component.Workspace}`;
-    return `UpdateComponentTemplate(${target} -> template_${new_template})`;
+    const migration = migrate ? `, migrate "${migrate.name}"${formatArgs(migrate.args)}` : "";
+    return `UpdateComponentTemplate(${target} -> template_${new_template}${migration})`;
   }
   if ("SetComponentAccessRules" in instruction) {
     const { component } = instruction.SetComponentAccessRules;
@@ -307,25 +308,9 @@ export function toJsonFriendly(value: unknown): unknown {
   return value;
 }
 
-export function inspectify(instruction: Instruction, blobs: Blobs | undefined) {
-  if (typeof instruction !== "object" || instruction === null) {
-    return instruction;
-  }
-
-  let method: "CallFunction" | "CallMethod";
-  let contents: { args: Array<InstructionArg> };
-  if ("CallFunction" in instruction) {
-    method = "CallFunction";
-    contents = instruction.CallFunction;
-  } else if ("CallMethod" in instruction) {
-    method = "CallMethod";
-    contents = instruction.CallMethod;
-  } else {
-    return instruction;
-  }
-
+function inspectArgs(args: Array<InstructionArg>, blobs: Blobs | undefined) {
   const tags = literalDecodeTags();
-  const args = contents.args.map((arg: InstructionArg) => {
+  return args.map((arg: InstructionArg) => {
     if ("Literal" in arg) {
       try {
         return { Literal: toJsonFriendly(decode(arg.Literal, { encoding: "hex", tags })) };
@@ -341,10 +326,45 @@ export function inspectify(instruction: Instruction, blobs: Blobs | undefined) {
     }
     return arg;
   });
+}
+
+export function inspectify(instruction: Instruction, blobs: Blobs | undefined) {
+  if (typeof instruction !== "object" || instruction === null) {
+    return instruction;
+  }
+
+  if ("UpdateComponentTemplate" in instruction) {
+    const contents = instruction.UpdateComponentTemplate;
+    if (!contents.migrate) {
+      return instruction;
+    }
+    return {
+      UpdateComponentTemplate: {
+        ...contents,
+        migrate: {
+          ...contents.migrate,
+          args: inspectArgs(contents.migrate.args, blobs),
+        },
+      },
+    };
+  }
+
+  let method: "CallFunction" | "CallMethod";
+  let contents: { args: Array<InstructionArg> };
+  if ("CallFunction" in instruction) {
+    method = "CallFunction";
+    contents = instruction.CallFunction;
+  } else if ("CallMethod" in instruction) {
+    method = "CallMethod";
+    contents = instruction.CallMethod;
+  } else {
+    return instruction;
+  }
+
   return {
     [method]: {
       ...contents,
-      args,
+      args: inspectArgs(contents.args, blobs),
     },
   };
 }

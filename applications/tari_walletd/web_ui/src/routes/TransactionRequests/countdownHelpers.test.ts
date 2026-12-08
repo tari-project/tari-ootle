@@ -18,4 +18,11 @@ describe("countdownHelpers", () => {
     expect(formatCountdownLabel(9)).toBe("expires in 0:09");
     expect(formatCountdownLabel(0)).toBe("expired");
   });
+
+  it("matches Number(expiresAt) <= now across sub-second expiry boundaries", () => {
+    const expiresAt = 1_700_000_000n;
+    for (const now of [1_699_999_999.001, 1_699_999_999.999, 1_700_000_000.0, 1_700_000_000.001]) {
+      expect(getRemainingSeconds(expiresAt, now) === 0).toBe(Number(expiresAt) <= now);
+    }
+  });
 });

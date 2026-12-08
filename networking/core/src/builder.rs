@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use anyhow::anyhow;
 use libp2p::{Multiaddr, PeerId, identity::Keypair};
 use tari_shutdown::ShutdownSignal;
-use tari_swarm::{is_supported_multiaddr, messaging, messaging::BytesCodec};
+use tari_swarm::{is_supported_multiaddr, messaging, messaging::BytesCodec, rendezvous::Namespace};
 use tokio::{
     sync::{broadcast, mpsc},
     task::JoinHandle,
@@ -94,6 +94,7 @@ where
                 return Err(anyhow!("Unsupported seed peer multi-address: {}", addr));
             }
         }
+        validate_config(&config)?;
 
         config.swarm.enable_messaging = messaging_mode.is_enabled();
         let swarm = tari_swarm::create_swarm::<BytesCodec>(identity.clone(), HashSet::new(), config.swarm.clone())?;
@@ -122,5 +123,69 @@ where
         }
         let handle = tokio::spawn(worker.run());
         Ok((NetworkingHandle::new(local_peer_id, tx, tx_events.downgrade()), handle))
+    }
+}
+
+fn validate_config(config: &crate::Config) -> anyhow::Result<()> {
+    if config.check_connections_interval.is_zero() {
+        return Err(anyhow!("check_connections_interval must be non-zero"));
+    }
+    Namespace::new(config.rendezvous_namespace.clone())
+        .map_err(|err| anyhow!("Invalid rendezvous namespace: {}", err))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tari_shutdown::Shutdown;
+
+    use super::*;
+
+    struct TestSpec;
+
+    impl MessageSpec for TestSpec {
+        type ConsensusGossipMessage = Vec<u8>;
+        type Message = Vec<u8>;
+        type TransactionGossipMessage = Vec<u8>;
+    }
+
+    #[test]
+    fn spawn_rejects_zero_check_connections_interval() {
+        let config = crate::Config {
+            check_connections_interval: Duration::ZERO,
+            ..Default::default()
+        };
+        let shutdown = Shutdown::new();
+        let err = Builder::<TestSpec>::new(Keypair::generate_ed25519())
+            .with_config(config)
+            .spawn(shutdown.to_signal())
+            .unwrap_err();
+        assert!(err.to_string().contains("check_connections_interval"), "{err}");
+    }
+
+    #[test]
+    fn spawn_rejects_overlong_rendezvous_namespace() {
+        let config = crate::Config {
+            rendezvous_namespace: "a".repeat(256),
+            ..Default::default()
+        };
+        let shutdown = Shutdown::new();
+        let err = Builder::<TestSpec>::new(Keypair::generate_ed25519())
+            .with_config(config)
+            .spawn(shutdown.to_signal())
+            .unwrap_err();
+        assert!(err.to_string().contains("rendezvous namespace"), "{err}");
+    }
+
+    #[test]
+    fn validate_config_accepts_default_and_valid_namespace() {
+        validate_config(&crate::Config::default()).unwrap();
+        let config = crate::Config {
+            rendezvous_namespace: "a".repeat(254),
+            ..Default::default()
+        };
+        validate_config(&config).unwrap();
     }
 }

@@ -53,29 +53,25 @@ impl<'a, TStore: WalletStore> PasswordManagerApi<'a, TStore> {
             return Ok(password.clone());
         }
 
-        let key = match self
-            .config_api
-            .get::<String>(ConfigKey::KeyringPasswordEntryKey)
-            .optional()?
-        {
-            Some(key) => key,
-            None => {
-                // If the key is not set, we generate a new key and set it in the config.
-                // The nonce is used to differentiate between different password entries in the keyring when running
-                // multiple instances of the wallet on the same network. This nonce is generated once per wallet
-                // database.
-                let nonce = generate_password_entry_key_nonce();
-                let key = format!("{}-{}-{}", CIPHER_SEED_PASSWORD_KEYRING_ENTRY_NAME, self.network, nonce);
-                self.config_api.set(ConfigKey::KeyringPasswordEntryKey, &key)?;
-                key
+        create_and_persist_password(
+            self.network,
+            || {
+                self.config_api
+                    .get::<String>(ConfigKey::KeyringPasswordEntryKey)
+                    .optional()
+                    .map_err(PasswordManagerApiError::from)
             },
-        };
-
-        let str_password = generate_password()?;
-        let entry = self.get_cipher_seed_password_keyring_entry(&key)?;
-        entry.set_password(&str_password)?;
-
-        Ok(SafePassword::from(str_password))
+            |key, password| {
+                let entry = self.get_cipher_seed_password_keyring_entry(key)?;
+                entry.set_password(password)?;
+                Ok(())
+            },
+            |key| {
+                self.config_api
+                    .set(ConfigKey::KeyringPasswordEntryKey, key)
+                    .map_err(PasswordManagerApiError::from)
+            },
+        )
     }
 
     fn get_cipher_seed_password_keyring_entry(
@@ -96,6 +92,37 @@ impl<'a, TStore: WalletStore> PasswordManagerApi<'a, TStore> {
             Err(err) => Err(err.into()),
         }
     }
+}
+
+fn create_and_persist_password<FGet, FStore, FSetConfig>(
+    network: Network,
+    get_existing_key: FGet,
+    store_in_keyring: FStore,
+    set_config_key: FSetConfig,
+) -> Result<SafePassword, PasswordManagerApiError>
+where
+    FGet: FnOnce() -> Result<Option<String>, PasswordManagerApiError>,
+    FStore: FnOnce(&str, &str) -> Result<(), PasswordManagerApiError>,
+    FSetConfig: FnOnce(&str) -> Result<(), PasswordManagerApiError>,
+{
+    let (key, is_new_key) = match get_existing_key()? {
+        Some(key) => (key, false),
+        None => {
+            // The nonce differentiates password entries in the keyring when running multiple wallet instances on the
+            // same network.
+            let nonce = generate_password_entry_key_nonce();
+            let key = format!("{}-{}-{}", CIPHER_SEED_PASSWORD_KEYRING_ENTRY_NAME, network, nonce);
+            (key, true)
+        },
+    };
+
+    let str_password = generate_password()?;
+    store_in_keyring(&key, &str_password)?;
+    if is_new_key {
+        set_config_key(&key)?;
+    }
+
+    Ok(SafePassword::from(str_password))
 }
 
 fn generate_password_entry_key_nonce() -> u64 {
@@ -140,6 +167,92 @@ pub enum PasswordManagerApiError {
 
 impl IsNotFoundError for PasswordManagerApiError {
     fn is_not_found_error(&self) -> bool {
-        matches!(self, Self::KeyRing(e) if matches!(e, keyring_core::Error::NoEntry))
+        matches!(self, Self::KeyRing(keyring_core::Error::NoEntry)) ||
+            matches!(self, Self::ConfigApiError(e) if e.is_not_found_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::WalletStorageError;
+
+    #[test]
+    fn is_not_found_error_propagates_missing_config_key() {
+        let missing_config = PasswordManagerApiError::ConfigApiError(ConfigApiError::StoreError(
+            WalletStorageError::NotFound {
+                operation: "config_get",
+                entity: "config".to_string(),
+                key: "keyring_password_entry_key".to_string(),
+            },
+        ));
+        assert!(missing_config.is_not_found_error());
+
+        let missing_entry = PasswordManagerApiError::KeyRing(keyring_core::Error::NoEntry);
+        assert!(missing_entry.is_not_found_error());
+
+        assert!(!PasswordManagerApiError::FailedToAccessKeyRing.is_not_found_error());
+
+        let general_db_err = PasswordManagerApiError::ConfigApiError(ConfigApiError::StoreError(
+            WalletStorageError::general("config_get", "io failure"),
+        ));
+        assert!(!general_db_err.is_not_found_error());
+    }
+
+    #[test]
+    fn create_and_persist_password_does_not_write_config_when_keyring_fails() {
+        let mut config_written = false;
+        let err = create_and_persist_password(
+            Network::LocalNet,
+            || Ok(None),
+            |_key, _password| Err(PasswordManagerApiError::FailedToAccessKeyRing),
+            |_key| {
+                config_written = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, PasswordManagerApiError::FailedToAccessKeyRing));
+        assert!(!config_written);
+    }
+
+    #[test]
+    fn create_and_persist_password_writes_new_key_only_after_keyring_succeeds() {
+        let mut stored_key = None;
+        let mut persisted_key = None;
+
+        let _password = create_and_persist_password(
+            Network::LocalNet,
+            || Ok(None),
+            |key, _password| {
+                stored_key = Some(key.to_string());
+                Ok(())
+            },
+            |key| {
+                persisted_key = Some(key.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(stored_key.is_some());
+        assert_eq!(persisted_key, stored_key);
+
+        let mut rewrote_existing = false;
+        let _password = create_and_persist_password(
+            Network::LocalNet,
+            || Ok(Some("existing-key".to_string())),
+            |key, _password| {
+                assert_eq!(key, "existing-key");
+                Ok(())
+            },
+            |_key| {
+                rewrote_existing = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!rewrote_existing);
     }
 }

@@ -40,7 +40,8 @@ impl ProcessManager {
                 config.base_node_grpc_url.clone(),
                 config.base_wallet_grpc_url.clone(),
                 config.get_registration_file(),
-            ),
+            )
+            .with_sidechain_id(config.sidechain_id.clone()),
             config,
         };
         (this, ManagerHandle::new(tx_request))
@@ -262,5 +263,17 @@ mod tests {
         receivers.task.await.unwrap();
         assert!(receivers.rx_log.recv().await.is_none());
         assert!(receivers.rx_alert.recv().await.is_none());
+    }
+
+    #[test]
+    fn process_manager_forwards_configured_sidechain_id() {
+        let cli = Cli::parse_from(["tari_watcher", "init"]);
+        let mut cfg = get_base_config(&cli).unwrap();
+        cfg.sidechain_id = Some("cd".repeat(32));
+
+        let shutdown = Shutdown::new();
+        let (manager, _handle) = ProcessManager::new(cfg, shutdown.to_signal());
+        let req = manager.minotari_nodes.build_active_validator_nodes_request().unwrap();
+        assert_eq!(req.sidechain_id, vec![0xcd; 32]);
     }
 }

@@ -60,21 +60,32 @@ function mapKeyToString(key: unknown): string {
   return stringifyContent(key);
 }
 
+export function normalizeContentForDisplay(value: unknown): unknown {
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
+  if (value instanceof Uint8Array) {
+    return bytesToHex(value);
+  }
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  if (value instanceof Map) {
+    return Object.fromEntries(
+      Array.from(value.entries(), ([k, v]) => [mapKeyToString(k), normalizeContentForDisplay(v)]),
+    );
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeContentForDisplay(item));
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, normalizeContentForDisplay(v)]));
+  }
+  return value;
+}
+
 export function stringifyContent(content: unknown): string {
-  return (
-    JSON.stringify(content, (_key, value) => {
-      if (typeof value === "bigint") {
-        return value.toString();
-      }
-      if (value instanceof Uint8Array) {
-        return bytesToHex(value);
-      }
-      if (value instanceof Map) {
-        return Object.fromEntries(Array.from(value.entries(), ([k, v]) => [mapKeyToString(k), v]));
-      }
-      return value;
-    }) ?? "null"
-  );
+  return JSON.stringify(normalizeContentForDisplay(content)) ?? "null";
 }
 
 const CodeBlock = styled(Box)(({ theme }) => ({
@@ -241,7 +252,7 @@ function CodeDialog({ title, content, open, fullScreen, onOpen, onClose }: CodeD
           background: theme.palette.background.paper,
         }}
       >
-        {renderJson(content)}
+        {renderJson(normalizeContentForDisplay(content))}
       </Box>
       <Box
         style={{
@@ -274,7 +285,7 @@ export default function CodeBlockExpand({ title, content }: ICodeBlockExpand) {
   return (
     <>
       <Box>
-        <CodeBlock>{renderJson(content)}</CodeBlock>
+        <CodeBlock>{renderJson(normalizeContentForDisplay(content))}</CodeBlock>
         <ToolBar title={title} content={content} open={open} onOpen={handleClickOpen} onClose={handleClose} />
       </Box>
       <CodeDialog

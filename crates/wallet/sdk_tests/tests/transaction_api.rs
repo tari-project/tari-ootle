@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use ootle_byte_type::ToByteType;
 use tari_consensus_types::Decision;
@@ -13,9 +13,17 @@ use tari_engine_types::{
     commit_result::{AbortReason, ExecuteResult, FinalizeResult, RejectReason, TransactionResult},
     crypto::commit_range_provable_amount,
     fees::{FeeBreakdown, FeeReceipt, FeeSource},
-    substate::{SubstateDiff, SubstateId},
+    resource::Resource,
+    resource_container::ResourceContainer,
+    substate::{Substate, SubstateDiff, SubstateId},
+    vault::Vault,
 };
-use tari_ootle_common_types::{SubstateVersion, optional::IsNotFoundError};
+use tari_ootle_common_types::{
+    SubstateRequirement,
+    SubstateVersion,
+    VersionedSubstateIdRef,
+    optional::IsNotFoundError,
+};
 use tari_ootle_transaction::{Transaction, TransactionId, args};
 use tari_ootle_wallet_sdk::{
     apis::transaction::{Submission, TRANSACTION_EXPIRY_GRACE_EPOCHS},
@@ -23,7 +31,19 @@ use tari_ootle_wallet_sdk::{
     network::{TransactionFinalizedResult, TransactionQueryResult},
     storage::{ReadableWalletStore, WalletStoreReader, WalletStoreWriter, WriteableWalletStore},
 };
-use tari_template_lib::types::{ConfidentialOutputAddress, constants::STEALTH_TARI_RESOURCE_ADDRESS};
+use tari_template_lib::types::{
+    ComponentAddress,
+    ConfidentialOutputAddress,
+    Metadata,
+    ObjectKey,
+    ResourceAddress,
+    ResourceType,
+    SubstateOwnerRule,
+    TemplateAddress,
+    VaultId,
+    access_rules::ResourceAccessRules,
+    constants::STEALTH_TARI_RESOURCE_ADDRESS,
+};
 use time::{OffsetDateTime, PrimitiveDateTime};
 
 use crate::support::{CannedTransactionResultInterface, Test, TestWithNetwork};
@@ -627,4 +647,123 @@ async fn a_rejected_dry_run_does_not_store_the_transaction() {
 
     assert!(err.to_string().contains("too big"), "{err}");
     assert_not_stored(&test, transaction_id);
+}
+
+#[tokio::test]
+async fn commit_diff_preserves_non_account_vault_and_mutated_resource_metadata() {
+    let transaction = build_transaction();
+    let transaction_id = transaction.calculate_id();
+
+    let pool_addr = SubstateId::Component(ComponentAddress::from_array([0x11; 32]));
+    let pool_vault_id = VaultId::new(ObjectKey::from_array([0x22; 32]));
+    let pool_vault_substate_id = SubstateId::Vault(pool_vault_id);
+    let custom_resource_addr = ResourceAddress::new(ObjectKey::from_array([0x33; 32]));
+    let custom_resource_id = SubstateId::Resource(custom_resource_addr);
+    let resource_template = TemplateAddress::from_array([0x44; 32]);
+    let resource_ref = SubstateId::Component(ComponentAddress::from_array([0x55; 32]));
+
+    let mut diff = SubstateDiff::new();
+    diff.down(pool_vault_substate_id.clone(), SubstateVersion::ZERO);
+    diff.up(
+        pool_vault_substate_id.clone(),
+        Substate::new(
+            1u64,
+            Vault::new(ResourceContainer::public_fungible(
+                STEALTH_TARI_RESOURCE_ADDRESS,
+                500u64,
+            )),
+        ),
+    );
+    diff.down(custom_resource_id.clone(), SubstateVersion::ZERO);
+    diff.up(
+        custom_resource_id.clone(),
+        Substate::new(
+            1u64,
+            Resource::new(
+                ResourceType::Fungible,
+                SubstateOwnerRule::None,
+                ResourceAccessRules::new(),
+                Metadata::new(),
+                None,
+                None,
+                6,
+                false,
+            ),
+        ),
+    );
+
+    let mut query_result = finalized_result(transaction_id, FeeReceipt::default());
+    let TransactionFinalizedResult::Finalized { execution_result, .. } = &mut query_result.result else {
+        unreachable!()
+    };
+    execution_result.as_mut().unwrap().finalize.result = TransactionResult::Accept(diff);
+
+    let test = wallet_with_inputs_locked_for(CannedTransactionResultInterface::new(query_result), &transaction);
+
+    // Seed a non-account component owning a vault and a tracked resource with metadata.
+    test.store()
+        .with_write_tx(|tx| {
+            tx.substates_upsert_root(
+                VersionedSubstateIdRef::new(&pool_addr, SubstateVersion::ZERO),
+                HashSet::from([pool_vault_substate_id.clone()]),
+                None,
+                None,
+            )?;
+            tx.substates_upsert_child(
+                &pool_addr,
+                VersionedSubstateIdRef::new(&pool_vault_substate_id, SubstateVersion::ZERO),
+                HashSet::from([STEALTH_TARI_RESOURCE_ADDRESS.into()]),
+            )?;
+            tx.substates_upsert_root(
+                VersionedSubstateIdRef::new(&custom_resource_id, SubstateVersion::ZERO),
+                HashSet::from([resource_ref.clone()]),
+                Some("CustomToken".to_string()),
+                Some(resource_template),
+            )
+        })
+        .unwrap();
+
+    let finalized = test
+        .sdk()
+        .transaction_api()
+        .check_and_store_finalized_transaction(transaction_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(finalized.status, TransactionStatus::Accepted);
+
+    let updated_vault = test
+        .sdk()
+        .substate_api()
+        .get_substate(&pool_vault_substate_id)
+        .expect("mutated non-account vault must remain tracked after commit_diff");
+    assert_eq!(updated_vault.substate_id.version(), SubstateVersion::new(1));
+    assert_eq!(updated_vault.parent_address, Some(pool_addr.clone()));
+    assert_eq!(
+        updated_vault.referenced_substates,
+        vec![SubstateId::Resource(STEALTH_TARI_RESOURCE_ADDRESS)]
+    );
+
+    let deps = test
+        .sdk()
+        .substate_api()
+        .load_dependent_substates(&[&pool_addr])
+        .unwrap();
+    assert!(deps.contains(&SubstateRequirement::with_version(
+        pool_vault_substate_id,
+        SubstateVersion::new(1),
+    )));
+    assert!(deps.contains(&SubstateRequirement::unversioned(
+        SubstateId::Resource(STEALTH_TARI_RESOURCE_ADDRESS),
+    )));
+
+    let updated_resource = test
+        .sdk()
+        .substate_api()
+        .get_substate(&custom_resource_id)
+        .expect("mutated resource must remain tracked");
+    assert_eq!(updated_resource.substate_id.version(), SubstateVersion::new(1));
+    assert_eq!(updated_resource.referenced_substates, vec![resource_ref]);
+    assert_eq!(updated_resource.module_name.as_deref(), Some("CustomToken"));
+    assert_eq!(updated_resource.template_address, Some(resource_template));
 }

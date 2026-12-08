@@ -42,3 +42,42 @@ export function applyClaimSuccess(
     deps.setOotleAddress(resp.address);
   }
 }
+
+export type ClaimButtonState = "claimed" | "checking" | "empty" | "claiming" | "ready";
+
+export function isAccountClaimed(
+  accountAddress: string,
+  persistedClaimedAccounts: readonly string[],
+  sessionClaimedAccounts: ReadonlySet<string>,
+): boolean {
+  return sessionClaimedAccounts.has(accountAddress) || persistedClaimedAccounts.includes(accountAddress);
+}
+
+export function resolveClaimButtonState(params: {
+  hasClaimed: boolean;
+  isCheckingClaimed: boolean;
+  isClaimingCurrentAccount: boolean;
+  faucetIsEmpty: boolean;
+}): ClaimButtonState {
+  if (params.hasClaimed) {
+    return "claimed";
+  }
+  if (params.isCheckingClaimed) {
+    return "checking";
+  }
+  if (params.faucetIsEmpty) {
+    return "empty";
+  }
+  if (params.isClaimingCurrentAccount) {
+    return "claiming";
+  }
+  return "ready";
+}
+
+export function tryBeginClaim(activeClaimRef: { current: string | null }, accountAddress: string): boolean {
+  if (activeClaimRef.current !== null) {
+    return false;
+  }
+  activeClaimRef.current = accountAddress;
+  return true;
+}

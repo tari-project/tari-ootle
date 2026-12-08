@@ -33,13 +33,21 @@ import useAccountStore, { setAccount, setOotleAddress } from "@store/accountStor
 import { AccountsCreateFreeTestCoinsResponse, substateIdToString } from "@tari-project/ootle-ts-bindings";
 import { settingsGet, settingsSet } from "@utils/json_rpc";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { applyClaimSuccess, markAccountClaimed } from "./claimCoinsHelpers";
+import {
+  applyClaimSuccess,
+  isAccountClaimed,
+  markAccountClaimed,
+  resolveClaimButtonState,
+  tryBeginClaim,
+} from "./claimCoinsHelpers";
 
 function ClaimCoinsButton() {
-  const { mutate: claimTestnetFaucetFunds, isPending } = useAccountsCreateFreeTestCoins();
+  const { mutate: claimTestnetFaucetFunds } = useAccountsCreateFreeTestCoins();
   const account = useAccountStore((s) => s.account);
   const { showError, showSuccess } = useErrorNotification();
   const [hasClaimed, setHasClaimed] = useState(false);
+  const [isCheckingClaimed, setIsCheckingClaimed] = useState(false);
+  const [claimingAccount, setClaimingAccount] = useState<string | null>(null);
   const { data: walletInfo } = useWalletInfo();
   const isTestnet = !!walletInfo && walletInfo.network !== "mainnet";
 
@@ -49,20 +57,44 @@ function ClaimCoinsButton() {
   const accountAddress = account ? substateIdToString(account.component_address) : null;
   const activeAccountRef = useRef<string | null>(accountAddress);
   activeAccountRef.current = accountAddress;
-  const { data: faucet } = useFaucetBalance(isTestnet && !!accountAddress && !hasClaimed);
+  const mountedRef = useRef(true);
+  const claimingAccountRef = useRef<string | null>(null);
+  const sessionClaimedRef = useRef<Set<string>>(new Set());
+  const { data: faucet } = useFaucetBalance(isTestnet && !!accountAddress && !hasClaimed && !isCheckingClaimed);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!accountAddress) {
+      setHasClaimed(false);
+      setIsCheckingClaimed(false);
+      return;
+    }
+    if (sessionClaimedRef.current.has(accountAddress)) {
+      setHasClaimed(true);
+      setIsCheckingClaimed(false);
+      return;
+    }
     setHasClaimed(false);
-    if (!accountAddress) return;
+    setIsCheckingClaimed(true);
     let cancelled = false;
     settingsGet()
       .then((res) => {
         if (!cancelled) {
-          setHasClaimed(res.claimed_accounts.includes(accountAddress));
+          setHasClaimed(isAccountClaimed(accountAddress, res.claimed_accounts, sessionClaimedRef.current));
+          setIsCheckingClaimed(false);
         }
       })
       .catch(() => {
-        if (!cancelled) setHasClaimed(false);
+        if (!cancelled) {
+          setHasClaimed(sessionClaimedRef.current.has(accountAddress));
+          setIsCheckingClaimed(false);
+        }
       });
     return () => {
       cancelled = true;
@@ -70,10 +102,15 @@ function ClaimCoinsButton() {
   }, [accountAddress]);
 
   const markClaimed = useCallback(async (targetAddress: string) => {
+    sessionClaimedRef.current.add(targetAddress);
     try {
       await markAccountClaimed(targetAddress, {
         getActiveAccount: () => activeAccountRef.current,
-        setHasClaimed,
+        setHasClaimed: (claimed) => {
+          if (mountedRef.current) {
+            setHasClaimed(claimed);
+          }
+        },
         getSettings: settingsGet,
         saveClaimedAccounts: (claimed_accounts) =>
           settingsSet({
@@ -100,6 +137,10 @@ function ClaimCoinsButton() {
 
   const onClaimFreeCoins = () => {
     const claimedAddress = accountAddress;
+    if (!tryBeginClaim(claimingAccountRef, claimedAddress)) {
+      return;
+    }
+    setClaimingAccount(claimedAddress);
     claimTestnetFaucetFunds(
       {
         account: { ComponentAddress: claimedAddress },
@@ -116,7 +157,9 @@ function ClaimCoinsButton() {
             setOotleAddress,
           });
           void markClaimed(claimedAddress);
-          showSuccess("Successfully claimed testnet coins!");
+          if (mountedRef.current && activeAccountRef.current === claimedAddress) {
+            showSuccess("Successfully claimed testnet coins!");
+          }
           await queryClient.invalidateQueries({
             predicate: (query) => {
               const key = query.queryKey[0];
@@ -129,20 +172,40 @@ function ClaimCoinsButton() {
         },
         onError: (error: any) => {
           console.error("Error claiming coins:", error);
+          if ((error?.cause as any)?.code === 1001) {
+            void markClaimed(claimedAddress);
+          }
+          if (!mountedRef.current || activeAccountRef.current !== claimedAddress) {
+            return;
+          }
           if ((error?.cause as any)?.code === 1002) {
             showError("The testnet faucet is empty. Burn on L1 to claim tTARI instead.");
           } else if ((error?.cause as any)?.code === 1001) {
-            void markClaimed(claimedAddress);
             showError("You have already claimed your testnet funds. Each account can only claim once.");
           } else {
             showError(error?.message || "Failed to claim testnet funds. Please try again.");
+          }
+        },
+        onSettled: () => {
+          if (claimingAccountRef.current === claimedAddress) {
+            claimingAccountRef.current = null;
+          }
+          if (mountedRef.current) {
+            setClaimingAccount((prev) => (prev === claimedAddress ? null : prev));
           }
         },
       },
     );
   };
 
-  if (hasClaimed) {
+  const buttonState = resolveClaimButtonState({
+    hasClaimed,
+    isCheckingClaimed,
+    isClaimingCurrentAccount: claimingAccount === accountAddress,
+    faucetIsEmpty,
+  });
+
+  if (buttonState === "claimed") {
     return (
       <Button variant="outlined" disabled startIcon={<CheckCircleOutlineIcon />} size={isLg ? "large" : "small"}>
         Already Claimed
@@ -150,7 +213,7 @@ function ClaimCoinsButton() {
     );
   }
 
-  if (faucetIsEmpty) {
+  if (buttonState === "empty") {
     return (
       <Tooltip title="The testnet faucet is empty. Burn on L1 to claim tTARI instead.">
         <span>
@@ -162,9 +225,17 @@ function ClaimCoinsButton() {
     );
   }
 
+  const isDisabled = buttonState === "checking" || buttonState === "claiming";
+  const label = buttonState === "claiming" ? "Claiming..." : "Claim Testnet Funds";
+
   return (
-    <Button variant="outlined" onClick={() => onClaimFreeCoins()} disabled={isPending} size={isLg ? "large" : "small"}>
-      {isPending ? "Claiming..." : "Claim Testnet Funds"}
+    <Button
+      variant="outlined"
+      onClick={() => onClaimFreeCoins()}
+      disabled={isDisabled || claimingAccount !== null}
+      size={isLg ? "large" : "small"}
+    >
+      {label}
     </Button>
   );
 }

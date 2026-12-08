@@ -690,7 +690,12 @@ impl PendingTransaction {
             },
         }
 
-        let _outcome = self.watch_trusting().await?;
+        if let TransactionOutcome::Reject(reason) = self.watch_trusting().await? {
+            return Err(PendingTransactionError::TransactionRejected {
+                tx_id: self.tx_id,
+                reason: reason.to_string(),
+            });
+        }
 
         let receipt = self
             .try_get_transaction_receipt()
@@ -940,5 +945,65 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(500), active).await.is_err(),
             "stale deadline from dropped watch timed out the active watch early"
         );
+    }
+
+    #[tokio::test]
+    async fn trusting_get_receipt_returns_transaction_rejected_when_pending_tx_aborts() {
+        use tari_ootle_common_types::engine_types::commit_result::RejectReason;
+
+        let sets = sets();
+        let indexer = TestIndexer::spawn(&sets, 3).await;
+        let client = Arc::new(tari_indexer_client::connect_rest(indexer.url()).unwrap());
+        let verifier = Arc::new(IndexerVerifier::new(
+            Arc::downgrade(&client),
+            NETWORK,
+            IndexerTrust::Trust,
+        ));
+        let paused = Paused::default();
+        let mut waiter = paused.waiter();
+        let indexer_for_stream = indexer.clone();
+        let sets_for_stream = sets;
+        let stream = Box::pin(async_stream::stream! {
+            waiter.wait_unpaused().await;
+            let mut result = committed_result(TRANSACTION_ID, &sets_for_stream[4]);
+            result.receipt = None;
+            let IndexerTransactionFinalizedResult::Finalized {
+                final_decision,
+                execution_result,
+                ..
+            } = &mut result.result
+            else {
+                panic!("expected finalized result");
+            };
+            *final_decision = Decision::Abort(AbortReason::ExecutionFailure);
+            let mut exec = execution_result.as_ref().unwrap().decode().unwrap();
+            exec.finalize.result = TransactionResult::Reject(RejectReason::execution_failure_unclassified("boom"));
+            *execution_result = Some(Encoded::encode(&exec).unwrap());
+            indexer_for_stream.set_result(TRANSACTION_ID, result);
+
+            let event = TransactionFinalizedEvent {
+                transaction_id: TRANSACTION_ID,
+                outcome: FinalizeOutcome::FeeIntentCommit,
+            };
+            yield Ok(sse::Event {
+                event_type: "TransactionFinalized".to_string(),
+                data: serde_json::to_string(&event).unwrap(),
+                last_event_id: None,
+                retry: None,
+            });
+            std::future::pending::<()>().await;
+        });
+        let watcher = TransactionWatcher::new(stream, paused).spawn();
+        let pending = PendingTransaction::new(watcher, Arc::downgrade(&client), verifier, TRANSACTION_ID)
+            .with_timeout(Duration::from_secs(2));
+
+        let err = pending.get_receipt().await.unwrap_err();
+        match err {
+            PendingTransactionError::TransactionRejected { tx_id, reason } => {
+                assert_eq!(tx_id, TRANSACTION_ID);
+                assert!(reason.contains("boom"), "unexpected reason: {reason}");
+            },
+            other => panic!("expected TransactionRejected, got {other:?}"),
+        }
     }
 }

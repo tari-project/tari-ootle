@@ -32,7 +32,11 @@ import { useTheme } from "@mui/material/styles";
 import useAccountStore, { setAccount, setOotleAddress } from "@store/accountStore";
 import { FormEvent, useEffect, useState } from "react";
 import { Form, Navigate } from "react-router-dom";
-import { resolveOnboardingView } from "./onboardingHelpers";
+import {
+  formatOnboardingCreateError,
+  normalizeOnboardingAccountName,
+  resolveOnboardingView,
+} from "./onboardingHelpers";
 
 function Onboarding() {
   const { mutate, isPending } = useAccountsCreate();
@@ -90,19 +94,24 @@ function Onboarding() {
     return <Loading />;
   }
 
+  const trimmedAccountName = normalizeOnboardingAccountName(accountFormState.accountName);
+
   const handleCreateAccount = (e: FormEvent) => {
     e.preventDefault();
+    if (isPending || !trimmedAccountName) {
+      return;
+    }
     mutate(
       {
-        accountName: accountFormState.accountName,
+        accountName: trimmedAccountName,
       },
       {
         onSuccess: (resp) => {
           setAccount(resp.account);
           setOotleAddress(resp.address);
         },
-        onError: (e) => {
-          setPopup({ title: "Account create failed: " + e, error: true });
+        onError: (err) => {
+          setPopup({ title: "Account create failed: " + formatOnboardingCreateError(err), error: true });
         },
       },
     );
@@ -175,7 +184,7 @@ function Onboarding() {
                 onChange={onAccountChange}
                 style={{ flexGrow: 1 }}
               />
-              <Button variant="contained" type="submit">
+              <Button variant="contained" type="submit" disabled={isPending || !trimmedAccountName}>
                 Create Account
               </Button>
             </Form>

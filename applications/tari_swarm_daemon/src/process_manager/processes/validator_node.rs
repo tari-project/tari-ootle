@@ -8,13 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::bail;
+use anyhow::{anyhow, bail};
 use log::info;
 use tari_validator_node_client::{
     ValidatorNodeClient,
     types::{LayerOneTransactionParams, PrepareLayerOneTransactionRequest},
 };
-use tokio::time::sleep;
+use tokio::time::{self, sleep};
 use url::Url;
 
 use crate::process_manager::Instance;
@@ -139,13 +139,86 @@ where
 {
     let start = Instant::now();
     loop {
-        if start.elapsed() > timeout {
+        let Some(remaining) = timeout.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) else {
             bail!("Operation timed out");
-        }
+        };
 
-        match f().await? {
+        let outcome = time::timeout(remaining, f())
+            .await
+            .map_err(|_| anyhow!("Operation timed out"))??;
+
+        match outcome {
             ControlFlow::Break(result) => return Ok(result),
-            ControlFlow::Continue(_) => sleep(Duration::from_secs(1)).await,
+            ControlFlow::Continue(_) => {
+                let Some(remaining) = timeout.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) else {
+                    bail!("Operation timed out");
+                };
+                sleep(Duration::from_secs(1).min(remaining)).await;
+            },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn attempt_times_out_when_inner_future_hangs() {
+        let result = time::timeout(
+            Duration::from_secs(1),
+            attempt(Duration::from_millis(50), || {
+                future::pending::<anyhow::Result<ControlFlow<()>>>()
+            }),
+        )
+        .await
+        .expect("attempt must enforce its own deadline");
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("Operation timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn attempt_caps_retry_sleep_to_remaining_timeout() {
+        let start = Instant::now();
+        let err = attempt(Duration::from_millis(50), || async {
+            Ok(ControlFlow::<()>::Continue(()))
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Operation timed out"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "attempt overslept past timeout: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn attempt_rejects_zero_timeout_without_invoking_closure() {
+        let err = attempt(Duration::ZERO, || async {
+            panic!("closure should not be called when timeout is zero");
+            #[allow(unreachable_code)]
+            Ok(ControlFlow::<()>::Break(()))
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Operation timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn attempt_returns_break_value_and_propagates_inner_error() {
+        let value = attempt(Duration::from_secs(1), || async { Ok(ControlFlow::Break(42)) })
+            .await
+            .unwrap();
+        assert_eq!(value, 42);
+
+        let err = attempt(Duration::from_secs(1), || async {
+            Err::<ControlFlow<u32>, _>(anyhow!("boom"))
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("boom"), "{err}");
     }
 }

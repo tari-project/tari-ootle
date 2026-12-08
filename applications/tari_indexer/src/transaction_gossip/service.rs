@@ -43,16 +43,28 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 /// verdict that propagates the transaction onward. Being in the mesh without forwarding would
 /// occupy slots in its peers' meshes and black-hole propagation through them.
 pub struct TransactionGossipService<TStore, TValidator> {
+    rx_gossip: mpsc::Receiver<GossipMessage>,
+    processor: GossipBatchProcessor<TStore, TValidator>,
+}
+
+struct GossipBatchProcessor<TStore, TValidator> {
     store: TStore,
     epoch_manager: EpochManagerHandle<PeerAddress>,
     validator: TValidator,
     max_validity_epochs: u64,
     networking: NetworkingHandle<TariMessagingSpec>,
-    rx_gossip: mpsc::Receiver<GossipMessage>,
     codec: TransactionGossipCodec,
     pending: Vec<Transaction>,
     #[cfg(feature = "metrics")]
     metrics: TransactionGossipMetrics,
+}
+
+trait GossipBatchHandler {
+    type Message;
+
+    fn pending_len(&self) -> usize;
+    async fn handle_message(&mut self, msg: Self::Message);
+    async fn flush(&mut self);
 }
 
 impl<TStore, TValidator> TransactionGossipService<TStore, TValidator>
@@ -70,16 +82,18 @@ where
         #[cfg(feature = "metrics")] metrics: TransactionGossipMetrics,
     ) -> Self {
         Self {
-            store,
-            epoch_manager,
-            validator,
-            max_validity_epochs,
-            networking,
             rx_gossip,
-            codec: TransactionGossipCodec::new(),
-            pending: Vec::with_capacity(BATCH_SIZE),
-            #[cfg(feature = "metrics")]
-            metrics,
+            processor: GossipBatchProcessor {
+                store,
+                epoch_manager,
+                validator,
+                max_validity_epochs,
+                networking,
+                codec: TransactionGossipCodec::new(),
+                pending: Vec::with_capacity(BATCH_SIZE),
+                #[cfg(feature = "metrics")]
+                metrics,
+            },
         }
     }
 
@@ -97,45 +111,64 @@ where
         // network has long passed, refusing valid transactions and withholding them from the mesh.
         tokio::select! {
             _ = shutdown.wait() => return Ok(()),
-            result = self.epoch_manager.wait_for_initial_scanning_to_complete() => result?,
+            result = self.processor.epoch_manager.wait_for_initial_scanning_to_complete() => result?,
         }
 
-        self.networking.subscribe_topic(transaction_topic()).await?;
+        self.processor.networking.subscribe_topic(transaction_topic()).await?;
         info!(target: LOG_TARGET, "📥 Subscribed to transaction gossip on '{}'", transaction_topic());
 
-        let mut flush_interval = time::interval(FLUSH_INTERVAL);
-        flush_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-        // The first tick of an interval resolves immediately. Taking it here means the first
-        // buffered transaction gets a full flush window rather than being written on its own.
-        flush_interval.tick().await;
-
-        loop {
-            tokio::select! {
-                _ = shutdown.wait() => {
-                    info!(target: LOG_TARGET, "📥 Transaction gossip service was shutdown.");
-                    self.flush().await;
-                    break;
-                },
-                maybe_msg = self.rx_gossip.recv() => {
-                    let Some(msg) = maybe_msg else {
-                        info!(target: LOG_TARGET, "📥 Transaction gossip channel closed.");
-                        self.flush().await;
-                        break;
-                    };
-                    self.handle_message(msg).await;
-                    if self.pending.len() >= BATCH_SIZE {
-                        self.flush().await;
-                        flush_interval.reset();
-                    }
-                },
-                _ = flush_interval.tick(), if !self.pending.is_empty() => {
-                    self.flush().await;
-                    flush_interval.reset();
-                },
-            }
-        }
-
+        run_batch_loop(&mut self.rx_gossip, shutdown, &mut self.processor).await;
         Ok(())
+    }
+}
+
+async fn run_batch_loop<T, H>(rx_gossip: &mut mpsc::Receiver<T>, shutdown: &mut ShutdownSignal, handler: &mut H)
+where H: GossipBatchHandler<Message = T> {
+    let mut flush_interval = time::interval(FLUSH_INTERVAL);
+    flush_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+
+    loop {
+        let has_pending = handler.pending_len() > 0;
+        tokio::select! {
+            _ = shutdown.wait() => {
+                info!(target: LOG_TARGET, "📥 Transaction gossip service was shutdown.");
+                handler.flush().await;
+                break;
+            },
+            maybe_msg = rx_gossip.recv() => {
+                let Some(msg) = maybe_msg else {
+                    info!(target: LOG_TARGET, "📥 Transaction gossip channel closed.");
+                    handler.flush().await;
+                    break;
+                };
+                let was_empty = handler.pending_len() == 0;
+                handler.handle_message(msg).await;
+                if handler.pending_len() >= BATCH_SIZE {
+                    handler.flush().await;
+                    flush_interval.reset();
+                } else if was_empty && handler.pending_len() > 0 {
+                    // Start a fresh flush window when the buffer transitions from empty to non-empty so
+                    // an expired idle interval does not flush the first transaction of a burst at 0ms.
+                    flush_interval.reset();
+                }
+            },
+            _ = flush_interval.tick(), if has_pending => {
+                handler.flush().await;
+                flush_interval.reset();
+            },
+        }
+    }
+}
+
+impl<TStore, TValidator> GossipBatchHandler for GossipBatchProcessor<TStore, TValidator>
+where
+    TStore: IndexerStore + Clone,
+    TValidator: Validator<Transaction, Context = Epoch, Error = TransactionValidationError> + Send + Sync + 'static,
+{
+    type Message = GossipMessage;
+
+    fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 
     async fn handle_message(&mut self, msg: GossipMessage) {
@@ -227,7 +260,13 @@ where
             },
         }
     }
+}
 
+impl<TStore, TValidator> GossipBatchProcessor<TStore, TValidator>
+where
+    TStore: IndexerStore + Clone,
+    TValidator: Validator<Transaction, Context = Epoch, Error = TransactionValidationError> + Send + Sync + 'static,
+{
     /// The furthest out a retention key can honestly sit: the last epoch a transaction admitted now
     /// could still be sequenced in.
     fn retention_ceiling(&self) -> Epoch {
@@ -253,5 +292,77 @@ where
         {
             warn!(target: LOG_TARGET, "Failed to report gossip validation result: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tari_shutdown::Shutdown;
+
+    use super::*;
+
+    struct FakeHandler {
+        pending: Vec<u32>,
+        flushes: Arc<Mutex<Vec<Vec<u32>>>>,
+    }
+
+    impl GossipBatchHandler for FakeHandler {
+        type Message = u32;
+
+        fn pending_len(&self) -> usize {
+            self.pending.len()
+        }
+
+        async fn handle_message(&mut self, msg: u32) {
+            self.pending.push(msg);
+        }
+
+        async fn flush(&mut self) {
+            if !self.pending.is_empty() {
+                let batch = mem::take(&mut self.pending);
+                self.flushes.lock().unwrap().push(batch);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn burst_after_idle_gap_waits_full_flush_interval() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let shutdown = Shutdown::new();
+        let mut signal = shutdown.to_signal();
+        let flushes = Arc::new(Mutex::new(Vec::new()));
+        let mut handler = FakeHandler {
+            pending: Vec::new(),
+            flushes: flushes.clone(),
+        };
+
+        let loop_handle = task::spawn(async move {
+            run_batch_loop(&mut rx, &mut signal, &mut handler).await;
+        });
+
+        // Let the loop enter select! and sit idle longer than FLUSH_INTERVAL so the interval expires.
+        task::yield_now().await;
+        time::advance(FLUSH_INTERVAL * 2).await;
+        task::yield_now().await;
+
+        // First message after idle gap must start a fresh FLUSH_INTERVAL window rather than flushing at 0ms.
+        tx.send(1).await.unwrap();
+        task::yield_now().await;
+        time::advance(Duration::from_millis(100)).await;
+        task::yield_now().await;
+        assert!(flushes.lock().unwrap().is_empty());
+
+        // Subsequent messages in the burst coalesce into the same batch and flush once the window elapses.
+        tx.send(2).await.unwrap();
+        tx.send(3).await.unwrap();
+        task::yield_now().await;
+        time::advance(Duration::from_millis(400)).await;
+        task::yield_now().await;
+        assert_eq!(*flushes.lock().unwrap(), vec![vec![1, 2, 3]]);
+
+        drop(tx);
+        loop_handle.await.unwrap();
     }
 }

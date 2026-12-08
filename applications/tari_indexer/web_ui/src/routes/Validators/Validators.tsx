@@ -1,7 +1,7 @@
 //  Copyright 2026. The Tari Project
 //  SPDX-License-Identifier: BSD-3-Clause
 
-import Box from "@mui/material/Box";
+import Alert from "@mui/material/Alert";
 import Card from "@mui/material/Card";
 import CardContent from "@mui/material/CardContent";
 import Chip from "@mui/material/Chip";
@@ -208,13 +208,16 @@ function ValidatorCard({ entry, nowSec }: { entry: RosterEntry; nowSec: number }
 }
 
 function Validators() {
-  const [epoch, setEpoch] = useState<Epoch | null>(null);
-  const [roster, setRoster] = useState<ValidatorInfo[] | null>(null);
-  const [statuses, setStatuses] = useState<ValidatorStatus[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [pollState, setPollState] = useState<ValidatorsPollState<Epoch, ValidatorInfo, ValidatorStatus>>(() =>
+    initialValidatorsPollState(),
+  );
   const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
   const mountedRef = useRef(false);
   const inFlightRef = useRef(false);
+  const pollStateRef = useRef(pollState);
+  pollStateRef.current = pollState;
+
+  const { epoch, roster, statuses, error, statsError } = pollState;
 
   const fetch = useCallback(async () => {
     if (inFlightRef.current) {
@@ -222,23 +225,16 @@ function Validators() {
     }
     inFlightRef.current = true;
     try {
-      try {
-        const validatorsResp = await listValidators();
-        setEpoch(validatorsResp.epoch);
-        setRoster(validatorsResp.validators);
-        setError(null);
-      } catch (e) {
-        console.error(e);
-        setError("Failed to load validators");
-        return;
-      }
-      try {
-        const statsResp = await getNetworkStats();
-        setStatuses(statsResp.validators);
-      } catch (e) {
-        // The roster renders without liveness snapshots; just log
-        console.error(e);
-      }
+      await pollValidatorsOnce(pollStateRef.current, {
+        listValidators,
+        getNetworkStats,
+        isMounted: () => mountedRef.current,
+        onState: (next) => {
+          pollStateRef.current = next;
+          setPollState(next);
+        },
+        onErrorLog: (err) => console.error(err),
+      });
     } finally {
       inFlightRef.current = false;
     }
@@ -295,25 +291,39 @@ function Validators() {
       </Grid>
       <Grid size={12}>
         <StyledPaper>
-          {error ? (
-            <Typography color="error">{error}</Typography>
+          {error && entries === null ? (
+            <Alert severity="error">{error}</Alert>
           ) : entries === null ? (
             <Typography color="text.secondary">Loading…</Typography>
-          ) : entries.length === 0 ? (
-            <Typography color="text.secondary">No validators are registered for the current epoch.</Typography>
           ) : (
             <>
-              <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 2 }}>
-                {epoch !== null && <Chip label={`Epoch ${epoch}`} size="small" />}
-                <Chip label={`${entries.length} validator${entries.length === 1 ? "" : "s"}`} size="small" />
-              </Stack>
-              <Grid container spacing={2}>
-                {entries.map((entry) => (
-                  <Grid key={entry.validator.public_key} size={{ xs: 12, sm: 6, md: 4, lg: 3 }}>
-                    <ValidatorCard entry={entry} nowSec={nowSec} />
+              {error && (
+                <Alert severity="error" sx={{ mb: 2 }}>
+                  {error}
+                </Alert>
+              )}
+              {statsError && (
+                <Alert severity="warning" sx={{ mb: 2 }}>
+                  {statsError}
+                </Alert>
+              )}
+              {entries.length === 0 ? (
+                <Typography color="text.secondary">No validators are registered for the current epoch.</Typography>
+              ) : (
+                <>
+                  <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 2 }}>
+                    {epoch !== null && <Chip label={`Epoch ${epoch}`} size="small" />}
+                    <Chip label={`${entries.length} validator${entries.length === 1 ? "" : "s"}`} size="small" />
+                  </Stack>
+                  <Grid container spacing={2}>
+                    {entries.map((entry) => (
+                      <Grid key={entry.validator.public_key} size={{ xs: 12, sm: 6, md: 4, lg: 3 }}>
+                        <ValidatorCard entry={entry} nowSec={nowSec} />
+                      </Grid>
+                    ))}
                   </Grid>
-                ))}
-              </Grid>
+                </>
+              )}
             </>
           )}
         </StyledPaper>

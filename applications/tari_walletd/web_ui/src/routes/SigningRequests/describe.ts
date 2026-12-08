@@ -70,6 +70,28 @@ function integer(value: unknown): bigint {
   throw new Error("argument is not an integer");
 }
 
+function nonNegativeInteger(value: unknown): bigint {
+  const n = integer(value);
+  if (n < 0n) {
+    throw new Error("argument is negative");
+  }
+  return n;
+}
+
+function publicKeyHex(value: unknown): string {
+  if (value instanceof Uint8Array && value.length > 0) {
+    return toHexString(value);
+  }
+  if (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((b) => typeof b === "number" && Number.isInteger(b) && b >= 0 && b <= 255)
+  ) {
+    return toHexString(value);
+  }
+  throw new Error("council member is not a byte array");
+}
+
 function formatBps(bps: bigint): string {
   const whole = bps / 100n;
   const frac = (bps % 100n).toString().padStart(2, "0");
@@ -103,25 +125,34 @@ export function describeGovernanceCall(instruction: Instruction, blobs: Blobs): 
   try {
     switch (method) {
       case "set_burn_rate": {
-        const rate = integer(argValue(args[0], blobs));
-        const epoch = integer(argValue(args[1], blobs));
+        if (args.length !== 2) {
+          throw new Error("unexpected argument count");
+        }
+        const rate = nonNegativeInteger(argValue(args[0], blobs));
+        const epoch = nonNegativeInteger(argValue(args[1], blobs));
         return {
           headline: `Set the exhaust burn rate to ${formatBps(rate)} (${rate} bps) from epoch ${epoch}`,
           details: [],
         };
       }
       case "set_council": {
-        const threshold = integer(argValue(args[0], blobs));
+        if (args.length !== 2) {
+          throw new Error("unexpected argument count");
+        }
+        const threshold = nonNegativeInteger(argValue(args[0], blobs));
         const council = argValue(args[1], blobs);
         if (!Array.isArray(council)) {
           throw new Error("council is not a list");
         }
         return {
           headline: `Replace the council: ${threshold} of ${council.length} members must sign from now on`,
-          details: council.map((member) => toHexString(member)),
+          details: council.map((member) => publicKeyHex(member)),
         };
       }
       case "retire":
+        if (args.length !== 0) {
+          throw new Error("unexpected argument count");
+        }
         return {
           headline: "Retire burn-rate governance: the council is dismissed and the release schedule sets the rate",
           details: [],

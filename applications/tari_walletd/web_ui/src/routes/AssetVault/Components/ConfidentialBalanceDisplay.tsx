@@ -31,9 +31,9 @@ import useAccountStore from "@store/accountStore";
 import { Account } from "@tari-project/ootle-ts-bindings";
 import { substateIdToString } from "@utils/helpers";
 import { IoEyeOffOutline, IoEyeOutline } from "react-icons/io5";
-import { formatXtrBalance } from "./xtrBalanceHelpers";
+import { formatResourceBalance } from "./xtrBalanceHelpers";
 
-export default function ConfidentialBalanceDisplay() {
+export default function ConfidentialBalanceDisplay({ resourceAddress }: { resourceAddress?: string }) {
   const showBalance = useAccountStore((state) => state.showBalance);
   const setShowBalance = useAccountStore((state) => state.setShowBalance);
   const account = useAccountStore((state) => state.account);
@@ -41,16 +41,23 @@ export default function ConfidentialBalanceDisplay() {
   if (!account) return <></>;
 
   return (
-    <ConfidentialBalanceDisplayInner account={account} showBalance={showBalance} setShowBalance={setShowBalance} />
+    <ConfidentialBalanceDisplayInner
+      account={account}
+      resourceAddress={resourceAddress}
+      showBalance={showBalance}
+      setShowBalance={setShowBalance}
+    />
   );
 }
 
 function ConfidentialBalanceDisplayInner({
   account,
+  resourceAddress,
   showBalance,
   setShowBalance,
 }: {
   account: Account;
+  resourceAddress?: string;
   showBalance: boolean;
   setShowBalance: (show: boolean) => void;
 }) {
@@ -63,7 +70,8 @@ function ConfidentialBalanceDisplayInner({
     isLoading: balancesIsLoading,
   } = useAccountsGetBalances(substateIdToString(account.component_address));
 
-  const { formattedBalance, symbol } = formatXtrBalance(balancesData?.balances, {
+  const { formattedBalance, symbol } = formatResourceBalance(balancesData?.balances, {
+    resourceAddress,
     mode: "confidential",
     showBalance,
     isLoading: balancesIsLoading,

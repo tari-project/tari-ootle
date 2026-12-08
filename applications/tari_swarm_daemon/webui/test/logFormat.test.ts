@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { normalise, parse } from "../src/routes/logFormat.ts";
+import { normalise, parse, toEntries } from "../src/routes/logFormat.ts";
 
 const T = "2026-01-01T00:00:00.123456Z";
 
@@ -91,5 +91,60 @@ describe("parse", () => {
       lines.map((line) => line.level),
       ["WARN", "ERROR"],
     );
+  });
+});
+
+describe("toEntries", () => {
+  it("keeps consecutive panics without blank lines as distinct entries", () => {
+    const lines = parse(
+      [
+        "thread 'worker-1' panicked at src/a.rs:10:5:",
+        "first panic",
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+        "thread 'worker-2' panicked at src/b.rs:20:5:",
+        "second panic",
+      ].join("\n") + "\n",
+      0,
+    );
+    const entries = toEntries(lines);
+    assert.equal(entries.length, 2);
+    assert.equal(entries[0].length, 3);
+    assert.equal(entries[1].length, 2);
+    assert.match(entries[0][0].text, /worker-1/);
+    assert.match(entries[1][0].text, /worker-2/);
+  });
+
+  it("terminates a panic block when a bare-level log line arrives without a blank line", () => {
+    const lines = parse(
+      [
+        "thread 'main' panicked at src/main.rs:5:1:",
+        "boom",
+        "12:01 DEBUG noisy detail",
+        "[target] WARN recovered",
+      ].join("\n") + "\n",
+      0,
+    );
+    const entries = toEntries(lines);
+    assert.equal(entries.length, 3);
+    assert.equal(entries[0].length, 2);
+    assert.equal(entries[0][0].level, null);
+    assert.equal(entries[1].length, 1);
+    assert.equal(entries[1][0].level, "DEBUG");
+    assert.equal(entries[2].length, 1);
+    assert.equal(entries[2][0].level, "WARN");
+  });
+
+  it("still groups blank-line-terminated backtraces into one panic entry", () => {
+    const lines = parse(
+      ["thread 'main' panicked at src/main.rs:5:1:", "stack backtrace:", "   0: main", "", "trailing line"].join(
+        "\n",
+      ) + "\n",
+      0,
+    );
+    const entries = toEntries(lines);
+    assert.equal(entries.length, 3);
+    assert.equal(entries[0].length, 3);
+    assert.equal(entries[1][0].text, "");
+    assert.equal(entries[2][0].text, "trailing line");
   });
 });

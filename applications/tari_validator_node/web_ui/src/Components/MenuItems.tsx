@@ -102,7 +102,7 @@ const mainItems = [
 
 const MainMenu = mainItems.map(({ title, icon, activeIcon, link }) => {
   return (
-    <NavLink to={link} key={title} style={{ textDecoration: "none" }}>
+    <NavLink to={link} end={isExactNavLink(link)} key={title} style={{ textDecoration: "none" }}>
       {({ isActive }) => (
         <ListItemButton
           sx={{

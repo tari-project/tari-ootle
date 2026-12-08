@@ -72,11 +72,14 @@ export function shortenSubstateId(
 }
 
 export function shortenString(string: string, start: number = 8, end: number = 8) {
+  const safeStart = Math.max(0, start);
+  const safeEnd = Math.max(0, end);
   // The number 3 is from the characters for ellipsis
-  if (string.length < start + end + 3) {
+  if (string.length < safeStart + safeEnd + 3) {
     return string;
   }
-  return string.substring(0, start) + "..." + string.slice(-end);
+  const tail = safeEnd > 0 ? string.slice(-safeEnd) : "";
+  return string.substring(0, safeStart) + "..." + tail;
 }
 
 export function rejectReasonToString(reason: RejectReason | null): string {

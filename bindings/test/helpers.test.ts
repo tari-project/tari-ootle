@@ -47,6 +47,14 @@ describe("shortenString", () => {
     expect(shortenString("abcdefghij", 4, 4)).toBe("abcdefghij");
     expect(shortenString("abcdefghijk", 4, 4)).toBe("abcd...hijk");
   });
+
+  it("handles zero and negative start or end lengths without repeating the full string", () => {
+    expect(shortenString("0123456789abcdef", 4, 0)).toBe("0123...");
+    expect(shortenString("0123456789abcdef", 0, 4)).toBe("...cdef");
+    expect(shortenString("0123456789abcdef", 0, 0)).toBe("...");
+    expect(shortenString("ab", 0, 0)).toBe("ab");
+    expect(shortenString("0123456789abcdef", -3, -2)).toBe("...");
+  });
 });
 
 describe("shortenSubstateId", () => {
@@ -87,6 +95,10 @@ describe("shortenSubstateId", () => {
 
   it("returns a value without a prefix separator unchanged", () => {
     expect(shortenSubstateId("no-underscore-here")).toBe("no-underscore-here");
+  });
+
+  it("supports prefix-only truncation when end is 0", () => {
+    expect(shortenSubstateId("component_0123456789abcdef", 4, 0)).toBe("component_0123...");
   });
 });
 

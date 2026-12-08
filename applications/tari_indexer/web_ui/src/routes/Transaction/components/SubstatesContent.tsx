@@ -89,18 +89,19 @@ function SubstateRow({ id, substate, state }: SubstateRowProps) {
   );
 }
 
+interface SubstateDiffEntries {
+  up_substates?: [SubstateId, Substate][];
+  down_substates?: [SubstateId, SubstateVersion][];
+}
+
 interface SubstatesContentProps {
-  result: {
-    Accept: {
-      up_substates?: [SubstateId, Substate][];
-      down_substates?: [SubstateId, SubstateVersion][];
-    };
-  };
+  result: { Accept: SubstateDiffEntries } | { AcceptFeeRejectRest: [SubstateDiffEntries, unknown] };
 }
 
 export default function SubstatesContent({ result }: SubstatesContentProps) {
-  const up = result?.Accept?.up_substates || [];
-  const down = result?.Accept?.down_substates || [];
+  const diff = "Accept" in result ? result.Accept : result.AcceptFeeRejectRest[0];
+  const up = diff?.up_substates || [];
+  const down = diff?.down_substates || [];
 
   if (up.length === 0 && down.length === 0) {
     return (

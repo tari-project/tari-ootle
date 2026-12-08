@@ -160,7 +160,8 @@ function Result({ transaction_id }: Pick<IndexerGetTransactionResultRequest, "tr
     setExpandedPanels((prev) => (isExpanded ? [...prev, panel] : prev.filter((p) => p !== panel)));
   };
 
-  const hasSubstatesPanel = Boolean((execResult && isAcceptResult(execResult)) || (!finalized && receipt));
+  const hasCommittedSubstates = Boolean(execResult && (isAcceptResult(execResult) || isFeeOnlyResult(execResult)));
+  const hasSubstatesPanel = hasCommittedSubstates || Boolean(!finalized && receipt);
   const visiblePanels = [
     "p1",
     "p2",
@@ -421,7 +422,7 @@ function Result({ transaction_id }: Pick<IndexerGetTransactionResultRequest, "tr
               ) : null}
 
               {/* Substates */}
-              {execResult && isAcceptResult(execResult) ? (
+              {hasCommittedSubstates ? (
                 <Accordion expanded={expandedPanels.includes("p5")} onChange={handleChange("p5")}>
                   <AccordionSummary>
                     <Typography variant="h5">Substates</Typography>

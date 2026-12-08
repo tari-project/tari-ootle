@@ -45,7 +45,9 @@ function formatPayloadValue(value: unknown): string {
   if (value === null || value === undefined) {
     return "<null>";
   }
-  return typeof value === "object" ? JSON.stringify(value) : String(value);
+  return typeof value === "object"
+    ? JSON.stringify(value, (_key, v) => (typeof v === "bigint" ? v.toString() : v))
+    : String(value);
 }
 
 function EventRow({ event }: { event: Event }) {

@@ -23,14 +23,14 @@
 import { ApiError } from "@api/helpers/types";
 import queryClient from "@api/queryClient";
 import { useMutation, useQuery } from "@tanstack/react-query";
+import type { TransactionGetAllRequest } from "@tari-project/ootle-ts-bindings";
 import {
   transactionsGet,
   transactionsGetAll,
   transactionsPublishTemplate,
   transactionsSubmitManifest,
 } from "@utils/json_rpc";
-
-import type { TransactionGetAllRequest } from "@tari-project/ootle-ts-bindings";
+import { invalidateAfterPublishTemplate, invalidateAfterSubmitManifest } from "./mutationInvalidation";
 
 export const useTransactionDetails = (hash: string) => {
   return useQuery({
@@ -56,21 +56,20 @@ export const usePublishTemplate = () => {
     onError: (error: ApiError) => {
       console.error(error);
     },
-    onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: ["transactions"] });
-      queryClient.invalidateQueries({ queryKey: ["accounts_balances"] });
+    onSettled: (_data, error, variables) => {
+      invalidateAfterPublishTemplate(queryClient, variables.dry_run, error);
     },
   });
 };
+
 export const useSubmitManifest = () => {
   return useMutation({
     mutationFn: transactionsSubmitManifest,
     onError: (error: ApiError) => {
       console.error(error);
     },
-    onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: ["transactions"] });
-      queryClient.invalidateQueries({ queryKey: ["accounts_balances"] });
+    onSettled: (_data, error, variables) => {
+      invalidateAfterSubmitManifest(queryClient, variables.dry_run, error);
     },
   });
 };

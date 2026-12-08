@@ -7,6 +7,7 @@ import { retryUnlessAuth } from "@api/queryClientHelpers";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { ComponentAddress, ComponentAddressOrName, TransferNftRequest } from "@tari-project/ootle-ts-bindings";
 import { nftList, nftTransfer } from "@utils/json_rpc";
+import { invalidateAfterNftTransfer } from "./mutationInvalidation";
 
 export interface ListAccountNftsReq {
   account: ComponentAddressOrName | null;
@@ -36,14 +37,8 @@ export const useNftsTransfer = (request: TransferNftRequest) => {
     onError: (error: ApiError) => {
       error;
     },
-    onSettled: () => {
-      // Invalidate all NFT-related queries to trigger fresh fetch
-      queryClient.invalidateQueries({
-        predicate: (query) => {
-          const key = query.queryKey[0];
-          return typeof key === "string" && (key === "nfts" || key === "list_nfts" || key === "nfts_list");
-        },
-      });
+    onSettled: (_data, error) => {
+      invalidateAfterNftTransfer(queryClient, request.dry_run, error);
     },
   });
 };

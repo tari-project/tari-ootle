@@ -1146,18 +1146,7 @@ impl Block {
         let applicable_transactions = self
             .commands()
             .iter()
-            .filter_map(|c| {
-                c.local_prepare()
-                    // No need to broadcast LocalPrepare if the committee is output only (TODO: this no longer applies as output only skips LocalPrepare, so do we need this?)
-                    .filter(|atom| log_bool("LocalPrepare, local output-only", atom, !atom.evidence.is_committee_output_only(self.shard_group())))
-                    .or_else(|| {
-                        // Avoid pledging twice - for input-involved SGs we have already sent pledges in LocalPrepare phase. For output-only, we need to pledge in the LocalAccept phase
-                        c.local_accept()
-                            .filter(|atom| log_bool("LocalAccept, foreign input-involved", atom, atom.evidence.is_committee_output_only(for_shard_group)))
-                    })
-            })
-            .filter(|atom| log_bool("Is ABORT", atom, atom.decision.is_commit()))
-            .filter(|atom| log_bool("Foreign SG not involved", atom, atom.evidence.has(&for_shard_group)));
+            .filter_map(|c| applicable_pledge_atom(self.shard_group(), for_shard_group, c, &log_bool));
 
         let mut num_applicable = 0;
         let mut pledges = BlockPledge::new();
@@ -1293,4 +1282,92 @@ where
     Block::delete_record(tx, block_id)?;
 
     Ok(())
+}
+
+/// Selects the transaction atom to pledge for `for_shard_group` from `command`.
+///
+/// Output-only foreign committees receive pruned `LocalPrepare` entries and receive pledges during `LocalAccept`
+/// instead, so `LocalPrepare` pledges are only attached when `for_shard_group` is input-involved.
+fn applicable_pledge_atom<'a>(
+    local_shard_group: ShardGroup,
+    for_shard_group: ShardGroup,
+    command: &'a Command,
+    log_bool: &impl Fn(&str, &MultiShardAtom, bool) -> bool,
+) -> Option<&'a MultiShardAtom> {
+    let atom = command
+        .local_prepare()
+        .filter(|atom| {
+            log_bool(
+                "LocalPrepare, local output-only",
+                atom,
+                !atom.evidence.is_committee_output_only(local_shard_group),
+            ) && log_bool(
+                "LocalPrepare, foreign output-only",
+                atom,
+                !atom.evidence.is_committee_output_only(for_shard_group),
+            )
+        })
+        .or_else(|| {
+            // Avoid pledging twice: input-involved committees received pledges in LocalPrepare;
+            // output-only committees receive pledges in LocalAccept.
+            command.local_accept().filter(|atom| {
+                log_bool(
+                    "LocalAccept, foreign input-involved",
+                    atom,
+                    atom.evidence.is_committee_output_only(for_shard_group),
+                )
+            })
+        })?;
+    if !log_bool("Is ABORT", atom, atom.decision.is_commit()) {
+        return None;
+    }
+    if !log_bool("Foreign SG not involved", atom, atom.evidence.has(&for_shard_group)) {
+        return None;
+    }
+    Some(atom)
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_engine_types::{SubstateVersion, substate::SubstateId};
+    use tari_ootle_transaction::TransactionId;
+    use tari_template_lib_types::{ComponentAddress, ObjectKey};
+
+    use super::*;
+    use crate::consensus_models::Evidence;
+
+    fn sample_substate(byte: u8) -> SubstateId {
+        SubstateId::Component(ComponentAddress::new(ObjectKey::from_array([byte; ObjectKey::LENGTH])))
+    }
+
+    #[test]
+    fn local_prepare_skips_pledges_for_output_only_foreign_shard_group() {
+        let sg_a = ShardGroup::new(1, 64);
+        let sg_b = ShardGroup::new(65, 128);
+        let sg_c = ShardGroup::new(129, 192);
+
+        let mut evidence = Evidence::empty();
+        evidence.add_shard_group(sg_a).insert_unpledged_input(sample_substate(1));
+        evidence.add_shard_group(sg_b).insert_unpledged_input(sample_substate(2));
+        evidence
+            .add_shard_group(sg_c)
+            .insert_output(sample_substate(3), SubstateVersion::ZERO);
+
+        let atom = MultiShardAtom {
+            id: TransactionId::from_array([7u8; 32]),
+            decision: Decision::Commit,
+            evidence,
+            transaction_fee: 0,
+            leader_fee: None,
+        };
+        let noop_log = |_ctx: &str, _atom: &MultiShardAtom, val: bool| val;
+
+        let local_prepare = Command::LocalPrepare(atom.clone());
+        assert!(applicable_pledge_atom(sg_a, sg_b, &local_prepare, &noop_log).is_some());
+        assert!(applicable_pledge_atom(sg_a, sg_c, &local_prepare, &noop_log).is_none());
+
+        let local_accept = Command::LocalAccept(atom);
+        assert!(applicable_pledge_atom(sg_a, sg_b, &local_accept, &noop_log).is_none());
+        assert!(applicable_pledge_atom(sg_a, sg_c, &local_accept, &noop_log).is_some());
+    }
 }

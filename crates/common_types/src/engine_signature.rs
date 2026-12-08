@@ -199,6 +199,9 @@ impl Verifier for RistrettoSchnorrBlake2bVerifier {
         let Some(ristretto_public_key) = public_key.ristretto25519() else {
             return false;
         };
+        if ristretto_public_key.is_zero() {
+            return false;
+        }
 
         let Ok(pk) = ristretto_public_key.try_from_byte_type() else {
             return false;
@@ -367,5 +370,17 @@ mod tests {
             template_signature_message(&BINDING, b"ab", b"c"),
             template_signature_message(&BINDING, b"a", b"bc")
         );
+    }
+
+    #[test]
+    fn rejects_forged_signature_under_identity_ristretto_key() {
+        let identity = PublicKey::Ristretto25519(RistrettoPublicKeyBytes::zero());
+        let s = RistrettoSecretKey::from(1u64);
+        let r = RistrettoPublicKey::from_secret_key(&s);
+        let forged = SignaturePayload::RistrettoSchnorrBlake2b(SchnorrSignatureBytes::new(
+            r.to_byte_type(),
+            s.to_byte_type(),
+        ));
+        assert!(!RistrettoSchnorrBlake2bVerifier.verify(&BINDING, DOMAIN, MESSAGE, &identity, &forged));
     }
 }

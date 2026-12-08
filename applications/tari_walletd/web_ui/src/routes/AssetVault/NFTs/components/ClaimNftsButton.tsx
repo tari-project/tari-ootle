@@ -27,17 +27,20 @@ import Button from "@mui/material/Button";
 import { useTheme } from "@mui/material/styles";
 import useMediaQuery from "@mui/material/useMediaQuery";
 import useAccountStore from "@store/accountStore";
-import { substateIdToString } from "@tari-project/ootle-ts-bindings";
+import { useMatch } from "react-router-dom";
 import { useErrorNotification } from "../../../../contexts/ErrorNotificationContext";
+import { resolveClaimNftsAccountAddress } from "./claimNftsHelpers";
 
 function ClaimNftsButton() {
   const { mutate: claimTestnetFaucetNfts, isPending } = useMintTestnetFaucetNfts();
   const account = useAccountStore((state) => state.account);
+  const accountRouteMatch = useMatch("/accounts/:id");
   const { showError, showSuccess } = useErrorNotification();
   const { data: walletInfo } = useWalletInfo();
   const theme = useTheme();
   const isLg = useMediaQuery(theme.breakpoints.up("md"));
-  if (!account) {
+  const targetAccountAddress = resolveClaimNftsAccountAddress(accountRouteMatch?.params.id, account?.component_address);
+  if (!targetAccountAddress) {
     return <></>;
   }
 
@@ -48,7 +51,7 @@ function ClaimNftsButton() {
   const onClaimTestnetNfts = () => {
     claimTestnetFaucetNfts(
       {
-        account: { ComponentAddress: substateIdToString(account.component_address) },
+        account: { ComponentAddress: targetAccountAddress },
         numberToMint: 5,
         mutableData: {
           image_url: "https://img.freepik.com/free-vector/gradient-isometric-nft-concept_52683-62009.jpg?w=740",

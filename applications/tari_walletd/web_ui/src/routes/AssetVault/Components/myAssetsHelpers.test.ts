@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 import { describe, expect, it } from "vitest";
-import { resolveMyAssetsView } from "./myAssetsHelpers";
+import { formatWalletActionError, resolveMyAssetsView } from "./myAssetsHelpers";
 
 describe("resolveMyAssetsView", () => {
   it("returns ready with the narrowed account when an account is loaded", () => {
@@ -32,5 +32,30 @@ describe("resolveMyAssetsView", () => {
 
   it("shows loading when no account is loaded and no error has occurred", () => {
     expect(resolveMyAssetsView({ account: null, error: null })).toEqual({ kind: "loading" });
+  });
+});
+
+describe("formatWalletActionError", () => {
+  it("extracts trimmed messages from Error, ApiError objects, and strings", () => {
+    expect(formatWalletActionError(new Error("Indexer connection refused"), "fallback")).toBe(
+      "Indexer connection refused",
+    );
+    expect(formatWalletActionError({ message: "  RPC timeout  " }, "fallback")).toBe("RPC timeout");
+    expect(formatWalletActionError({ message: "", description: "Gateway unavailable" }, "fallback")).toBe(
+      "Gateway unavailable",
+    );
+    expect(formatWalletActionError("  Network error  ", "fallback")).toBe("Network error");
+  });
+
+  it("returns the fallback when the error payload has no non-empty message", () => {
+    expect(formatWalletActionError(null, "Failed to refresh account balances.")).toBe(
+      "Failed to refresh account balances.",
+    );
+    expect(formatWalletActionError(undefined, "Failed to refresh account balances.")).toBe(
+      "Failed to refresh account balances.",
+    );
+    expect(formatWalletActionError({ message: "   " }, "Failed to refresh account balances.")).toBe(
+      "Failed to refresh account balances.",
+    );
   });
 });

@@ -20,6 +20,7 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import { useErrorNotification } from "@/contexts/ErrorNotificationContext";
 import { refreshAccountsBalances, useAccountsGetDefault } from "@api/hooks/useAccounts";
 import queryClient from "@api/queryClient";
 import Loading from "@components/Loading";
@@ -39,10 +40,11 @@ import { Navigate } from "react-router-dom";
 import AccountDetails from "./AccountDetails";
 import ActionMenu from "./ActionMenu";
 import Assets from "./Assets";
-import { resolveMyAssetsView } from "./myAssetsHelpers";
+import { formatWalletActionError, resolveMyAssetsView } from "./myAssetsHelpers";
 
 function MyAssets() {
   const theme = useTheme();
+  const { showError } = useErrorNotification();
 
   const account = useAccountStore((s) => s.account);
   const { data: defaultAccount, error, refetch } = useAccountsGetDefault(!account);
@@ -85,7 +87,11 @@ function MyAssets() {
 
   const activeAccount = view.account;
   const handleRefreshClicked = () => {
-    refreshBalances.mutate(substateIdToString(activeAccount.component_address));
+    refreshBalances.mutate(substateIdToString(activeAccount.component_address), {
+      onError: (refreshError) => {
+        showError(formatWalletActionError(refreshError, "Failed to refresh account balances."));
+      },
+    });
     queryClient.invalidateQueries({
       predicate: (query) => {
         const key = query.queryKey[0];

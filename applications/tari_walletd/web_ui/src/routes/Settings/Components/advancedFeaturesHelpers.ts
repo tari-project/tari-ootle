@@ -32,3 +32,33 @@ export async function persistAdvancedFeatureToggle(params: {
     };
   }
 }
+
+export function shouldApplyInitialSettingsResult(cancelled: boolean, userToggled: boolean): boolean {
+  return !cancelled && !userToggled;
+}
+
+export async function runGuardedFeatureToggle(
+  inFlightRef: { current: boolean },
+  params: {
+    current: AdvancedUiFeatures;
+    feature: keyof AdvancedUiFeatures;
+    enabled: boolean;
+    apply: (features: AdvancedUiFeatures) => void;
+    persist: (features: AdvancedUiFeatures) => Promise<unknown>;
+  },
+): Promise<
+  | { status: "ignored" }
+  | { status: "completed"; ok: true; features: AdvancedUiFeatures }
+  | { status: "completed"; ok: false; error: string }
+> {
+  if (inFlightRef.current) {
+    return { status: "ignored" };
+  }
+  inFlightRef.current = true;
+  try {
+    const result = await persistAdvancedFeatureToggle(params);
+    return { status: "completed", ...result };
+  } finally {
+    inFlightRef.current = false;
+  }
+}

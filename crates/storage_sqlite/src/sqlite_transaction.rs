@@ -50,9 +50,10 @@ where C: DerefMut<Target = SqliteConnection>
     fn begin_with(connection: C, sql: &str) -> Result<Self, SqliteStorageError> {
         let mut this = Self {
             connection,
-            is_done: false,
+            is_done: true,
         };
         this.execute_sql(sql)?;
+        this.is_done = false;
         Ok(this)
     }
 
@@ -95,5 +96,39 @@ where C: DerefMut<Target = SqliteConnection>
         if !self.is_done {
             let _ignore = self.rollback_inner();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use diesel::{Connection, QueryableByName, sql_types::BigInt};
+
+    use super::*;
+
+    #[derive(QueryableByName)]
+    struct RowCount {
+        #[diesel(sql_type = BigInt)]
+        cnt: i64,
+    }
+
+    #[test]
+    fn failed_begin_does_not_rollback_active_outer_transaction() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        sql_query("CREATE TABLE items (id INTEGER NOT NULL)")
+            .execute(&mut conn)
+            .unwrap();
+
+        sql_query("BEGIN").execute(&mut conn).unwrap();
+        sql_query("INSERT INTO items (id) VALUES (1)").execute(&mut conn).unwrap();
+
+        assert!(SqliteTransaction::begin(&mut conn).is_err());
+        assert!(SqliteTransaction::begin_immediate(&mut conn).is_err());
+
+        sql_query("COMMIT").execute(&mut conn).unwrap();
+
+        let row = sql_query("SELECT COUNT(*) AS cnt FROM items")
+            .get_result::<RowCount>(&mut conn)
+            .unwrap();
+        assert_eq!(row.cnt, 1);
     }
 }

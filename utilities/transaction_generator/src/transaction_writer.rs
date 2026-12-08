@@ -36,7 +36,7 @@ pub fn write_transactions<W: Write>(
         let frames: Vec<Bytes> = (0..chunk)
             .into_par_iter()
             .map(|offset| encode_frame(&builder(start + offset as u64)))
-            .collect();
+            .collect::<anyhow::Result<Vec<_>>>()?;
         for frame in frames {
             writer.write_all(&frame)?;
             written += 1;
@@ -50,11 +50,13 @@ pub fn write_transactions<W: Write>(
     Ok(())
 }
 
-fn encode_frame(transaction: &Transaction) -> Bytes {
-    let buf = tari_bor::encode(transaction).unwrap();
-    let len = u16::try_from(buf.len()).unwrap().to_le_bytes();
+fn encode_frame(transaction: &Transaction) -> anyhow::Result<Bytes> {
+    let buf = tari_bor::encode(transaction)?;
+    let len = u32::try_from(buf.len())
+        .map_err(|_| anyhow::anyhow!("encoded transaction length {} exceeds u32::MAX", buf.len()))?
+        .to_le_bytes();
     let mut output = BytesMut::with_capacity(buf.len() + len.len());
     output.put_slice(&len);
     output.put_slice(&buf);
-    output.freeze()
+    Ok(output.freeze())
 }

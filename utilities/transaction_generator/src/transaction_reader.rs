@@ -19,14 +19,14 @@ pub fn read_transactions<R: Read + Seek + Send + 'static>(
         let mut skip_remaining = skip;
 
         while remaining > 0 {
-            let mut len_bytes = [0u8; 2];
+            let mut len_bytes = [0u8; 4];
             reader.read_exact(&mut len_bytes).unwrap();
-            let len = usize::from(u16::from_le_bytes(len_bytes));
+            let len = usize::try_from(u32::from_le_bytes(len_bytes)).unwrap();
             remaining -= 1;
 
             if skip_remaining > 0 {
                 skip_remaining -= 1;
-                reader.seek(SeekFrom::Current(len as i64)).unwrap();
+                reader.seek(SeekFrom::Current(i64::try_from(len).unwrap())).unwrap();
                 continue;
             }
 

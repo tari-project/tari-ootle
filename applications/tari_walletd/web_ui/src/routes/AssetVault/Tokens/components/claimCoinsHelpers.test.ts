@@ -3,7 +3,14 @@
 
 import type { AccountsCreateFreeTestCoinsResponse } from "@tari-project/ootle-ts-bindings";
 import { describe, expect, it, vi } from "vitest";
-import { addClaimedAccount, applyClaimSuccess, markAccountClaimed } from "./claimCoinsHelpers";
+import {
+  addClaimedAccount,
+  applyClaimSuccess,
+  isAccountClaimed,
+  markAccountClaimed,
+  resolveClaimButtonState,
+  tryBeginClaim,
+} from "./claimCoinsHelpers";
 
 const ACCOUNT_A = "component_0000000000000000000000000000000000000000000000000000000000000001";
 const ACCOUNT_B = "component_0000000000000000000000000000000000000000000000000000000000000002";
@@ -86,6 +93,63 @@ describe("claimCoinsHelpers", () => {
 
       expect(setHasClaimed).not.toHaveBeenCalled();
       expect(saveClaimedAccounts).toHaveBeenCalledWith([ACCOUNT_A]);
+    });
+  });
+
+  describe("isAccountClaimed", () => {
+    it("preserves in-session claimed accounts even if settingsGet returns stale pre-write data", () => {
+      const session = new Set<string>([ACCOUNT_A]);
+      expect(isAccountClaimed(ACCOUNT_A, [], session)).toBe(true);
+      expect(isAccountClaimed(ACCOUNT_B, [ACCOUNT_B], session)).toBe(true);
+      expect(isAccountClaimed(ACCOUNT_B, [], session)).toBe(false);
+    });
+  });
+
+  describe("resolveClaimButtonState", () => {
+    it("prioritizes claimed and checking states and scopes claiming label to the claiming account", () => {
+      expect(
+        resolveClaimButtonState({
+          hasClaimed: true,
+          isCheckingClaimed: true,
+          isClaimingCurrentAccount: true,
+          faucetIsEmpty: true,
+        }),
+      ).toBe("claimed");
+      expect(
+        resolveClaimButtonState({
+          hasClaimed: false,
+          isCheckingClaimed: true,
+          isClaimingCurrentAccount: false,
+          faucetIsEmpty: false,
+        }),
+      ).toBe("checking");
+      expect(
+        resolveClaimButtonState({
+          hasClaimed: false,
+          isCheckingClaimed: false,
+          isClaimingCurrentAccount: true,
+          faucetIsEmpty: false,
+        }),
+      ).toBe("claiming");
+      expect(
+        resolveClaimButtonState({
+          hasClaimed: false,
+          isCheckingClaimed: false,
+          isClaimingCurrentAccount: false,
+          faucetIsEmpty: false,
+        }),
+      ).toBe("ready");
+    });
+  });
+
+  describe("tryBeginClaim", () => {
+    it("rejects synchronous re-entrant clicks until the active claim ref is cleared", () => {
+      const activeRef: { current: string | null } = { current: null };
+      expect(tryBeginClaim(activeRef, ACCOUNT_A)).toBe(true);
+      expect(tryBeginClaim(activeRef, ACCOUNT_A)).toBe(false);
+      expect(tryBeginClaim(activeRef, ACCOUNT_B)).toBe(false);
+      activeRef.current = null;
+      expect(tryBeginClaim(activeRef, ACCOUNT_B)).toBe(true);
     });
   });
 });

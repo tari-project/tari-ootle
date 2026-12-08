@@ -51,7 +51,7 @@ export default function ConfirmationStep({
   const { transferFormState, disabled } = useNftTransferStore();
 
   // Find the NFT being transferred to show its image
-  const selectedNft = findSelectedNft(availableNfts, preSelectedNftId);
+  const selectedNft = findSelectedNft(availableNfts, preSelectedNftId, transferFormState.resourceAddress);
 
   const nftMutableData = selectedNft ? convertCborValue(selectedNft.mutable_data) : null;
   const parsedMaxFee = parseMaxFeeAmount(transferFormState.maxFee);

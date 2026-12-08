@@ -26,11 +26,14 @@ export function resolveSelectedNftTransferState(
   availableNfts: NonFungibleToken[],
   fallbackResourceAddress?: ResourceAddress,
 ): SelectedNftTransferState {
+  const candidates = fallbackResourceAddress
+    ? availableNfts.filter((nft) => nft.resource_address === fallbackResourceAddress)
+    : availableNfts;
   const nftsSelected = selectedValues
     .map((raw) => {
       const nftId = JSON.parse(raw) as NonFungibleId;
       const key = nftIdToString(nftId);
-      return availableNfts.find((nft) => nftIdToString(nft.nft_id) === key);
+      return candidates.find((nft) => nftIdToString(nft.nft_id) === key);
     })
     .filter((value): value is NonFungibleToken => Boolean(value));
 

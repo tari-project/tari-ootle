@@ -208,17 +208,15 @@ impl TrafficSim {
         min_value: u64,
         max_value: u64,
     ) -> anyhow::Result<()> {
-        if self.wallets.len() < 2 {
-            return Err(anyhow::anyhow!("Need at least 2 wallets to send transactions"));
+        if min_value > max_value {
+            return Err(anyhow::anyhow!(
+                "min_value ({min_value}) must be less than or equal to max_value ({max_value})"
+            ));
         }
 
         let mut rng = rand::rng();
-        let sender_idx = rng.random_range(0..self.accounts.len());
-        let mut receiver_idx = rng.random_range(0..self.accounts.len());
-
-        while receiver_idx == sender_idx {
-            receiver_idx = rng.random_range(0..self.accounts.len());
-        }
+        let (sender_idx, receiver_idx) =
+            pick_sender_and_receiver_indices(self.wallets.len(), self.accounts.len(), &mut rng)?;
 
         let sender_account = &self.accounts[sender_idx];
         let sender_wallet = &self.wallets[sender_idx];
@@ -563,9 +561,7 @@ impl TrafficSim {
         self.connect_to_wallets().await?;
         self.setup_accounts().await?;
 
-        if self.wallets.is_empty() {
-            return Err(anyhow::anyhow!("No wallets found in swarm"));
-        }
+        self.ensure_simulation_ready()?;
 
         log::info!("Found {} wallets", self.wallets.len());
 
@@ -594,7 +590,25 @@ impl TrafficSim {
         }
     }
 
+    fn ensure_simulation_ready(&self) -> anyhow::Result<()> {
+        if self.wallets.len() < 2 {
+            return Err(anyhow::anyhow!(
+                "Need at least 2 wallets to run simulation (found {})",
+                self.wallets.len()
+            ));
+        }
+        if self.accounts.len() != self.wallets.len() {
+            return Err(anyhow::anyhow!(
+                "Wallet count ({}) does not match account count ({})",
+                self.wallets.len(),
+                self.accounts.len()
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn setup_accounts(&mut self) -> anyhow::Result<()> {
+        self.accounts.clear();
         for wallet in &mut self.wallets {
             let client = &mut wallet.client;
             if let Some(acc) = client.accounts_get("sim_default".into()).await.optional()? {
@@ -715,5 +729,129 @@ impl TrafficSim {
         }
 
         Ok(())
+    }
+}
+fn pick_sender_and_receiver_indices<R: RngExt>(
+    num_wallets: usize,
+    num_accounts: usize,
+    rng: &mut R,
+) -> anyhow::Result<(usize, usize)> {
+    if num_wallets < 2 || num_accounts < 2 {
+        return Err(anyhow::anyhow!(
+            "Need at least 2 wallets and accounts to send transactions (wallets: {num_wallets}, accounts: \
+             {num_accounts})"
+        ));
+    }
+    if num_wallets != num_accounts {
+        return Err(anyhow::anyhow!(
+            "Wallet count ({num_wallets}) does not match account count ({num_accounts})"
+        ));
+    }
+    let sender_idx = rng.random_range(0..num_accounts);
+    let receiver_offset = rng.random_range(0..(num_accounts - 1));
+    let receiver_idx = if receiver_offset >= sender_idx {
+        receiver_offset + 1
+    } else {
+        receiver_offset
+    };
+    Ok((sender_idx, receiver_idx))
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_ootle_wallet_sdk::{
+        OotleAddress,
+        models::{Account, KeyBranch, KeyId},
+    };
+    use tari_template_lib_types::crypto::RistrettoPublicKeyBytes;
+
+    use super::*;
+
+    fn dummy_wallet(name: &str) -> Wallet {
+        Wallet {
+            name: name.to_string(),
+            client: WalletDaemonClient::connect("http://127.0.0.1:1/json_rpc", None).unwrap(),
+            network: Network::LocalNet,
+        }
+    }
+
+    fn dummy_account(byte: u8) -> AccountWithAddress {
+        let pk = RistrettoPublicKeyBytes::from([byte; 32]);
+        AccountWithAddress {
+            account: Account {
+                name: Some(format!("acc-{byte}")),
+                component_address: ComponentAddress::new([byte; 32].into()),
+                view_only_key_id: KeyId::derived(KeyBranch::ViewOnlyKey, u64::from(byte)),
+                owner_key_id: Some(KeyId::derived(KeyBranch::Account, u64::from(byte))),
+                owner_public_key: pk,
+                birthday_epoch: Epoch(0),
+                is_confirmed_on_chain: true,
+                is_default: true,
+            },
+            address: OotleAddress::new(Network::LocalNet, pk, pk),
+        }
+    }
+
+    #[test]
+    fn pick_sender_and_receiver_rejects_fewer_than_two_or_mismatched_counts() {
+        let mut rng = rand::rng();
+        assert!(pick_sender_and_receiver_indices(0, 0, &mut rng).is_err());
+        assert!(pick_sender_and_receiver_indices(1, 1, &mut rng).is_err());
+        assert!(pick_sender_and_receiver_indices(2, 0, &mut rng).is_err());
+        assert!(pick_sender_and_receiver_indices(2, 1, &mut rng).is_err());
+        assert!(pick_sender_and_receiver_indices(2, 3, &mut rng).is_err());
+
+        for n in [2, 3, 10] {
+            for _ in 0..100 {
+                let (sender, receiver) = pick_sender_and_receiver_indices(n, n, &mut rng).unwrap();
+                assert_ne!(sender, receiver);
+                assert!(sender < n && receiver < n);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn send_random_transaction_returns_err_instead_of_panicking_or_spinning() {
+        let mut sim = TrafficSim::new(Config {
+            exchange_wallet_url: "http://127.0.0.1:1/json_rpc".to_string(),
+            wallets: vec![],
+        });
+        sim.wallets.push(dummy_wallet("w1"));
+        sim.wallets.push(dummy_wallet("w2"));
+
+        // 0 accounts (previously panicked on random_range(0..0)).
+        assert!(sim.send_random_transaction(1, TARI_TOKEN, 1, 10).await.is_err());
+
+        // 1 account (previously spun forever in while receiver_idx == sender_idx).
+        sim.accounts.push(dummy_account(1));
+        assert!(sim.send_random_transaction(1, TARI_TOKEN, 1, 10).await.is_err());
+
+        // 3 accounts with 2 wallets (previously panicked OOB on self.wallets[2]).
+        sim.accounts.push(dummy_account(2));
+        sim.accounts.push(dummy_account(3));
+        assert!(sim.send_random_transaction(1, TARI_TOKEN, 1, 10).await.is_err());
+
+        // Inverted min/max range (previously panicked on random_range(20..=10)).
+        sim.accounts.pop();
+        assert!(sim.send_random_transaction(1, TARI_TOKEN, 20, 10).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn run_simulation_rejects_fewer_than_two_wallets_without_looping() {
+        let mut empty = TrafficSim::new(Config {
+            exchange_wallet_url: "http://127.0.0.1:1/json_rpc".to_string(),
+            wallets: vec![],
+        });
+        let err = empty.run_simulation(TARI_TOKEN, 1, 10).await.unwrap_err();
+        assert!(err.to_string().contains("Need at least 2 wallets"), "{err}");
+
+        let mut single = TrafficSim::new(Config {
+            exchange_wallet_url: "http://127.0.0.1:1/json_rpc".to_string(),
+            wallets: vec![],
+        });
+        single.wallets.push(dummy_wallet("w1"));
+        single.accounts.push(dummy_account(1));
+        let err = single.ensure_simulation_ready().unwrap_err();
+        assert!(err.to_string().contains("Need at least 2 wallets"), "{err}");
     }
 }

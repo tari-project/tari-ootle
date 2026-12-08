@@ -6,6 +6,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import { describeError, swarmRpc } from "../api/rpc";
 import { CHUNK_BYTES, Chunk, MAX_SCAN_CHUNKS, formatBytes, trimBuffer } from "./logBuffer";
 import { LEVELS, Level, Line, TARGET_RE, TIME_RE, parse, toEntries } from "./logFormat";
+import { decodeLogPath, shortLogPath } from "./logPath";
 
 const FOLLOW_MS = 2000;
 /** Distance from the older end of the view at which the next chunk starts loading. */
@@ -74,13 +75,7 @@ async function fetchChunk(path: string, end: number | null): Promise<Chunk> {
 export default function LogView() {
   const navigate = useNavigate();
   const { name } = useParams<{ name: string; format: string }>();
-  const path = useMemo(() => {
-    try {
-      return name ? atob(name) : null;
-    } catch {
-      return null;
-    }
-  }, [name]);
+  const path = useMemo(() => decodeLogPath(name), [name]);
 
   // Newest chunk first, matching the rendered order.
   const [chunks, setChunks] = useState<Chunk[] | null>(null);
@@ -331,7 +326,7 @@ export default function LogView() {
           ← Back
         </button>
         <span className="mono truncate grow" title={path ?? ""}>
-          {path?.split("/").slice(-2).join("/") ?? "unknown file"}
+          {path ? shortLogPath(path) : "unknown file"}
         </span>
 
         {LEVELS.map((level) => (

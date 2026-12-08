@@ -41,3 +41,22 @@ export function createSettingsLoader<T>(options: {
     },
   };
 }
+
+export type IndexerSettingsViewState = "loading" | "error" | "ready";
+
+export function resolveIndexerSettingsView(params: {
+  settings: unknown;
+  isLoading: boolean;
+  loadError: string | null;
+}): { state: IndexerSettingsViewState; mutationsDisabled: boolean } {
+  if (!params.settings) {
+    return {
+      state: params.loadError ? "error" : "loading",
+      mutationsDisabled: true,
+    };
+  }
+  return {
+    state: "ready",
+    mutationsDisabled: params.isLoading || params.loadError !== null,
+  };
+}

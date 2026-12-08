@@ -20,14 +20,14 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-import { Alert, Button, Chip, Divider } from "@mui/material";
+import { Alert, Button, Chip, CircularProgress, Divider } from "@mui/material";
 import Box from "@mui/material/Box";
 import { useTheme } from "@mui/material/styles";
 import Typography from "@mui/material/Typography";
 import { SettingsGetResponse } from "@tari-project/ootle-ts-bindings";
 import { settingsGet } from "@utils/json_rpc";
 import React, { useCallback, useEffect, useState } from "react";
-import { createSettingsLoader } from "./generalSettingsHelpers";
+import { createSettingsLoader, resolveIndexerSettingsView } from "./generalSettingsHelpers";
 import IndexerSettings from "./IndexerSettings";
 
 const NETWORK_COLORS: Record<string, string> = {
@@ -42,13 +42,23 @@ const NETWORK_COLORS: Record<string, string> = {
 function GeneralSettings() {
   const theme = useTheme();
   const [settings, setSettings] = useState<SettingsGetResponse | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loader] = useState(() =>
     createSettingsLoader({
       fetchSettings: settingsGet,
-      onStart: () => setLoadError(null),
-      onSuccess: setSettings,
-      onError: setLoadError,
+      onStart: () => {
+        setIsLoading(true);
+        setLoadError(null);
+      },
+      onSuccess: (res) => {
+        setSettings(res);
+        setIsLoading(false);
+      },
+      onError: (msg) => {
+        setLoadError(msg);
+        setIsLoading(false);
+      },
     }),
   );
 
@@ -63,6 +73,35 @@ function GeneralSettings() {
     };
   }, [loadSettings, loader]);
 
+  const indexerView = resolveIndexerSettingsView({ settings, isLoading, loadError });
+  let indexerContent: React.ReactNode;
+  if (indexerView.state === "ready" && settings) {
+    indexerContent = (
+      <IndexerSettings
+        indexerUrls={settings.indexer_urls}
+        activeUrl={settings.indexer_url}
+        walletNetwork={settings.network.name}
+        disabled={indexerView.mutationsDisabled}
+        onSaved={loadSettings}
+      />
+    );
+  } else if (indexerView.state === "loading") {
+    indexerContent = (
+      <Box style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <CircularProgress size={16} />
+        <Typography variant="caption" color="text.secondary">
+          Loading indexers…
+        </Typography>
+      </Box>
+    );
+  } else {
+    indexerContent = (
+      <Typography variant="caption" color="text.secondary">
+        Retry loading settings to view or edit indexers.
+      </Typography>
+    );
+  }
+
   const items = [
     {
       label: "Network",
@@ -70,14 +109,7 @@ function GeneralSettings() {
     },
     {
       label: "Indexers",
-      content: (
-        <IndexerSettings
-          indexerUrls={settings?.indexer_urls ?? []}
-          activeUrl={settings?.indexer_url ?? ""}
-          walletNetwork={settings?.network.name ?? ""}
-          onSaved={loadSettings}
-        />
-      ),
+      content: indexerContent,
     },
   ];
 

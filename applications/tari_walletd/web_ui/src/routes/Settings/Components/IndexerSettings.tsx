@@ -115,10 +115,11 @@ interface IndexerSettingsProps {
   indexerUrls: string[];
   activeUrl: string;
   walletNetwork: string;
+  disabled?: boolean;
   onSaved: () => void;
 }
 
-function IndexerSettings({ indexerUrls, activeUrl, walletNetwork, onSaved }: IndexerSettingsProps) {
+function IndexerSettings({ indexerUrls, activeUrl, walletNetwork, disabled = false, onSaved }: IndexerSettingsProps) {
   const [inputUrl, setInputUrl] = useState("");
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -148,13 +149,16 @@ function IndexerSettings({ indexerUrls, activeUrl, walletNetwork, onSaved }: Ind
 
   const onAdd = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (saving || !trimmedInput || validationError) return;
+    if (disabled || saving || !trimmedInput || validationError) return;
     if (await save([...indexerUrls, trimmedInput])) {
       setInputUrl("");
     }
   };
 
-  const onRemove = (url: string) => save(indexerUrls.filter((u) => u !== url));
+  const onRemove = (url: string) => {
+    if (disabled || saving) return;
+    void save(indexerUrls.filter((u) => u !== url));
+  };
 
   return (
     <Box style={{ display: "flex", flexDirection: "column", gap: 16, width: "100%" }}>
@@ -180,7 +184,7 @@ function IndexerSettings({ indexerUrls, activeUrl, walletNetwork, onSaved }: Ind
               variant="outlined"
               color="error"
               size="small"
-              disabled={saving || indexerUrls.length < 2}
+              disabled={disabled || saving || indexerUrls.length < 2}
               title={indexerUrls.length < 2 ? "The wallet needs at least one indexer" : undefined}
               onClick={() => onRemove(url)}
             >
@@ -203,10 +207,11 @@ function IndexerSettings({ indexerUrls, activeUrl, walletNetwork, onSaved }: Ind
             onChange={onInputChange}
             size="small"
             style={{ flexGrow: 1 }}
+            disabled={disabled || saving}
             error={!!validationError}
             helperText={validationError ?? " "}
           />
-          <Button variant="contained" type="submit" disabled={saving || !trimmedInput || !!validationError}>
+          <Button variant="contained" type="submit" disabled={disabled || saving || !trimmedInput || !!validationError}>
             Add Indexer
           </Button>
         </Box>

@@ -12,8 +12,8 @@ import TableContainer from "@mui/material/TableContainer";
 import TemplateItem from "@routes/Templates/components/TemplateItem";
 import useAccountStore from "@store/accountStore";
 import { handleChangePage, handleChangeRowsPerPage } from "@utils/helpers";
-import { Dispatch, Fragment, SetStateAction, useState } from "react";
-import { buildAuthoredTemplatesQuery, extractAuthorPublicKey } from "./templateListHelpers";
+import { Dispatch, Fragment, SetStateAction, useEffect, useState } from "react";
+import { buildAuthoredTemplatesQuery, extractAuthorPublicKey, resolveTemplatePagination } from "./templateListHelpers";
 
 const COLUMNS = ["Address", "Name", "ABI Version", ""];
 
@@ -46,6 +46,13 @@ function TemplateListContent({
 
   const { request, enabled } = buildAuthoredTemplatesQuery(authorPublicKey, page, rowsPerPage);
   const { data, isLoading, isError, error } = useListTemplatesAuthored(request, { enabled });
+  const { count, currentPage } = resolveTemplatePagination(page, rowsPerPage, data?.total_templates);
+
+  useEffect(() => {
+    if (data !== undefined && page !== currentPage) {
+      setPage(currentPage);
+    }
+  }, [data, page, currentPage]);
 
   const headers = COLUMNS.map((c) => <TableCell key={c}>{c}</TableCell>);
 
@@ -91,9 +98,9 @@ function TemplateListContent({
       <TablePagination
         rowsPerPageOptions={[10, 25, 50]}
         component="div"
-        count={Number(data?.total_templates) || 0}
+        count={count}
         rowsPerPage={rowsPerPage}
-        page={page}
+        page={currentPage}
         onPageChange={(event, newPage) => handleChangePage(event, newPage, setPage)}
         onRowsPerPageChange={(event) => handleChangeRowsPerPage(event, setRowsPerPage, setPage)}
       />

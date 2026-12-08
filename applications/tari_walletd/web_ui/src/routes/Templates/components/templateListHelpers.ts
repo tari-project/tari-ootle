@@ -24,3 +24,17 @@ export function buildAuthoredTemplatesQuery(
     enabled: authorPublicKey !== null,
   };
 }
+
+export function resolveTemplatePagination(
+  page: number,
+  rowsPerPage: number,
+  totalTemplates: bigint | number | null | undefined,
+): { count: number; currentPage: number } {
+  const numericTotal = totalTemplates == null ? 0 : Number(totalTemplates);
+  const count = Number.isFinite(numericTotal) && numericTotal > 0 ? Math.floor(numericTotal) : 0;
+  if (count <= 0 || rowsPerPage <= 0 || page <= 0) {
+    return { count, currentPage: 0 };
+  }
+  const maxPage = Math.max(0, Math.ceil(count / rowsPerPage) - 1);
+  return { count, currentPage: Math.min(page, maxPage) };
+}

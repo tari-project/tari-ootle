@@ -54,6 +54,12 @@ vi.mock("react", async () => {
       };
       return [inst.states[idx] as T, setState] as const;
     },
+    useEffect(effect: () => void | (() => void)) {
+      if (!harness.current) {
+        return actual.useEffect(effect);
+      }
+      effect();
+    },
   };
 });
 
@@ -236,6 +242,33 @@ describe("TemplateList", () => {
         page: 0,
         page_size: 25,
       });
+    });
+  });
+
+  it("clamps TablePagination page when total_templates shrinks below the current page", async () => {
+    const account = makeOotleAddress("cc");
+    mockTemplatesListAuthored.mockResolvedValueOnce({
+      templates: [{ address: "tpl_1", name: "Counter", abi_version: 1, functions: [] }],
+      total_templates: 5n,
+    });
+
+    useAccountStore.setState({ address: account.address });
+    let { contentEl } = renderTemplateList();
+
+    const pagination = findElements(contentEl, (el) => typeof el.props?.onPageChange === "function")[0];
+    pagination.props.onPageChange(null, 2);
+
+    mockTemplatesListAuthored.mockResolvedValueOnce({
+      templates: [],
+      total_templates: 5n,
+    });
+    ({ contentEl } = renderTemplateList());
+
+    await vi.waitFor(() => {
+      ({ contentEl } = renderTemplateList());
+      const pag = findElements(contentEl, (el) => typeof el.props?.onPageChange === "function")[0];
+      expect(pag.props.count).toBe(5);
+      expect(pag.props.page).toBe(0);
     });
   });
 });

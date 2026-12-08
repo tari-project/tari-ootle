@@ -367,7 +367,7 @@ export default function Diagnostics() {
                   <ToggleButton key={level} value={level} sx={{ gap: 0.75, px: 2 }}>
                     {LEVELS[level].icon(16)}
                     {LEVELS[level].label}
-                    {level === "info" ? "" : "+"}
+                    {level === "error" ? "" : "+"}
                   </ToggleButton>
                 ))}
               </ToggleButtonGroup>

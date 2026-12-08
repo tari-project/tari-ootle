@@ -58,7 +58,8 @@ impl<TMsg: prost::Message + Default> ProtobufStream<TMsg> {
         if self.buf.len() < 10 && self.buf.iter().all(|byte| byte & 0x80 != 0) {
             return Ok(None);
         }
-        let len = prost::decode_length_delimiter(&self.buf[..])?;
+        let mut cursor = &self.buf[..];
+        let len = prost::decode_length_delimiter(&mut cursor)?;
         if len > self.max_message_size {
             return Err(ProtobufStreamError::MessageSizeExceeded {
                 len,
@@ -66,12 +67,11 @@ impl<TMsg: prost::Message + Default> ProtobufStream<TMsg> {
             });
         }
 
-        let frame_len = prost::length_delimiter_len(len) + len;
-        if self.buf.len() < frame_len {
+        if cursor.len() < len {
             trace!(
-                "Buffering: have {} bytes, need {} bytes (including the length delimiter)",
-                self.buf.len(),
-                frame_len,
+                "Buffering: have {} payload bytes, need {} bytes",
+                cursor.len(),
+                len,
             );
             return Ok(None);
         }
@@ -200,5 +200,19 @@ mod tests {
         let err = stream.next().await.unwrap().unwrap_err();
         assert!(matches!(err, ProtobufStreamError::MessageSizeExceeded { .. }), "{err}");
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn it_decodes_a_non_minimal_length_delimiter_split_across_chunks() {
+        let payload = EndOfShard { max_state_version: 1 }.encode_to_vec();
+        assert_eq!(payload.len(), 2);
+        // Valid 2-byte non-minimal varint for length 2 (`[0x82, 0x00]`) instead of minimal `[0x02]`.
+        let mut bytes = vec![0x82, 0x00];
+        bytes.extend_from_slice(&payload);
+        // Split before the final payload byte so `buf.len() == length_delimiter_len(2) + 2` (3)
+        // while the actual frame is 4 bytes long.
+        let (first, second) = bytes.split_at(bytes.len() - 1);
+        let decoded = decode_chunks(vec![first.to_vec(), second.to_vec()]).await.unwrap();
+        assert_eq!(decoded, [1]);
     }
 }

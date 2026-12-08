@@ -72,7 +72,7 @@ impl GrpcBaseNodeClient {
     }
 
     pub async fn get_mempool_transaction_count(&mut self) -> Result<usize, BaseNodeClientError> {
-        let inner = self.connection().await.unwrap();
+        let inner = self.connection().await?;
         let request = grpc::GetMempoolTransactionsRequest {};
 
         let mut count = 0;
@@ -87,7 +87,7 @@ impl GrpcBaseNodeClient {
                 },
                 Err(e) => {
                     warn!(target: LOG_TARGET, "Error getting mempool transaction count: {}", e);
-                    return Err(BaseNodeClientError::ConnectionError);
+                    return Err(e.into());
                 },
             }
         }
@@ -291,14 +291,160 @@ impl BaseNodeClient for GrpcBaseNodeClient {
                     break;
                 },
                 Err(e) => {
-                    return Err(BaseNodeClientError::InvalidPeerMessage(format!(
-                        "Error reading stream: {}",
-                        e
-                    )));
+                    return Err(e.into());
                 },
             }
         }
 
         Ok(responses)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        convert::Infallible,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use futures_util::stream;
+    use tari_ootle_common_types::optional::IsNotFoundError;
+    use tonic::{
+        Request,
+        Response,
+        Status,
+        body::Body,
+        codec::ProstCodec,
+        codegen::{Service, http},
+        server::{Grpc, NamedService, ServerStreamingService},
+    };
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct MidStreamErrorServer;
+
+    impl NamedService for MidStreamErrorServer {
+        const NAME: &'static str = "tari.rpc.BaseNode";
+    }
+
+    struct StreamErrorSvc<Req, Resp> {
+        status: Status,
+        _phantom: std::marker::PhantomData<fn(Req) -> Resp>,
+    }
+
+    impl<Req, Resp> ServerStreamingService<Req> for StreamErrorSvc<Req, Resp>
+    where
+        Req: Send + 'static,
+        Resp: Send + 'static,
+    {
+        type Future = Pin<Box<dyn std::future::Future<Output = Result<Response<Self::ResponseStream>, Status>> + Send>>;
+        type Response = Resp;
+        type ResponseStream = Pin<Box<dyn Stream<Item = Result<Resp, Status>> + Send>>;
+
+        fn call(&mut self, _request: Request<Req>) -> Self::Future {
+            let status = self.status.clone();
+            Box::pin(async move {
+                Ok(Response::new(
+                    Box::pin(stream::once(async move { Err(status) })) as Self::ResponseStream
+                ))
+            })
+        }
+    }
+
+    impl Service<http::Request<Body>> for MidStreamErrorServer {
+        type Error = Infallible;
+        type Future = Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+        type Response = http::Response<Body>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: http::Request<Body>) -> Self::Future {
+            match req.uri().path() {
+                "/tari.rpc.BaseNode/GetSideChainUtxos" => Box::pin(async move {
+                    let mut grpc = Grpc::new(ProstCodec::<
+                        grpc::GetSideChainUtxosResponse,
+                        grpc::GetSideChainUtxosRequest,
+                    >::default());
+                    let svc = StreamErrorSvc::<grpc::GetSideChainUtxosRequest, grpc::GetSideChainUtxosResponse> {
+                        status: Status::not_found("missing utxos"),
+                        _phantom: std::marker::PhantomData,
+                    };
+                    Ok(grpc.server_streaming(svc, req).await)
+                }),
+                "/tari.rpc.BaseNode/GetMempoolTransactions" => Box::pin(async move {
+                    let mut grpc = Grpc::new(ProstCodec::<
+                        grpc::GetMempoolTransactionsResponse,
+                        grpc::GetMempoolTransactionsRequest,
+                    >::default());
+                    let svc =
+                        StreamErrorSvc::<grpc::GetMempoolTransactionsRequest, grpc::GetMempoolTransactionsResponse> {
+                            status: Status::unavailable("mempool unavailable"),
+                            _phantom: std::marker::PhantomData,
+                        };
+                    Ok(grpc.server_streaming(svc, req).await)
+                }),
+                _ => Box::pin(async move { Ok(Status::unimplemented("unimplemented").into_http()) }),
+            }
+        }
+    }
+
+    async fn spawn_mock_server() -> Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = stream::unfold(listener, |listener| async move {
+            let item = listener.accept().await.map(|(stream, _)| stream);
+            Some((item, listener))
+        });
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(MidStreamErrorServer)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        Url::parse(&format!("http://{addr}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_mempool_transaction_count_returns_err_instead_of_panicking_on_connect_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let url = Url::parse(&format!("http://{closed_addr}")).unwrap();
+        let mut client = GrpcBaseNodeClient::new(url);
+        let err = client.get_mempool_transaction_count().await.unwrap_err();
+        assert!(
+            matches!(err, BaseNodeClientError::GrpcConnection(_)),
+            "expected GrpcConnection, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_methods_preserve_grpc_status_and_not_found_classification() {
+        let url = spawn_mock_server().await;
+        let mut client = GrpcBaseNodeClient::new(url);
+
+        let err = client.get_sidechain_utxos(None, 1).await.unwrap_err();
+        assert!(
+            matches!(err, BaseNodeClientError::GrpcStatus {
+                code: tonic::Code::NotFound,
+                ..
+            }),
+            "expected GrpcStatus(NotFound), got {err:?}"
+        );
+        assert!(err.is_not_found_error());
+
+        let err = client.get_mempool_transaction_count().await.unwrap_err();
+        assert!(
+            matches!(err, BaseNodeClientError::GrpcStatus {
+                code: tonic::Code::Unavailable,
+                ..
+            }),
+            "expected GrpcStatus(Unavailable), got {err:?}"
+        );
     }
 }

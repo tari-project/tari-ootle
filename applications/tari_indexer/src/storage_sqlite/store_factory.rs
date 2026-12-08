@@ -3487,4 +3487,32 @@ pub(crate) mod tests {
             (Epoch(1), all)
         ]);
     }
+
+    #[tokio::test]
+    async fn epoch_checkpoint_get_all_returns_empty_above_i64_max() {
+        let (_dir, store) = temp_store().await;
+        let all = ShardGroup::new(1u32, 255u32);
+        store_checkpoints(&store, vec![epoch_checkpoint(0, all), epoch_checkpoint(1, all)]).await;
+
+        assert!(
+            checkpoint_keys(&store, Epoch(i64::MAX as u64 + 1), None)
+                .await
+                .is_empty()
+        );
+        assert!(checkpoint_keys(&store, Epoch(u64::MAX), None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_template_catalogue_returns_not_found_for_unknown_cursor() {
+        use tari_ootle_common_types::optional::IsNotFoundError;
+        use tari_template_lib_types::TemplateAddress;
+
+        let (_dir, store) = temp_store().await;
+        let missing = TemplateAddress::default();
+        let err = crate::store::ReadOnlyStore::new(store)
+            .list_template_catalogue(None, Some(&missing), 20)
+            .await
+            .unwrap_err();
+        assert!(err.is_not_found_error(), "expected NotFound, got {err}");
+    }
 }

@@ -739,9 +739,13 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
         const OPERATION: &str = "epoch_checkpoint_get_all";
         use crate::storage_sqlite::schema::epoch_checkpoints;
 
+        let Ok(from_epoch) = i64::try_from(from_epoch.as_u64()) else {
+            return Ok(Vec::new());
+        };
+
         let mut query = epoch_checkpoints::table
             .select(epoch_checkpoints::json_data)
-            .filter(epoch_checkpoints::epoch.ge(from_epoch.as_u64() as i64))
+            .filter(epoch_checkpoints::epoch.ge(from_epoch))
             .into_boxed();
         if let Some(shard) = shard {
             let shard = shard.as_u32() as i32;
@@ -1152,8 +1156,9 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
                 .map_err(|e| StorageError::QueryError {
                     reason: format!("{OPERATION}: cursor lookup: {e}"),
                 })?
-                .ok_or_else(|| StorageError::QueryError {
-                    reason: format!("{OPERATION}: cursor template address {after_address} not found"),
+                .ok_or_else(|| StorageError::NotFound {
+                    item: "template_catalogue_entry",
+                    key: after_address.to_string(),
                 })?;
 
             query = query.filter(template_catalogue::id.gt(cursor_id));

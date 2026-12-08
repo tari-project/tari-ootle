@@ -1,7 +1,7 @@
 // Copyright 2025 The Tari Project
 // SPDX-License-Identifier: BSD-3-Clause
 
-import { useWebauthnAlreadyRegistered } from "@api/hooks/useWebauthn";
+import { markWebauthnRegistered, useWebauthnAlreadyRegistered } from "@api/hooks/useWebauthn";
 import Error from "@components/Error";
 import Loading from "@components/Loading";
 import type { Permission } from "@tari-project/ootle-ts-bindings";
@@ -39,13 +39,18 @@ export default function WebAuthn(props: WebauthnProps) {
     registered: alreadyRegisteredResponse?.registered,
   });
 
+  const handleRegistrationAuthenticated = () => {
+    markWebauthnRegistered();
+    onAuthenticated();
+  };
+
   switch (view.kind) {
     case "loading":
       return <Loading />;
     case "error":
       return <Error message={view.message} />;
     case "register":
-      return <WebauthnRegistration onAuthenticated={onAuthenticated} />;
+      return <WebauthnRegistration onAuthenticated={handleRegistrationAuthenticated} />;
     case "login":
       return <WebauthnLogin onAuthenticated={onAuthenticated} />;
   }

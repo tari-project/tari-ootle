@@ -7,6 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use axum_jrpc::{JsonRpcAnswer, JsonRpcRequest, JsonRpcResponse};
@@ -33,6 +34,8 @@ use webrtc::{
 };
 
 const LOG_TARGET: &str = "tari::ootle::wallet_daemon::webrtc";
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SIGNALING_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize, Debug)]
 struct Request {
@@ -79,8 +82,13 @@ async fn make_request<T: Serialize>(
     token: Option<&str>,
     method: String,
     params: T,
+    request_timeout: Option<Duration>,
 ) -> anyhow::Result<serde_json::Value> {
-    let client = reqwest::Client::new();
+    let mut client_builder = reqwest::Client::builder().connect_timeout(HTTP_CONNECT_TIMEOUT);
+    if let Some(timeout) = request_timeout {
+        client_builder = client_builder.timeout(timeout);
+    }
+    let client = client_builder.build()?;
     let body = JsonRpcRequest {
         id: axum_jrpc::Id::Num(0),
         method,
@@ -121,6 +129,7 @@ pub async fn on_ice_candidate(
                         Some(signaling_server_token_clone.as_str()),
                         "add.answer_ice_candidate".to_string(),
                         ice_candidate,
+                        Some(SIGNALING_REQUEST_TIMEOUT),
                     )
                     .await
                     {
@@ -154,6 +163,7 @@ async fn handle_webrtc_request(
             Some(permissions_token.as_str()),
             request.method,
             request.params,
+            None,
         )
         .await
         .unwrap_or_else(|e| json!({"error": e.to_string()}))
@@ -201,6 +211,7 @@ async fn negotiate_webrtc_session(
         Some(signaling_server_token),
         "get.offer".to_string(),
         json!({}),
+        Some(SIGNALING_REQUEST_TIMEOUT),
     )
     .await?;
 
@@ -217,6 +228,7 @@ async fn negotiate_webrtc_session(
         Some(signaling_server_token),
         "get.offer_ice_candidates".to_string(),
         json!({}),
+        Some(SIGNALING_REQUEST_TIMEOUT),
     )
     .await?;
 
@@ -233,6 +245,7 @@ async fn negotiate_webrtc_session(
         Some(signaling_server_token),
         "add.answer".to_string(),
         &answer.sdp,
+        Some(SIGNALING_REQUEST_TIMEOUT),
     )
     .await?;
 
@@ -302,17 +315,15 @@ async fn webrtc_start_session_with_config(
         ))
     }));
 
-    let session_result = async {
-        negotiate_webrtc_session(&pc, signaling_server_token.as_str(), signaling_server_address).await?;
-        tokio::select! {
-            _ = shutdown_signal => {},
-            _ = peer_closed.notified() => {
-                log::info!(target: LOG_TARGET, "WebRTC peer connection closed or failed; closing session");
-            },
-        }
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
+    let session_result = tokio::select! {
+        _ = shutdown_signal => Ok(()),
+        result = async {
+            negotiate_webrtc_session(&pc, signaling_server_token.as_str(), signaling_server_address).await?;
+            peer_closed.notified().await;
+            log::info!(target: LOG_TARGET, "WebRTC peer connection closed or failed; closing session");
+            Ok::<(), anyhow::Error>(())
+        } => result,
+    };
 
     let close_result = pc.close().await;
     session_result?;
@@ -322,7 +333,7 @@ async fn webrtc_start_session_with_config(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Mutex, time::Duration};
+    use std::sync::Mutex;
 
     use axum::{Json, Router, extract::State, routing::post};
     use tari_shutdown::Shutdown;
@@ -661,5 +672,68 @@ mod tests {
             .unwrap();
         session_res.unwrap();
         assert!(!session_shutdown.is_triggered());
+    }
+
+    #[tokio::test]
+    async fn webrtc_session_cancels_stalled_signaling_negotiation_on_shutdown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
+        let (_hold_tx, hold_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            drop(accepted_tx.send(()));
+            drop(hold_rx.await);
+        });
+
+        let shutdown = Shutdown::new();
+        let session_handle = tokio::spawn(webrtc_start_session_with_config(
+            "sig-token".to_string(),
+            EncodedJwtString::from("jwt".to_string()),
+            "127.0.0.1:1".parse().unwrap(),
+            stalled_addr,
+            shutdown.to_signal(),
+            RTCConfiguration::default(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("client connected to stalled signaling server")
+            .unwrap();
+
+        shutdown.trigger();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), session_handle)
+            .await
+            .expect("webrtc_start_session must exit promptly on shutdown during signaling")
+            .unwrap();
+        res.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn make_request_times_out_when_signaling_server_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = listener.local_addr().unwrap();
+        let (_hold_tx, hold_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            drop(hold_rx.await);
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            make_request(
+                &format!("http://{stalled_addr}"),
+                Some("sig-token"),
+                "get.offer".to_string(),
+                json!({}),
+                Some(Duration::from_millis(100)),
+            ),
+        )
+        .await
+        .expect("make_request must enforce its own timeout");
+        assert!(result.is_err());
+        server.abort();
     }
 }

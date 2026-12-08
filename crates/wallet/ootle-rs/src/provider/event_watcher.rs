@@ -83,24 +83,33 @@ impl TransactionEventStream {
     /// Consume into a futures Stream of TransactionEvent items.
     pub fn into_stream(self) -> impl Stream<Item = Result<TransactionEvent, EventWatcherError>> {
         async_stream::stream! {
-            let client = match self.client.upgrade() {
-                Some(client) => client,
-                None => {
-                    error!("Indexer REST client has been dropped");
-                    yield Err(EventWatcherError::ClientDropped);
-                    return;
-                },
-            };
+            let (mut endpoint_changes, mut events) = {
+                let client = match self.client.upgrade() {
+                    Some(client) => client,
+                    None => {
+                        error!("Indexer REST client has been dropped");
+                        yield Err(EventWatcherError::ClientDropped);
+                        return;
+                    },
+                };
 
-            let mut endpoint_changes = client.subscribe_endpoint_changes();
-            let req = self.filter.into_request();
-            let mut events = match client.sse_transaction_events(req).await {
-                Ok(stream) => stream,
-                Err(err) => {
-                    error!(%err, "Failed to start transaction event stream");
-                    yield Err(EventWatcherError::IndexerClientError(err));
-                    return;
-                },
+                let mut endpoint_changes = client.subscribe_endpoint_changes();
+                let req = self.filter.into_request();
+                let events = tokio::select! {
+                    new_endpoint = endpoint_changes.changed() => {
+                        yield Err(EventWatcherError::EndpointChanged { new_endpoint });
+                        return;
+                    },
+                    result = client.sse_transaction_events(req) => match result {
+                        Ok(stream) => stream,
+                        Err(err) => {
+                            error!(%err, "Failed to start transaction event stream");
+                            yield Err(EventWatcherError::IndexerClientError(err));
+                            return;
+                        },
+                    },
+                };
+                (endpoint_changes, events)
             };
 
             loop {
@@ -162,6 +171,7 @@ mod tests {
     use tari_ootle_common_types::engine_types::{encoded::Encoded, events::Event};
     use tari_ootle_transaction::TransactionId;
     use tari_template_lib_types::Metadata;
+    use tokio::{io::AsyncReadExt, net::TcpListener, sync::mpsc};
 
     use super::*;
     use crate::provider::test_sse_server::{spawn_sse_server, spawn_sse_server_sending};
@@ -195,6 +205,7 @@ mod tests {
         assert_eq!(streamed.id, 7);
         assert_eq!(streamed.transaction_id, TransactionId::new([1; 32]));
         assert_eq!(*streamed.event, event);
+        assert_eq!(Arc::strong_count(&client), 1);
     }
 
     #[tokio::test]
@@ -217,6 +228,52 @@ mod tests {
         let err = tokio::time::timeout(Duration::from_secs(5), first)
             .await
             .expect("stream did not end")
+            .expect("stream ended without an error")
+            .unwrap_err();
+        assert!(
+            matches!(&err, EventWatcherError::EndpointChanged { new_endpoint } if new_endpoint.as_str() == url_b),
+            "unexpected error: {err}"
+        );
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn switching_endpoint_while_connecting_ends_the_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_a = format!("http://{}/", listener.local_addr().unwrap());
+        let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            let _ignore = connected_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        let (url_b, _) = spawn_sse_server(None).await;
+        let client = Arc::new(IndexerRestApiClient::connect(url_a).unwrap());
+
+        let stream =
+            TransactionEventStream::new(Arc::downgrade(&client), TransactionEventFilter::default()).into_stream();
+        pin_mut!(stream);
+        let first = stream.next();
+        pin_mut!(first);
+        tokio::select! {
+            _ = connected_rx.recv() => {},
+            _ = &mut first => panic!("stream yielded before the endpoint changed"),
+        }
+
+        client.set_endpoint(url_b.as_str()).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("stream did not end while connecting")
             .expect("stream ended without an error")
             .unwrap_err();
         assert!(

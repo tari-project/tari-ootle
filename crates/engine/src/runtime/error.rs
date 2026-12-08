@@ -541,6 +541,15 @@ impl RuntimeError {
                  points: {consumed_points} of {allowance} allowance points already consumed"
             )),
             Self::FeePaymentInMainIntent => RejectReason::FeePaymentInMainIntent,
+            Self::SpendScriptRejected { details } => {
+                let inner = details.to_reject_reason(instruction_idx);
+                self.wrap_nested_reject_reason(instruction_idx, inner)
+            },
+            Self::CrossTemplateCallFunctionError { details, .. } |
+            Self::CrossTemplateCallMethodError { details, .. } => {
+                let inner = details.to_reject_reason(instruction_idx);
+                self.wrap_nested_reject_reason(instruction_idx, inner)
+            },
             err => {
                 let code = err.failure_code();
                 if code == ExecutionFailureCode::Unclassified {
@@ -554,6 +563,30 @@ impl RuntimeError {
                     message: format!("{instruction_prefix}{err}"),
                 }
             },
+        }
+    }
+
+    /// Preserves the inner consensus reject classification (e.g. `InsufficientFeesPaid`,
+    /// `SubstateNotFound`, `FeePaymentInMainIntent`) while attaching this wrapper's error context.
+    fn wrap_nested_reject_reason(&self, instruction_idx: Option<usize>, inner: RejectReason) -> RejectReason {
+        let instruction_prefix = if let Some(ref idx) = instruction_idx {
+            format_args!("At instruction #{}: ", *idx)
+        } else {
+            format_args!("")
+        };
+        match inner {
+            RejectReason::SubstateNotFound(_) => {
+                RejectReason::SubstateNotFound(format!("{instruction_prefix}{self}"))
+            },
+            RejectReason::InsufficientFeesPaid(_) => {
+                RejectReason::InsufficientFeesPaid(format!("{instruction_prefix}{self}"))
+            },
+            RejectReason::FeePaymentInMainIntent => RejectReason::FeePaymentInMainIntent,
+            RejectReason::ExecutionFailure { code, .. } => RejectReason::ExecutionFailure {
+                code,
+                message: format!("{instruction_prefix}{self}"),
+            },
+            other => other,
         }
     }
 

@@ -99,6 +99,12 @@ fn validate_indexer_url(field: &str, url: &Url) -> Result<(), anyhow::Error> {
             )),
         ));
     }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid_params(
+            field,
+            Some("The indexer URL must not include a query string or fragment"),
+        ));
+    }
     Ok(())
 }
 
@@ -122,8 +128,12 @@ fn requested_indexer_urls(req: &SettingsSetRequest) -> Result<Option<Vec<Url>>, 
         ));
     }
     let mut unique = Vec::with_capacity(urls.len());
-    for url in urls {
+    for mut url in urls {
         validate_indexer_url(field, &url)?;
+        if !url.path().ends_with('/') {
+            let path = format!("{}/", url.path());
+            url.set_path(&path);
+        }
         if !unique.contains(&url) {
             unique.push(url);
         }
@@ -277,5 +287,29 @@ mod tests {
     fn a_loopback_indexer_url_is_accepted() {
         validate_indexer_url("indexer_url", &Url::parse("http://127.0.0.1:18300").unwrap()).unwrap();
         validate_indexer_url("indexer_url", &Url::parse("https://indexer.example/json_rpc").unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_indexer_url_with_query_or_fragment_is_refused_without_echoing_it() {
+        for url in [
+            "https://indexer.example/?token=swordfish",
+            "https://indexer.example/#swordfish",
+        ] {
+            let err = validate_indexer_url("indexer_url", &Url::parse(url).unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("swordfish"), "{err}");
+        }
+    }
+
+    #[test]
+    fn non_root_indexer_paths_are_normalized_with_trailing_slash_and_deduplicated() {
+        let urls = requested_indexer_urls(&request_many(&[
+            "https://proxy.example/indexer",
+            "https://proxy.example/indexer/",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(urls, vec![Url::parse("https://proxy.example/indexer/").unwrap()]);
     }
 }

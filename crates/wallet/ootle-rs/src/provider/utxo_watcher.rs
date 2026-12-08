@@ -144,22 +144,24 @@ impl StealthUtxoStream {
     /// Consume into a futures Stream of typed [`StealthUtxoFrame`] items.
     pub fn into_stream(self) -> impl Stream<Item = Result<StealthUtxoFrame, UtxoWatcherError>> {
         async_stream::stream! {
-            let client = match self.client.upgrade() {
-                Some(client) => client,
-                None => {
-                    error!("Indexer REST client has been dropped");
-                    yield Err(UtxoWatcherError::ClientDropped);
-                    return;
-                },
-            };
+            let mut stream = {
+                let client = match self.client.upgrade() {
+                    Some(client) => client,
+                    None => {
+                        error!("Indexer REST client has been dropped");
+                        yield Err(UtxoWatcherError::ClientDropped);
+                        return;
+                    },
+                };
 
-            let mut stream = match client.stream_utxo_updates_protobuf(self.request.into_request()).await {
-                Ok(stream) => stream,
-                Err(err) => {
-                    error!(%err, "Failed to start stealth UTXO update stream");
-                    yield Err(UtxoWatcherError::IndexerClientError(err));
-                    return;
-                },
+                match client.stream_utxo_updates_protobuf(self.request.into_request()).await {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        error!(%err, "Failed to start stealth UTXO update stream");
+                        yield Err(UtxoWatcherError::IndexerClientError(err));
+                        return;
+                    },
+                }
             };
 
             // `EndOfShard` on the wire does not carry the shard number; stamp it from the preceding
@@ -170,6 +172,12 @@ impl StealthUtxoStream {
                     Some(Ok(payload)) => {
                         let UtxoUpdatePayload { sos, update, eos } = payload;
                         if let Some(sos) = sos {
+                            if let Some(prev) = current_shard {
+                                yield Err(UtxoWatcherError::DecodeError(format!(
+                                    "StartOfShard received before EndOfShard for shard {prev}"
+                                )));
+                                return;
+                            }
                             let shard = Shard::from(sos.shard);
                             current_shard = Some(shard);
                             yield Ok(StealthUtxoFrame::StartOfShard {
@@ -181,6 +189,12 @@ impl StealthUtxoStream {
                             });
                         }
                         if let Some(update) = update {
+                            if current_shard.is_none() {
+                                yield Err(UtxoWatcherError::DecodeError(
+                                    "UTXO update received before any StartOfShard".to_string(),
+                                ));
+                                return;
+                            }
                             match convert_update(update) {
                                 Ok(frame) => yield Ok(frame),
                                 Err(err) => {
@@ -210,7 +224,14 @@ impl StealthUtxoStream {
                         yield Err(UtxoWatcherError::StreamError(err));
                         return;
                     },
-                    None => return,
+                    None => {
+                        if let Some(shard) = current_shard {
+                            yield Err(UtxoWatcherError::DecodeError(format!(
+                                "UTXO update stream ended before EndOfShard for shard {shard}"
+                            )));
+                        }
+                        return;
+                    },
                 }
             }
         }
@@ -488,6 +509,14 @@ impl FromIterator<(Shard, ShardPosition)> for ShardCursor {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use axum::{Router, http::header, routing::post};
+    use futures::{StreamExt, pin_mut};
+    use tari_indexer_client::prost::Message;
+    use tari_template_lib_types::constants::PUBLIC_IDENTITY_RESOURCE_ADDRESS;
+    use tokio::net::TcpListener;
+
     use super::*;
 
     const SHARD: Shard = Shard::from_u32(1);
@@ -708,5 +737,143 @@ mod tests {
         ]);
         let json = serde_json::to_string(&cursor).unwrap();
         assert_eq!(serde_json::from_str::<ShardCursor>(&json).unwrap(), cursor);
+    }
+
+    async fn spawn_utxo_stream_server(payloads: Vec<UtxoUpdatePayload>) -> String {
+        let mut body = Vec::new();
+        for payload in payloads {
+            body.extend_from_slice(&payload.encode_length_delimited_to_vec());
+        }
+        let router = Router::new().route(
+            "/utxos/stream",
+            post(move || {
+                let body = body.clone();
+                async move { ([(header::CONTENT_TYPE, "application/x-protobuf")], body) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        url
+    }
+
+    fn sample_watch_request() -> StealthUtxoWatchRequest {
+        StealthUtxoWatchRequest {
+            resource_address: PUBLIC_IDENTITY_RESOURCE_ADDRESS,
+            from_epoch: Epoch(0),
+            shard_state_versions: vec![],
+            unspent_only: false,
+            per_shard_limit: 10,
+        }
+    }
+
+    fn sample_sos(shard: u32) -> protobuf::StartOfShard {
+        protobuf::StartOfShard {
+            shard,
+            max_state_version: 5,
+            num_updates: 1,
+            has_more: false,
+            spends_incomplete: false,
+        }
+    }
+
+    fn sample_unspent() -> protobuf::WalletUtxoUpdate {
+        protobuf::WalletUtxoUpdate::Unspent(protobuf::UtxoUnspent {
+            tag: 7,
+            public_nonce: vec![0u8; 32],
+        })
+    }
+
+    #[tokio::test]
+    async fn valid_coalesced_shard_payload_streams_and_releases_client() {
+        let url = spawn_utxo_stream_server(vec![UtxoUpdatePayload {
+            sos: Some(sample_sos(1)),
+            update: Some(sample_unspent()),
+            eos: Some(protobuf::EndOfShard { max_state_version: 5 }),
+        }])
+        .await;
+        let client = Arc::new(IndexerRestApiClient::connect(url).unwrap());
+        let stream = StealthUtxoStream::new(Arc::downgrade(&client), sample_watch_request()).into_stream();
+        pin_mut!(stream);
+
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, StealthUtxoFrame::StartOfShard { shard, .. } if shard == SHARD));
+        assert_eq!(Arc::strong_count(&client), 1);
+
+        let second = stream.next().await.unwrap().unwrap();
+        assert!(matches!(second, StealthUtxoFrame::Unspent { .. }));
+        let third = stream.next().await.unwrap().unwrap();
+        assert!(matches!(third, StealthUtxoFrame::EndOfShard { shard, .. } if shard == SHARD));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn update_without_start_of_shard_errors() {
+        let url = spawn_utxo_stream_server(vec![UtxoUpdatePayload {
+            sos: None,
+            update: Some(sample_unspent()),
+            eos: None,
+        }])
+        .await;
+        let client = Arc::new(IndexerRestApiClient::connect(url).unwrap());
+        let stream = StealthUtxoStream::new(Arc::downgrade(&client), sample_watch_request()).into_stream();
+        pin_mut!(stream);
+
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(err, UtxoWatcherError::DecodeError(_)), "unexpected: {err}");
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn overlapping_start_of_shard_without_end_errors() {
+        let url = spawn_utxo_stream_server(vec![
+            UtxoUpdatePayload {
+                sos: Some(sample_sos(1)),
+                update: None,
+                eos: None,
+            },
+            UtxoUpdatePayload {
+                sos: Some(sample_sos(2)),
+                update: None,
+                eos: None,
+            },
+        ])
+        .await;
+        let client = Arc::new(IndexerRestApiClient::connect(url).unwrap());
+        let stream = StealthUtxoStream::new(Arc::downgrade(&client), sample_watch_request()).into_stream();
+        pin_mut!(stream);
+
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            StealthUtxoFrame::StartOfShard { shard, .. } if shard == SHARD
+        ));
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(err, UtxoWatcherError::DecodeError(_)), "unexpected: {err}");
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn truncated_shard_before_end_of_shard_errors() {
+        let url = spawn_utxo_stream_server(vec![UtxoUpdatePayload {
+            sos: Some(sample_sos(1)),
+            update: None,
+            eos: None,
+        }])
+        .await;
+        let client = Arc::new(IndexerRestApiClient::connect(url).unwrap());
+        let stream = StealthUtxoStream::new(Arc::downgrade(&client), sample_watch_request()).into_stream();
+        pin_mut!(stream);
+
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            StealthUtxoFrame::StartOfShard { shard, .. } if shard == SHARD
+        ));
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(err, UtxoWatcherError::DecodeError(_)), "unexpected: {err}");
+        assert!(stream.next().await.is_none());
     }
 }

@@ -99,9 +99,11 @@ export default function GroupLane({
         )}
         <Stack direction="row" spacing={1} alignItems="center">
           <Chip label={phaseLabel(phase)} color={phaseColour(phase)} size="small" sx={{ fontWeight: 600 }} />
-          <Typography variant="caption" color="text.secondary">
-            for {formatDuration(nowSec - group.phase_since_unix_s)}
-          </Typography>
+          {phaseElapsedSecs !== null && (
+            <Typography variant="caption" color="text.secondary">
+              for {formatDuration(phaseElapsedSecs)}
+            </Typography>
+          )}
         </Stack>
         {phase.kind === "Paused" && (
           <Typography variant="caption" color="text.secondary">

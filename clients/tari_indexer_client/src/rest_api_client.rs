@@ -388,7 +388,10 @@ impl IndexerRestApiClient {
     /// Joins `path` onto the current endpoint. The endpoint is read once, so a request built from the result goes
     /// to a single indexer even if [`set_endpoint`](Self::set_endpoint) runs while it is in flight.
     fn url_for(&self, path: &str) -> String {
-        format!("{}{}", *self.endpoint.borrow(), path)
+        let endpoint = self.endpoint.borrow();
+        let base = endpoint.as_str().trim_end_matches('/');
+        let path = path.trim_start_matches('/');
+        format!("{base}/{path}")
     }
 
     async fn send_sse<P: Into<String>, T: Serialize>(
@@ -745,5 +748,48 @@ mod tests {
         client.set_endpoint("not a url").unwrap_err();
 
         assert_eq!(client.endpoint().as_str(), "http://indexer-a.example:18300/");
+    }
+
+    #[test]
+    fn url_for_joins_path_prefixes_with_and_without_trailing_slash() {
+        let without_slash = IndexerRestApiClient::connect("https://proxy.example.com/indexer").unwrap();
+        assert_eq!(
+            without_slash.url_for("network"),
+            "https://proxy.example.com/indexer/network"
+        );
+        assert_eq!(
+            without_slash.url_for("/substates/fetch"),
+            "https://proxy.example.com/indexer/substates/fetch"
+        );
+
+        let with_slash = IndexerRestApiClient::connect("https://proxy.example.com/indexer/").unwrap();
+        assert_eq!(
+            with_slash.url_for("network"),
+            "https://proxy.example.com/indexer/network"
+        );
+
+        let root = IndexerRestApiClient::connect("http://127.0.0.1:18300").unwrap();
+        assert_eq!(root.url_for("network"), "http://127.0.0.1:18300/network");
+    }
+
+    #[tokio::test]
+    async fn sse_events_accepts_content_type_parameters_and_mixed_case() {
+        let body = b"event: TransactionFinalized\ndata: ok\n\n".to_vec();
+        for ct in ["text/event-stream; charset=utf-8", "TEXT/EVENT-STREAM"] {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let client = IndexerRestApiClient::connect(serve_once(head, body.clone())).unwrap();
+            let mut stream = client.sse_events().await.expect("valid SSE content type must succeed");
+            let event = futures::StreamExt::next(&mut stream).await.unwrap().unwrap();
+            assert_eq!(event.event_type, "TransactionFinalized");
+            assert_eq!(event.data, "ok");
+        }
+
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n".to_string();
+        let client = IndexerRestApiClient::connect(serve_once(head, b"{}".to_vec())).unwrap();
+        let err = client.sse_events().await.err().expect("non-SSE content type must fail");
+        assert!(matches!(err, IndexerRestClientError::InvalidResponse { .. }));
     }
 }

@@ -297,10 +297,10 @@ pub fn parse_ootle_address(address: &str) -> Result<ParsedOotleAddress, JsError>
 /// ```text
 /// {
 ///   "witness": {
-///     "amount": <u64>,
+///     "amount": <u64 | decimal string>,
 ///     "mask": <hex 32 bytes>,
 ///     "sender_public_nonce": <hex 32 bytes>,
-///     "minimum_value_promise": <u64>,
+///     "minimum_value_promise": <u64 | decimal string>,
 ///     "encrypted_data": <hex variable-length>,
 ///     "resource_view_key": <hex 32 bytes | null>
 ///   },
@@ -337,10 +337,10 @@ pub fn generate_stealth_outputs_statement(
 /// ```text
 /// {
 ///   "witness": {
-///     "amount": <u64>,
+///     "amount": <u64 | decimal string>,
 ///     "mask": <hex 32 bytes>,
 ///     "sender_public_nonce": <hex 32 bytes>,
-///     "minimum_value_promise": <u64>,
+///     "minimum_value_promise": <u64 | decimal string>,
 ///     "encrypted_data": <hex variable-length>,
 ///     "resource_view_key": <hex 32 bytes | null>
 ///   },
@@ -459,8 +459,8 @@ pub fn build_script_path_witness(conditions_json: &str, leaf_json: &str, data: &
 /// whose revealed leaf gates on `Covenant::BalancePreserved` (see `ootle_wasm_core::stealth::
 /// transfer::build_stealth_transfer_statement` for when a claim is and isn't needed).
 ///
-/// `input_witnesses_json` is a JSON array of `{ "mask_and_value": { "value": <u64>, "mask": <hex
-/// 32 bytes> }, "witness"?: <SpendWitness>, "condition_root"?: <Hash32> }` -- each entry's
+/// `input_witnesses_json` is a JSON array of `{ "mask_and_value": { "value": <u64 | decimal string>,
+/// "mask": <hex 32 bytes> }, "witness"?: <SpendWitness>, "condition_root"?: <Hash32> }` -- each entry's
 /// `witness`/`condition_root` are the exact pair `buildScriptPathWitness` returns, for a
 /// script-path input; omit both for a plain key-path input. Mixing key-path and script-path
 /// inputs in one call is supported.

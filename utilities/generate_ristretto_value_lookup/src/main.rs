@@ -115,7 +115,10 @@ async fn generate_sorted(
     let value_len = SortedLookupHeader::required_value_len(min, max);
     let header = SortedLookupHeader::new(min, max, prefix_len, value_len);
     let count = header.count();
-    let file_size = SortedLookupHeader::SIZE as u64 + count * header.stride() as u64;
+    let file_size = count
+        .checked_mul(header.stride() as u64)
+        .and_then(|data_size| data_size.checked_add(SortedLookupHeader::SIZE as u64))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "table file size exceeds u64::MAX bytes"))?;
 
     let bucket_bits = match bucket_bits {
         Some(bits) if bits > MAX_BUCKET_BITS => {
@@ -541,5 +544,24 @@ mod tests {
         for v in min..=max {
             assert_eq!(lookup.find_value(&point_bytes(v)), Some(v), "failed at {v}");
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_ranges_whose_file_size_overflows_u64() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("value_lookup.bin");
+
+        // Multiplication overflow: count = u64::MAX, stride = 16.
+        let mul_err = generate_sorted(&dest, 1, u64::MAX, 8, 2, Some(0)).await.unwrap_err();
+        assert_eq!(mul_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!dest.exists());
+
+        // Addition overflow: count * 16 = u64::MAX - 15, plus header SIZE (23) overflows u64.
+        let max_add_overflow = u64::MAX / 16 - 1;
+        let add_err = generate_sorted(&dest, 0, max_add_overflow, 8, 2, Some(0))
+            .await
+            .unwrap_err();
+        assert_eq!(add_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!dest.exists());
     }
 }

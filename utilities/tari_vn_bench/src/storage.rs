@@ -90,21 +90,46 @@ fn scratch_path(data_dir: &Path) -> PathBuf {
     data_dir.join(".tari-vn-bench.tmp")
 }
 
+/// Removes the benchmark scratch file on drop so an error mid-run (such as `ENOSPC` during the
+/// 512 MiB sequential write) does not leave a large temporary file on the operator's data volume.
+struct ScratchFileGuard(PathBuf);
+
+impl Drop for ScratchFileGuard {
+    fn drop(&mut self) {
+        let _ignore = fs::remove_file(&self.0);
+    }
+}
+
 pub fn measure(data_dir: &Path, quick: bool) -> anyhow::Result<StorageMeasurement> {
+    let sync_trials = if quick { SYNC_TRIALS_QUICK } else { SYNC_TRIALS };
+    let target_bytes = if quick { SEQ_WRITE_BYTES_QUICK } else { SEQ_WRITE_BYTES };
+    measure_with(
+        data_dir,
+        target_bytes,
+        |scratch| measure_fsync(scratch, sync_trials),
+        |scratch| measure_sequential_write(scratch, target_bytes),
+    )
+}
+
+fn measure_with<F, S>(
+    data_dir: &Path,
+    target_bytes: u64,
+    fsync_fn: F,
+    seq_write_fn: S,
+) -> anyhow::Result<StorageMeasurement>
+where
+    F: FnOnce(&Path) -> anyhow::Result<Sample>,
+    S: FnOnce(&Path) -> anyhow::Result<f64>,
+{
     fs::create_dir_all(data_dir)
         .with_context(|| format!("creating storage benchmark directory {}", data_dir.display()))?;
     let scratch = scratch_path(data_dir);
+    let _scratch_guard = ScratchFileGuard(scratch.clone());
 
     let filesystem = filesystem_for(data_dir);
-    let fsync = measure_fsync(&scratch, if quick { SYNC_TRIALS_QUICK } else { SYNC_TRIALS })
-        .with_context(|| format!("measuring fsync latency in {}", data_dir.display()))?;
-    let target_bytes = if quick { SEQ_WRITE_BYTES_QUICK } else { SEQ_WRITE_BYTES };
-    let sequential_write_mib_per_sec = measure_sequential_write(&scratch, target_bytes)
+    let fsync = fsync_fn(&scratch).with_context(|| format!("measuring fsync latency in {}", data_dir.display()))?;
+    let sequential_write_mib_per_sec = seq_write_fn(&scratch)
         .with_context(|| format!("measuring sequential write throughput in {}", data_dir.display()))?;
-
-    // Best effort: a leftover scratch file is untidy but not a failure worth aborting the report
-    // for, and the caller may have no way to act on it anyway.
-    let _ignore = fs::remove_file(&scratch);
 
     Ok(StorageMeasurement {
         path: data_dir.display().to_string(),
@@ -196,9 +221,19 @@ fn unescape_mount_path(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
-    use super::filesystem_for_in_mounts;
+    use super::{Sample, filesystem_for_in_mounts, measure_with, scratch_path};
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("tari-vn-bench-{tag}-{}-{seq}", std::process::id()))
+    }
 
     #[test]
     fn filesystem_for_in_mounts_handles_rootfs_overmounts_and_escaped_spaces() {
@@ -231,5 +266,44 @@ tmpfs /var/lib/tari tmpfs rw,nosuid 0 0
             filesystem_for_in_mounts(Path::new("/var/lib/tari"), mounts).as_deref(),
             Some("rootfs")
         );
+    }
+
+    #[test]
+    fn measure_with_removes_scratch_file_when_sequential_write_fails() {
+        let dir = unique_test_dir("seq-fail");
+        let err = measure_with(
+            &dir,
+            1024,
+            |scratch| {
+                fs::write(scratch, b"fsync data")?;
+                Ok(Sample::from_millis(vec![1.0]))
+            },
+            |scratch| {
+                fs::write(scratch, vec![0x5Au8; 4096])?;
+                anyhow::bail!("simulated ENOSPC")
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("measuring sequential write throughput"), "{err:#}");
+        assert!(!scratch_path(&dir).exists(), "scratch file must be removed on error");
+        let _ignore = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn measure_with_removes_scratch_file_when_fsync_fails() {
+        let dir = unique_test_dir("fsync-fail");
+        let err = measure_with(
+            &dir,
+            1024,
+            |scratch| {
+                fs::write(scratch, b"partial")?;
+                anyhow::bail!("simulated fsync error")
+            },
+            |_| unreachable!("sequential write must not run after fsync failure"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("measuring fsync latency"), "{err:#}");
+        assert!(!scratch_path(&dir).exists(), "scratch file must be removed on error");
+        let _ignore = fs::remove_dir_all(&dir);
     }
 }

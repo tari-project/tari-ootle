@@ -100,3 +100,19 @@ export function validateViewVaultForm(fields: { vaultId: string; keyId: string }
 
   return { ok: true, vaultId, viewKeyId };
 }
+export interface BalanceDisplayEntry {
+  commitment: string;
+  displayValue: string;
+}
+
+export function formatVaultBalanceEntries(
+  balances: Record<string, number | bigint | null | undefined> | null | undefined,
+): BalanceDisplayEntry[] {
+  if (!balances) {
+    return [];
+  }
+  return Object.entries(balances).map(([commitment, value]) => ({
+    commitment,
+    displayValue: formatDecryptedBalance(value),
+  }));
+}

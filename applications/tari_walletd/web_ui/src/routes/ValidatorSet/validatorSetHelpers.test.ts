@@ -27,4 +27,14 @@ describe("validatorSetHelpers", () => {
     expect(formatNetworkEpoch(null, true)).toBe("Loading...");
     expect(formatNetworkEpoch(null, false)).toBe("Unknown (indexer unreachable)");
   });
+
+  it("returns Unknown for non-finite or out-of-range timestamps", () => {
+    const now = 1_700_000_060_000;
+    expect(formatUnixTime(Number.NaN, now)).toBe("Unknown");
+    expect(formatUnixTime(Number.POSITIVE_INFINITY, now)).toBe("Unknown");
+    expect(formatUnixTime(Number.NEGATIVE_INFINITY, now)).toBe("Unknown");
+    expect(formatUnixTime(1e15, now)).toBe("Unknown");
+    expect(formatRelativeTime(new Date(Number.NaN), now)).toBe("Unknown");
+    expect(formatRelativeTime(new Date(now), Number.NaN)).toBe("Unknown");
+  });
 });

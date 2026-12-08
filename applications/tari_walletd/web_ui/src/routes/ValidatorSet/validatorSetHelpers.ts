@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 export function formatRelativeTime(date: Date, nowMs: number = Date.now()): string {
-  const seconds = Math.max(0, Math.floor((nowMs - date.getTime()) / 1000));
+  const dateMs = date.getTime();
+  if (!Number.isFinite(dateMs) || !Number.isFinite(nowMs)) {
+    return "Unknown";
+  }
+  const seconds = Math.max(0, Math.floor((nowMs - dateMs) / 1000));
   if (seconds < 60) return `${seconds}s ago`;
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes}m ago`;
@@ -15,7 +19,13 @@ export function formatUnixTime(seconds: number | null | undefined, nowMs: number
   if (seconds == null) {
     return "Never";
   }
+  if (!Number.isFinite(seconds)) {
+    return "Unknown";
+  }
   const date = new Date(seconds * 1000);
+  if (Number.isNaN(date.getTime())) {
+    return "Unknown";
+  }
   return `${date.toLocaleString()} (${formatRelativeTime(date, nowMs)})`;
 }
 

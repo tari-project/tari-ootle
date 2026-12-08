@@ -31,7 +31,7 @@
 //! `RistrettoSecretKey` derives `ZeroizeOnDrop`. The borrowed `SecretKeyBytes` secrets likewise wipe
 //! themselves on drop (their newtype `ZeroizeOnDrop`s — see [`crate::types::bytes`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use tari_crypto::{
     ristretto::{RistrettoPublicKey, RistrettoSecretKey},
@@ -170,9 +170,10 @@ impl WantList {
 /// Builds the `account_pk_hex → view-only secret` map the stealth resolver consumes.
 ///
 /// Zips `intent.inputs[i].owner_account_pk` with `secrets[i]` positionally; a length mismatch is an
-/// [`OotleSdkError::Validation`]. The map is keyed by the owner account public key's **lowercase
-/// hex** (matching [`WantItem::StealthUtxo::owner_account_pk`]), so the resolver can look up the
-/// right secret regardless of input ordering.
+/// [`OotleSdkError::Validation`]. Inputs sharing an `owner_account_pk` must carry the same secret; a
+/// mismatch is an [`OotleSdkError::Validation`]. The map is keyed by the owner account public key's
+/// **lowercase hex** (matching [`WantItem::StealthUtxo::owner_account_pk`]), so the resolver can look
+/// up the right secret regardless of input ordering.
 ///
 /// The "spend secret" is the account's **view-only secret key** — both the internal
 /// `decrypt_input_data` and [`StealthCryptoApi::decrypt_utxo_data`] derive the AEAD decryption key
@@ -190,15 +191,22 @@ pub fn spend_secrets_map(
     }
     let mut map = HashMap::with_capacity(intent.inputs.len());
     for (input, secret) in intent.inputs.iter().zip(secrets.iter()) {
-        map.insert(input.owner_account_pk.to_hex(), secret.clone());
-    }
-    // Two inputs sharing an owner pk but supplied *different* secrets would silently collapse to the
-    // last one. Distinct owner pks are required so the per-input lookup is unambiguous.
-    if map.len() != intent.inputs.len() {
-        return Err(OotleSdkError::Validation(
-            "duplicate owner_account_pk across stealth inputs — each input must carry a distinct owner account pk"
-                .to_string(),
-        ));
+        let owner_pk = input.owner_account_pk.to_hex();
+        match map.entry(owner_pk) {
+            Entry::Vacant(slot) => {
+                slot.insert(secret.clone());
+            },
+            Entry::Occupied(existing) => {
+                // Multiple UTXOs from the same account share its view secret; only conflicting secrets for the same
+                // owner public key are ambiguous and rejected.
+                if existing.get() != secret {
+                    return Err(OotleSdkError::Validation(format!(
+                        "conflicting spend secrets supplied for owner_account_pk '{}'",
+                        existing.key()
+                    )));
+                }
+            },
+        }
     }
     Ok(map)
 }
@@ -811,16 +819,15 @@ mod tests {
         assert_eq!(err.code(), "VALIDATION");
     }
 
-    // Two inputs sharing the same owner pk are rejected by spend_secrets_map (the map would
-    // otherwise silently collapse to one entry).
     #[test]
-    fn duplicate_owner_pk_is_rejected() {
-        let f = make_fixture(1000, 100, 101, 102, 103);
-        let (_, com, owner) = want_fields(&f.want);
-        let input = StealthInputSpec {
-            commitment: crate::types::stealth::CommitmentBytes::from_hex(com).unwrap(),
-            owner_account_pk: PublicKeyBytes::from_hex(owner).unwrap(),
-        };
+    fn same_owner_pk_accepts_identical_view_secret_and_rejects_conflicting_secrets() {
+        let f1 = make_fixture(1000, 100, 101, 102, 103);
+        let f2 = make_fixture(2000, 104, 105, 102, 103);
+        let (_, com1, owner1) = want_fields(&f1.want);
+        let (_, com2, owner2) = want_fields(&f2.want);
+        assert_eq!(owner1, owner2);
+        assert_ne!(com1, com2);
+
         let intent = StealthTransferIntent {
             from_account: crate::types::address::ComponentAddressStr::parse(
                 tari_template_lib_types::ComponentAddress::new(ObjectKey::from_array([0xaa; ObjectKey::LENGTH]))
@@ -829,7 +836,16 @@ mod tests {
             .unwrap(),
             resource_address: ResourceAddressStr::parse(resource().to_string()).unwrap(),
             fee: BoundaryAmount::new(2000),
-            inputs: vec![input.clone(), input],
+            inputs: vec![
+                StealthInputSpec {
+                    commitment: crate::types::stealth::CommitmentBytes::from_hex(com1).unwrap(),
+                    owner_account_pk: PublicKeyBytes::from_hex(owner1).unwrap(),
+                },
+                StealthInputSpec {
+                    commitment: crate::types::stealth::CommitmentBytes::from_hex(com2).unwrap(),
+                    owner_account_pk: PublicKeyBytes::from_hex(owner2).unwrap(),
+                },
+            ],
             outputs: vec![],
             revealed_input_amount: crate::types::U128::ZERO,
             revealed_output_amount: crate::types::U128::ZERO,
@@ -838,13 +854,51 @@ mod tests {
             dry_run: false,
             pay_fee_from_revealed: false,
         };
-        let secrets = vec![
-            SecretKeyBytes::from_bytes(f.view_secret.as_bytes()).unwrap(),
-            SecretKeyBytes::from_bytes(f.view_secret.as_bytes()).unwrap(),
-        ];
-        let err = spend_secrets_map(&intent, &secrets).unwrap_err();
+        let view_secret = SecretKeyBytes::from_bytes(f1.view_secret.as_bytes()).unwrap();
+        let map = spend_secrets_map(&intent, &[view_secret.clone(), view_secret.clone()]).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(owner1), Some(&view_secret));
+
+        let mut seal = None;
+        let mut req = Vec::new();
+        let mut witnesses = Vec::new();
+        let mut mask = RistrettoSecretKey::default();
+        resolve(
+            &f1,
+            Some(serde_json::from_value(f1.value_json.clone()).unwrap()),
+            &map,
+            false,
+            &mut seal,
+            &mut req,
+            &mut witnesses,
+            &mut mask,
+        )
+        .unwrap();
+        resolve(
+            &f2,
+            Some(serde_json::from_value(f2.value_json.clone()).unwrap()),
+            &map,
+            false,
+            &mut seal,
+            &mut req,
+            &mut witnesses,
+            &mut mask,
+        )
+        .unwrap();
+        assert_eq!(witnesses.len(), 2);
+        let seal_signer = seal.as_ref().expect("first input should become seal signer");
+        assert_eq!(seal_signer.account_pk_hex, owner1);
+        assert_eq!(req.len(), 1);
+        assert_eq!(req[0].account_pk_hex, owner2);
+        assert_ne!(seal_signer.public_nonce_bytes, req[0].public_nonce_bytes);
+        let expected_mask = &f1.mask + &f2.mask;
+        assert_eq!(mask.as_bytes(), expected_mask.as_bytes());
+
+        let conflicting = SecretKeyBytes::from_bytes(secret(200).as_bytes()).unwrap();
+        let err = spend_secrets_map(&intent, &[view_secret, conflicting]).unwrap_err();
         assert_eq!(err.code(), "VALIDATION");
-        assert!(err.to_string().contains("duplicate"));
+        assert!(err.to_string().contains("conflicting"));
+        assert!(err.to_string().contains(owner1));
     }
 
     #[test]

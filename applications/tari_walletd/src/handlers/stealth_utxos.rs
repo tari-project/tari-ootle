@@ -7,6 +7,7 @@ use log::info;
 use tari_engine_types::substate::SubstateId;
 use tari_ootle_address::{DestinationTag, Network, OotleAddress};
 use tari_ootle_wallet_crypto::memo::Memo;
+use tari_ootle_wallet_sdk::models::{KeyBranch, KeyId};
 use tari_ootle_walletd_client::{
     permissions::{Crud, Permission},
     types::{
@@ -95,6 +96,24 @@ pub async fn handle_decrypt_value(
         ));
     }
 
+    if let KeyId::Derived { key_branch, .. } = req.view_key_id &&
+        !matches!(
+            key_branch,
+            KeyBranch::ElgamalEncryptionViewKey | KeyBranch::ViewOnlyKey | KeyBranch::Account
+        )
+    {
+        return Err(invalid_params(
+            "view_key_id",
+            Some(format!(
+                "{} cannot be used to decrypt viewable balances: derived keys must use the '{}', '{}', or '{}' branch",
+                req.view_key_id,
+                KeyBranch::ElgamalEncryptionViewKey,
+                KeyBranch::ViewOnlyKey,
+                KeyBranch::Account,
+            )),
+        ));
+    }
+
     // Get view secret key
     let view_key = sdk.key_manager_api().get_key(req.view_key_id)?;
 
@@ -155,4 +174,70 @@ pub async fn handle_get_value_lookup_info(
 ) -> Result<StealthUtxosGetValueLookupInfoResponse, anyhow::Error> {
     context.authorize(token, &[Permission::StealthUtxos(Crud::Read, None)])?;
     crate::handlers::value_lookup::value_lookup_info(context.config().value_lookup_table_file.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum_jrpc::error::{JsonRpcError, JsonRpcErrorReason};
+    use tari_template_lib_types::{ResourceAddress, UtxoId};
+
+    use super::*;
+    use crate::handlers::test_support::TestDaemon;
+
+    fn decrypt_request(view_key_id: KeyId) -> StealthUtxosDecryptValueRequest {
+        let resource_address: ResourceAddress =
+            "resource_0000000000000000000000000000000000000000000000000000000000000001"
+                .parse()
+                .unwrap();
+        StealthUtxosDecryptValueRequest {
+            resource_address,
+            ids: vec![UtxoId::from_array([0x22; 32])],
+            view_key_id,
+            minimum_expected_value: Some(0),
+            maximum_expected_value: Some(10),
+        }
+    }
+
+    #[tokio::test]
+    async fn decrypt_value_rejects_mask_nonce_and_transaction_key_branches() {
+        let daemon = TestDaemon::start().await;
+        let reader = daemon.api_key("reader", "stealth_utxos:read");
+
+        for branch in [
+            KeyBranch::StealthMask,
+            KeyBranch::ConfidentialMask,
+            KeyBranch::Nonce,
+            KeyBranch::Transaction,
+        ] {
+            let err = handle_decrypt_value(&daemon.context, Some(&reader), decrypt_request(KeyId::derived(branch, 0)))
+                .await
+                .unwrap_err();
+            let rpc_err = err
+                .downcast_ref::<JsonRpcError>()
+                .unwrap_or_else(|| panic!("expected JsonRpcError for {branch}, got {err}"));
+            assert_eq!(rpc_err.error_reason(), JsonRpcErrorReason::InvalidParams);
+            assert!(
+                rpc_err.error_message().contains("view_key_id"),
+                "expected view_key_id in error for {branch}, got: {}",
+                rpc_err.error_message()
+            );
+        }
+
+        for branch in [
+            KeyBranch::ElgamalEncryptionViewKey,
+            KeyBranch::ViewOnlyKey,
+            KeyBranch::Account,
+        ] {
+            let err = handle_decrypt_value(&daemon.context, Some(&reader), decrypt_request(KeyId::derived(branch, 0)))
+                .await
+                .unwrap_err();
+            let is_invalid_params = err
+                .downcast_ref::<JsonRpcError>()
+                .is_some_and(|e| e.error_reason() == JsonRpcErrorReason::InvalidParams);
+            assert!(
+                !is_invalid_params,
+                "expected {branch} to pass key validation, got InvalidParams: {err}"
+            );
+        }
+    }
 }

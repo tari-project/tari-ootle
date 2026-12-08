@@ -92,15 +92,28 @@ fn validate_boundary(record: &AuditRecord, header_seen: &mut bool, footer_seen: 
             if *header_seen {
                 anyhow::bail!("audit file contains multiple header records");
             }
+            if *footer_seen {
+                anyhow::bail!("audit file header appeared after footer record");
+            }
             *header_seen = true;
         },
         AuditRecord::Footer(_) => {
             if *footer_seen {
                 anyhow::bail!("audit file contains multiple footer records");
             }
+            if !*header_seen {
+                anyhow::bail!("audit file is missing its header record before the footer");
+            }
             *footer_seen = true;
         },
-        _ => {},
+        _ => {
+            if !*header_seen {
+                anyhow::bail!("audit file is missing its header record before body records");
+            }
+            if *footer_seen {
+                anyhow::bail!("audit file contains records after its footer");
+            }
+        },
     }
     Ok(())
 }
@@ -163,7 +176,15 @@ fn convert_records<R: Read, W: Write>(reader: AuditReader<R>, format: Format, mu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::{AuditFooter, AuditHeader, AuditShard, AuditShardGroup, AuditWriter};
+    use crate::audit::{
+        AuditFooter,
+        AuditHeader,
+        AuditShard,
+        AuditShardGroup,
+        AuditWriter,
+        SubstateAction,
+        SubstateSummary,
+    };
 
     fn sample_header() -> AuditRecord {
         AuditRecord::Header(AuditHeader {
@@ -283,5 +304,54 @@ mod tests {
             assert!(!out_path.exists());
             assert!(!TempFileGuard::new(&out_path).path.exists());
         }
+    }
+
+    fn sample_summary() -> AuditRecord {
+        AuditRecord::SubstateSummary(SubstateSummary {
+            substate_id: "component_0000".into(),
+            shard: AuditShard::Global,
+            action: SubstateAction::Removed,
+            pre_rollback_version: 2,
+            post_rollback_version: None,
+        })
+    }
+
+    #[test]
+    fn rejects_out_of_order_and_trailing_records_for_both_formats() {
+        let cases: &[(&[AuditRecord], &str)] = &[
+            (&[sample_footer(), sample_header()], "missing its header record"),
+            (
+                &[sample_summary(), sample_header(), sample_footer()],
+                "missing its header record",
+            ),
+            (
+                &[sample_header(), sample_footer(), sample_summary()],
+                "records after its footer",
+            ),
+        ];
+
+        for (records, expected_err) in cases {
+            let bytes = encode_records(records);
+            for format in [Format::Jsonl, Format::Json] {
+                let err = convert_records(AuditReader::new(bytes.as_slice()).unwrap(), format, Vec::new()).unwrap_err();
+                assert!(err.to_string().contains(expected_err), "{err}");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("trailing.audit");
+        let out_path = dir.path().join("trailing.jsonl");
+        let trailing = encode_records(&[sample_header(), sample_footer(), sample_summary()]);
+        std::fs::write(&audit_path, &trailing).unwrap();
+
+        let err = run(Args {
+            audit: audit_path,
+            format: Format::Jsonl,
+            out: Some(out_path.clone()),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("records after its footer"), "{err}");
+        assert!(!out_path.exists());
+        assert!(!TempFileGuard::new(&out_path).path.exists());
     }
 }

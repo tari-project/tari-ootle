@@ -27,7 +27,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { IoCheckmark, IoClose } from "react-icons/io5";
 import { LuPencilLine } from "react-icons/lu";
 import { useAccountsRename } from "../services/api/hooks/useAccounts";
-import { getValidatedRename, runIfAccountActive } from "./accountNameHelpers";
+import { formatRenameError, getValidatedRename, runIfAccountActive } from "./accountNameHelpers";
 
 export interface AccountNameProps {
   accountAddress: ComponentAddress;
@@ -46,6 +46,7 @@ const AccountName: React.FC<AccountNameProps> = ({
 }) => {
   const [isEditingName, setIsEditingName] = useState(false);
   const [newName, setNewName] = useState("");
+  const [renameError, setRenameError] = useState<string | null>(null);
   const activeAccountRef = useRef<ComponentAddress>(accountAddress);
 
   const renameAccountMutation = useAccountsRename();
@@ -56,22 +57,26 @@ const AccountName: React.FC<AccountNameProps> = ({
     activeAccountRef.current = accountAddress;
     setIsEditingName(false);
     setNewName("");
+    setRenameError(null);
   }, [accountAddress]);
 
   const handleStartEdit = () => {
     setIsEditingName(true);
     setNewName(currentName || "");
+    setRenameError(null);
   };
 
   const handleCancelEdit = () => {
     setIsEditingName(false);
     setNewName("");
+    setRenameError(null);
   };
 
   const handleSaveRename = () => {
     const trimmedName = getValidatedRename(newName, currentName);
     if (trimmedName) {
       const targetAccount = accountAddress;
+      setRenameError(null);
       renameAccountMutation.mutate(
         {
           account: targetAccount,
@@ -87,6 +92,7 @@ const AccountName: React.FC<AccountNameProps> = ({
           onError: (error: any) => {
             console.error("Error renaming account:", error);
             runIfAccountActive(targetAccount, activeAccountRef.current, () => {
+              setRenameError(formatRenameError(error));
               onRenameError?.(error);
             });
           },
@@ -110,12 +116,17 @@ const AccountName: React.FC<AccountNameProps> = ({
       {isEditingName ? (
         <TextField
           value={newName}
-          onChange={(e) => setNewName(e.target.value)}
+          onChange={(e) => {
+            setNewName(e.target.value);
+            setRenameError(null);
+          }}
           onKeyDown={handleKeyPress}
           size="small"
           autoFocus
           disabled={renameAccountMutation.isPending}
           placeholder="Account name"
+          error={Boolean(renameError)}
+          helperText={renameError ?? undefined}
         />
       ) : (
         <span>{currentName || "<No Name>"}</span>

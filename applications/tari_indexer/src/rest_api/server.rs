@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use axum::{
     Extension,
     Router,
+    extract::DefaultBodyLimit,
     middleware,
     routing::{get, post},
 };
@@ -105,9 +106,7 @@ impl Server {
         #[cfg(not(feature = "metrics"))]
         let sse_metrics = SseConnectionMetrics::default();
 
-        let router = api_routes(rate_limits, &sse_metrics)
-            .layer(CorsLayer::permissive())
-            .layer(RequestBodyLimitLayer::new(REQUEST_BODY_LIMIT))
+        let router = with_body_limit(api_routes(rate_limits, &sse_metrics).layer(CorsLayer::permissive()))
             .merge(SwaggerUi::new("/swagger-ui").url("/openapi.json", ApiDoc::openapi()))
             .layer(Extension(context))
             .layer(TraceLayer::new_for_http());
@@ -140,6 +139,14 @@ impl Server {
 
         Ok(listen_addr)
     }
+}
+
+/// Applies the 4 MiB request body cap while disabling axum's 2 MiB `DefaultBodyLimit` so JSON extractors honour
+/// `REQUEST_BODY_LIMIT`.
+fn with_body_limit(router: Router) -> Router {
+    router
+        .layer(DefaultBodyLimit::disable())
+        .layer(RequestBodyLimitLayer::new(REQUEST_BODY_LIMIT))
 }
 
 /// The API routes and their per-IP limits. Every layer that needs the running node is added by
@@ -399,5 +406,40 @@ mod tests {
 
         let path = "/non-fungibles?address=resource_00&start_index=0&end_index=10";
         assert_eq!(status_of(addr, path).await, 404);
+    }
+
+    async fn post_json_status(addr: SocketAddr, path: &str, body: &[u8]) -> u16 {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let headers = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let response = String::from_utf8_lossy(&buf);
+        let status_line = response.lines().next().unwrap();
+        status_line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn body_limit_accepts_payloads_up_to_4_mib_and_rejects_larger() {
+        let router = with_body_limit(Router::new().route(
+            "/echo",
+            post(|axum::Json(_): axum::Json<serde_json::Value>| async { axum::http::StatusCode::OK }),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let payload_3_mib = format!("{{\"p\":\"{}\"}}", "a".repeat(3 * 1024 * 1024));
+        assert_eq!(post_json_status(addr, "/echo", payload_3_mib.as_bytes()).await, 200);
+
+        let payload_over_4_mib = format!("{{\"p\":\"{}\"}}", "a".repeat(REQUEST_BODY_LIMIT));
+        assert_eq!(post_json_status(addr, "/echo", payload_over_4_mib.as_bytes()).await, 413);
     }
 }

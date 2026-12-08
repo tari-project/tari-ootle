@@ -6,7 +6,10 @@ use std::{path::PathBuf, time::Duration};
 use async_trait::async_trait;
 use tokio::process::Command;
 
-use crate::process_definitions::{ARGS_SETTINGS_KEY, ProcessContext, ProcessDefinition};
+use crate::{
+    process_definitions::{ARGS_SETTINGS_KEY, ProcessContext, ProcessDefinition},
+    process_manager::{format_public_tcp_multiaddr, format_tcp_multiaddr},
+};
 
 #[derive(Debug, Default)]
 pub struct MinotariNode;
@@ -24,10 +27,10 @@ impl ProcessDefinition for MinotariNode {
         let p2p_port = context.get_free_port("p2p").await?;
         let grpc_port = context.get_free_port("grpc").await?;
         let http_api_port = context.get_free_port("http_api").await?;
-        let listen_ip = context.listen_ip();
-        let listener_address = format!("/ip4/{listen_ip}/tcp/{p2p_port}");
-        let public_ip = context.get_setting("public_ip").unwrap_or("127.0.0.1");
-        let public_address = format!("/ip4/{public_ip}/tcp/{p2p_port}");
+        let listen_ip = *context.listen_ip();
+        let listener_address = format_tcp_multiaddr(listen_ip, p2p_port);
+        let public_address = format_public_tcp_multiaddr(context.get_setting("public_ip"), p2p_port);
+        let grpc_address = format_tcp_multiaddr(listen_ip, grpc_port);
 
         let network = context.network();
 
@@ -43,7 +46,7 @@ impl ProcessDefinition for MinotariNode {
             ))
             .arg(format!("-p{network}.base_node.identity_file=config/base_node_id.json"))
             .arg(format!("-pbase_node.p2p.public_addresses={public_address}"))
-            .arg(format!("-pbase_node.grpc_address=/ip4/{listen_ip}/tcp/{grpc_port}"))
+            .arg(format!("-pbase_node.grpc_address={grpc_address}"))
             .arg(format!("-pbase_node.http_wallet_query_service.port={http_api_port}"))
             .arg("-pbase_node.grpc_server_allow_methods=list_headers")
             .args([

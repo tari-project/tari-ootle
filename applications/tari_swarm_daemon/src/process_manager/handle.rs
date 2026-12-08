@@ -2,7 +2,9 @@
 //   SPDX-License-Identifier: BSD-3-Clause
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
 };
 
@@ -88,6 +90,37 @@ pub struct InstanceInfo {
     pub is_config_dirty: bool,
 }
 
+/// Formats a `public_ip` setting as a URL host component.
+/// Loopback literals map to `"localhost"` (required for WebAuthn) and IPv6 addresses are bracketed.
+pub(crate) fn format_public_host(public_ip: Option<&str>) -> Cow<'_, str> {
+    let Some(host) = public_ip else {
+        return Cow::Borrowed("localhost");
+    };
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) if v4 == Ipv4Addr::LOCALHOST => Cow::Borrowed("localhost"),
+        Ok(IpAddr::V6(v6)) if v6 == Ipv6Addr::LOCALHOST => Cow::Borrowed("localhost"),
+        Ok(IpAddr::V6(v6)) => Cow::Owned(format!("[{v6}]")),
+        _ => Cow::Borrowed(host),
+    }
+}
+
+/// Formats an IP address and TCP port as a multiaddr (`/ip4/...` or `/ip6/...`).
+pub(crate) fn format_tcp_multiaddr(ip: IpAddr, port: u16) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("/ip4/{v4}/tcp/{port}"),
+        IpAddr::V6(v6) => format!("/ip6/{v6}/tcp/{port}"),
+    }
+}
+
+/// Formats a `public_ip` setting and TCP port as a multiaddr, defaulting to `127.0.0.1`.
+pub(crate) fn format_public_tcp_multiaddr(public_ip: Option<&str>, port: u16) -> String {
+    let host = public_ip.unwrap_or("127.0.0.1").trim_matches(['[', ']']);
+    match host.parse::<IpAddr>() {
+        Ok(ip) => format_tcp_multiaddr(ip, port),
+        Err(_) => format!("/dns4/{host}/tcp/{port}"),
+    }
+}
+
 impl InstanceInfo {
     pub fn get_public_web_url(&self) -> Url {
         match self.settings.get("public_web_url") {
@@ -95,19 +128,9 @@ impl InstanceInfo {
                 .parse()
                 .expect("Invalid web URL. Please check `public_web_url` in your config."),
             None => {
-                let public_ip = self
-                    .settings
-                    .get("public_ip")
-                    .map(|s| {
-                        // Required for webauthn
-                        if s == "127.0.0.1" {
-                            return "localhost";
-                        }
-                        s.as_str()
-                    })
-                    .unwrap_or("localhost");
+                let public_host = format_public_host(self.settings.get("public_ip").map(String::as_str));
                 let web_port = self.ports.get("web").expect("web port not found");
-                format!("http://{public_ip}:{web_port}")
+                format!("http://{public_host}:{web_port}")
                     .parse()
                     .expect("Invalid web URL")
             },
@@ -120,19 +143,9 @@ impl InstanceInfo {
                 .parse()
                 .expect("Invalid JSON RPC URL. Please check `public_json_rpc_url` in your config."),
             None => {
-                let public_ip = self
-                    .settings
-                    .get("public_ip")
-                    .map(|s| {
-                        // Required for webauthn
-                        if s == "127.0.0.1" {
-                            return "localhost";
-                        }
-                        s.as_str()
-                    })
-                    .unwrap_or("localhost");
+                let public_host = format_public_host(self.settings.get("public_ip").map(String::as_str));
                 let web_port = self.ports.get("jrpc").expect("jrpc port not found");
-                format!("http://{public_ip}:{web_port}/json_rpc")
+                format!("http://{public_host}:{web_port}/json_rpc")
                     .parse()
                     .expect("Invalid JSON-RPC URL")
             },
@@ -145,19 +158,9 @@ impl InstanceInfo {
                 .parse()
                 .expect("Invalid API URL. Please check `public_api_url` in your config."),
             None => {
-                let public_ip = self
-                    .settings
-                    .get("public_ip")
-                    .map(|s| {
-                        // Required for webauthn
-                        if s == "127.0.0.1" {
-                            return "localhost";
-                        }
-                        s.as_str()
-                    })
-                    .unwrap_or("localhost");
+                let public_host = format_public_host(self.settings.get("public_ip").map(String::as_str));
                 let web_port = self.ports.get("api").expect("api port not found");
-                format!("http://{public_ip}:{web_port}")
+                format!("http://{public_host}:{web_port}")
                     .parse()
                     .expect("Invalid api URL")
             },
@@ -390,5 +393,90 @@ impl ProcessManagerHandle {
         }
         log::info!("Stopped {} instances", num_instances);
         Ok(num_instances)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process_manager::PortAllocator;
+
+    fn test_instance_info(public_ip: Option<&str>) -> InstanceInfo {
+        let mut ports = PortAllocator::new(18000, &[]).create(InstanceType::TariValidatorNode);
+        ports.set_port("web", 18001);
+        ports.set_port("jrpc", 18002);
+        ports.set_port("api", 18003);
+
+        let mut settings = HashMap::new();
+        if let Some(ip) = public_ip {
+            settings.insert("public_ip".to_string(), ip.to_string());
+        }
+
+        InstanceInfo {
+            id: 1,
+            name: "vn-0".to_string(),
+            ports,
+            base_path: PathBuf::from("/tmp/vn-0"),
+            stdout_log_path: PathBuf::from("/tmp/stdout.log"),
+            stderr_log_path: PathBuf::from("/tmp/stderr.log"),
+            instance_type: InstanceType::TariValidatorNode,
+            settings,
+            is_running: false,
+            is_config_dirty: false,
+        }
+    }
+
+    #[test]
+    fn public_urls_bracket_ipv6_and_map_loopback_to_localhost() {
+        let ipv6 = test_instance_info(Some("2001:db8::1"));
+        assert_eq!(ipv6.get_public_web_url().as_str(), "http://[2001:db8::1]:18001/");
+        assert_eq!(
+            ipv6.get_public_json_rpc_url().as_str(),
+            "http://[2001:db8::1]:18002/json_rpc"
+        );
+        assert_eq!(ipv6.get_public_api_url().as_str(), "http://[2001:db8::1]:18003/");
+
+        for loopback in [Some("::1"), Some("127.0.0.1"), None] {
+            let info = test_instance_info(loopback);
+            assert_eq!(info.get_public_web_url().as_str(), "http://localhost:18001/");
+            assert_eq!(info.get_public_json_rpc_url().as_str(), "http://localhost:18002/json_rpc");
+            assert_eq!(info.get_public_api_url().as_str(), "http://localhost:18003/");
+        }
+
+        let ipv4 = test_instance_info(Some("10.0.0.1"));
+        assert_eq!(ipv4.get_public_web_url().as_str(), "http://10.0.0.1:18001/");
+        assert_eq!(ipv4.get_public_json_rpc_url().as_str(), "http://10.0.0.1:18002/json_rpc");
+        assert_eq!(ipv4.get_public_api_url().as_str(), "http://10.0.0.1:18003/");
+    }
+
+    #[test]
+    fn format_public_host_preserves_hostnames_and_bracketed_ipv6() {
+        assert_eq!(format_public_host(Some("node.example.com")).as_ref(), "node.example.com");
+        assert_eq!(format_public_host(Some("[2001:db8::1]")).as_ref(), "[2001:db8::1]");
+    }
+
+    #[test]
+    fn tcp_multiaddr_helpers_select_ip4_ip6_or_dns4() {
+        assert_eq!(
+            format_tcp_multiaddr(IpAddr::V4(Ipv4Addr::LOCALHOST), 18100),
+            "/ip4/127.0.0.1/tcp/18100"
+        );
+        assert_eq!(
+            format_tcp_multiaddr(IpAddr::V6(Ipv6Addr::LOCALHOST), 18100),
+            "/ip6/::1/tcp/18100"
+        );
+        assert_eq!(format_public_tcp_multiaddr(None, 18100), "/ip4/127.0.0.1/tcp/18100");
+        assert_eq!(
+            format_public_tcp_multiaddr(Some("2001:db8::1"), 18100),
+            "/ip6/2001:db8::1/tcp/18100"
+        );
+        assert_eq!(
+            format_public_tcp_multiaddr(Some("[2001:db8::1]"), 18100),
+            "/ip6/2001:db8::1/tcp/18100"
+        );
+        assert_eq!(
+            format_public_tcp_multiaddr(Some("node.example.com"), 18100),
+            "/dns4/node.example.com/tcp/18100"
+        );
     }
 }

@@ -1,11 +1,11 @@
 //   Copyright 2024 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
 use log::info;
 use ootle_byte_type::ToByteType;
-use tari_engine_types::indexed_value::decode_value_at_path;
+use tari_engine_types::{indexed_value::decode_value_at_path, substate::SubstateDiff};
 use tari_ootle_common_types::{InputDeclaration, SubstateVersion, optional::Optional};
 use tari_ootle_transaction::args;
 use tari_ootle_wallet_sdk::models::Account;
@@ -15,7 +15,7 @@ use tari_template_lib_types::{
     ResourceAddress,
     ResourceType,
     VaultId,
-    constants::TARI_TOKEN,
+    constants::{DEFAULT_DIVISIBILITY, TARI_TOKEN},
 };
 
 use crate::{faucet::Faucet, runner::Runner, timer::TraceTimer};
@@ -107,13 +107,18 @@ impl Runner {
         let primary_account_pk = primary_account_key.public_key().to_byte_type();
 
         const BATCH_SIZE: usize = 100;
-        let mut tx_ids = Vec::with_capacity(BATCH_SIZE);
+        let mut tx_ids = Vec::with_capacity(tariswaps.len());
 
-        for i in 0..(tariswaps.len() / BATCH_SIZE) {
-            let _timer = TraceTimer::info("tariswap", "add_liquidity")
-                .with_iterations(BATCH_SIZE.min(tariswaps.len().saturating_sub(i * BATCH_SIZE)));
+        for batch in batch_ranges(tariswaps.len(), BATCH_SIZE) {
+            let batch_start = batch.start;
+            let batch_end = batch.end;
+            let _timer = TraceTimer::info("tariswap", "add_liquidity").with_iterations(batch.len());
 
-            for (i, tariswap) in tariswaps.iter().enumerate().skip(i * BATCH_SIZE).take(BATCH_SIZE) {
+            for (i, tariswap) in tariswaps[batch]
+                .iter()
+                .enumerate()
+                .map(|(offset, t)| (batch_start + offset, t))
+            {
                 let account = &accounts[i % accounts.len()];
                 let xtr_vault = self
                     .sdk
@@ -180,11 +185,7 @@ impl Runner {
                 ));
             }
 
-            info!(
-                "⏳️ Added liquidity to pools {}-{}",
-                i * BATCH_SIZE,
-                (i + 1) * BATCH_SIZE
-            );
+            info!("⏳️ Added liquidity to pools {batch_start}-{batch_end}");
         }
 
         info!("⏳️ Waiting for {} transactions to finalize", tariswaps.len());
@@ -194,25 +195,16 @@ impl Runner {
                 return Err(anyhow::anyhow!("Transaction failed: {}", reject));
             }
             let diff = result.result.any_accept().unwrap();
-            let lp_vault = diff
-                .up_iter()
-                .find_map(|(addr, s)| {
-                    let addr = addr.as_vault_id()?;
-                    if *s.substate_value().vault().unwrap().resource_address() == lp_resource {
-                        Some(addr)
-                    } else {
-                        None
-                    }
-                })
+            let (lp_vault, lp_resource_type) = find_lp_vault(diff, lp_resource)
                 .ok_or_else(|| anyhow::anyhow!("LP Vault not found in {tx_id} result"))?;
             self.sdk.accounts_api().add_vault(
                 account,
                 lp_vault,
                 SubstateVersion::ZERO,
                 lp_resource,
-                ResourceType::NonFungible,
+                lp_resource_type,
                 Some("LP".to_string()),
-                0,
+                DEFAULT_DIVISIBILITY,
             )?;
         }
 
@@ -346,5 +338,56 @@ impl Runner {
         }
 
         Ok(())
+    }
+}
+
+fn batch_ranges(total: usize, batch_size: usize) -> impl Iterator<Item = Range<usize>> {
+    (0..total)
+        .step_by(batch_size)
+        .map(move |start| start..(start + batch_size).min(total))
+}
+
+fn find_lp_vault(diff: &SubstateDiff, lp_resource: ResourceAddress) -> Option<(VaultId, ResourceType)> {
+    diff.up_iter().find_map(|(addr, s)| {
+        let addr = addr.as_vault_id()?;
+        let vault = s.substate_value().vault()?;
+        if *vault.resource_address() == lp_resource {
+            Some((addr, vault.resource_type()))
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_engine_types::{resource_container::ResourceContainer, substate::Substate, vault::Vault};
+    use tari_template_lib_types::ObjectKey;
+
+    use super::*;
+
+    #[test]
+    fn batch_ranges_includes_partial_trailing_batches() {
+        assert_eq!(batch_ranges(0, 100).collect::<Vec<_>>(), Vec::<Range<usize>>::new());
+        assert_eq!(batch_ranges(1, 100).collect::<Vec<_>>(), vec![0..1]);
+        assert_eq!(batch_ranges(50, 100).collect::<Vec<_>>(), vec![0..50]);
+        assert_eq!(batch_ranges(100, 100).collect::<Vec<_>>(), vec![0..100]);
+        assert_eq!(batch_ranges(150, 100).collect::<Vec<_>>(), vec![0..100, 100..150]);
+    }
+
+    #[test]
+    fn find_lp_vault_returns_fungible_resource_type() {
+        let lp_resource = ResourceAddress::new(ObjectKey::from_array([0x11; ObjectKey::LENGTH]));
+        let lp_vault_id = VaultId::new(ObjectKey::from_array([0x22; ObjectKey::LENGTH]));
+        let mut diff = SubstateDiff::new();
+        diff.up(
+            lp_vault_id.into(),
+            Substate::new(
+                0,
+                Vault::new(ResourceContainer::public_fungible(lp_resource, Amount::new(100))),
+            ),
+        );
+
+        assert_eq!(find_lp_vault(&diff, lp_resource), Some((lp_vault_id, ResourceType::Fungible)));
     }
 }

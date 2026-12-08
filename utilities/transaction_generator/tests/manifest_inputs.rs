@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use tari_crypto::ristretto::RistrettoSecretKey;
+use tari_crypto::{keys::SecretKey, ristretto::RistrettoSecretKey};
 use tari_ootle_common_types::InputDeclaration;
 use tari_ootle_transaction::{Epoch, Network};
 use tari_template_lib_types::TemplateAddress;
@@ -66,4 +66,52 @@ fn an_input_declares_the_intent_it_was_given() {
     assert!(write.is_write());
     assert!(read.is_read());
     assert!(bare.is_write(), "an --input with no intent must declare a write");
+}
+
+#[test]
+fn generates_distinct_valid_transaction_ids_for_batch_indices() {
+    let globals = HashMap::from([("account".to_string(), ACCOUNT.parse::<ManifestValue>().unwrap())]);
+    let templates = HashMap::from([("MaxCompute".to_string(), TemplateAddress::from_hex(TEMPLATE).unwrap())]);
+    let extra_inputs = vec![VAULT.parse::<InputDeclaration>().unwrap()];
+    let signer = RistrettoSecretKey::random(&mut rand::rng());
+
+    let build = manifest::builder(
+        signer.clone(),
+        Network::LocalNet,
+        MANIFEST,
+        globals.clone(),
+        templates.clone(),
+        extra_inputs.clone(),
+        HashMap::new(),
+        false,
+        Epoch(1),
+    )
+    .unwrap();
+
+    let tx0 = build(0);
+    let tx1 = build(1);
+    let tx2 = build(2);
+
+    assert!(tx0.verify_all_signatures());
+    assert!(tx1.verify_all_signatures());
+    assert!(tx2.verify_all_signatures());
+    assert_ne!(tx0.calculate_id(), tx1.calculate_id());
+    assert_ne!(tx1.calculate_id(), tx2.calculate_id());
+    assert_ne!(tx0.calculate_id(), tx2.calculate_id());
+
+    let build_other_run = manifest::builder(
+        signer,
+        Network::LocalNet,
+        MANIFEST,
+        globals,
+        templates,
+        extra_inputs,
+        HashMap::new(),
+        false,
+        Epoch(1),
+    )
+    .unwrap();
+    let other_tx0 = build_other_run(0);
+    assert!(other_tx0.verify_all_signatures());
+    assert_ne!(tx0.calculate_id(), other_tx0.calculate_id());
 }

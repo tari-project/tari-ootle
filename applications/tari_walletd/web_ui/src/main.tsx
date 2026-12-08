@@ -23,6 +23,7 @@
 import App from "@/App";
 import queryClient from "@api/queryClient";
 import Accounts from "@routes/Accounts/Accounts";
+import ErrorPage from "@routes/ErrorPage";
 import TransactionDetails from "@routes/Transactions/TransactionDetails";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { ReactQueryDevtools } from "@tanstack/react-query-devtools";
@@ -34,7 +35,7 @@ const router = createBrowserRouter([
   {
     path: "*",
     element: <App />,
-    errorElement: <div />,
+    errorElement: <ErrorPage />,
     children: [
       {
         path: "accounts",

@@ -24,7 +24,7 @@ impl AddressScope {
     pub fn of(addr: &Multiaddr) -> Self {
         let ip = match addr.iter().next() {
             Some(Protocol::Ip4(ip)) => IpAddr::V4(ip),
-            Some(Protocol::Ip6(ip)) => IpAddr::V6(ip),
+            Some(Protocol::Ip6(ip)) => IpAddr::V6(ip).to_canonical(),
             Some(Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name) | Protocol::Dnsaddr(name))
                 if is_localhost_name(&name) =>
             {
@@ -148,5 +148,51 @@ mod tests {
             dialable(&listen_addrs, "/ip4/127.0.0.1/tcp/40000"),
             listen_addrs.to_vec()
         );
+    }
+
+    #[test]
+    fn it_classifies_ipv4_mapped_ipv6_addresses_by_their_canonical_ipv4_scope() {
+        assert_eq!(
+            AddressScope::of(&addr("/ip6/::ffff:127.0.0.1/tcp/1")),
+            AddressScope::Loopback
+        );
+        assert_eq!(
+            AddressScope::of(&addr("/ip6/::ffff:0.0.0.0/tcp/1")),
+            AddressScope::Loopback
+        );
+        assert_eq!(
+            AddressScope::of(&addr("/ip6/::ffff:192.168.1.5/tcp/1")),
+            AddressScope::Private
+        );
+        assert_eq!(
+            AddressScope::of(&addr("/ip6/::ffff:10.0.0.1/tcp/1")),
+            AddressScope::Private
+        );
+        assert_eq!(
+            AddressScope::of(&addr("/ip6/::ffff:169.254.169.254/tcp/80")),
+            AddressScope::Private
+        );
+        assert_eq!(
+            AddressScope::of(&addr("/ip6/::ffff:51.68.1.2/tcp/1")),
+            AddressScope::Global
+        );
+
+        let listen_addrs = [
+            addr("/ip6/::ffff:127.0.0.1/tcp/50123"),
+            addr("/ip6/::ffff:0.0.0.0/tcp/50123"),
+            addr("/ip6/::ffff:192.168.1.5/tcp/50123"),
+            addr("/ip6/::ffff:51.68.1.2/tcp/50123"),
+        ];
+        assert_eq!(dialable(&listen_addrs, "/ip4/51.68.1.2/tcp/40000"), vec![addr(
+            "/ip6/::ffff:51.68.1.2/tcp/50123"
+        )]);
+        assert_eq!(dialable(&listen_addrs, "/ip4/192.168.1.5/tcp/40000"), vec![
+            addr("/ip6/::ffff:192.168.1.5/tcp/50123"),
+            addr("/ip6/::ffff:51.68.1.2/tcp/50123"),
+        ]);
+        assert_eq!(dialable(&listen_addrs, "/ip6/::ffff:192.168.1.5/tcp/40000"), vec![
+            addr("/ip6/::ffff:192.168.1.5/tcp/50123"),
+            addr("/ip6/::ffff:51.68.1.2/tcp/50123"),
+        ]);
     }
 }

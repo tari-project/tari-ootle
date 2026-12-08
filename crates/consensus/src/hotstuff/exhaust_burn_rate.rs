@@ -61,6 +61,9 @@ fn read_governance_rate<TTx: StateStoreReadTransaction>(
     let Some(record) = SubstateRecord::get_latest(tx, &substate_id).optional()? else {
         return Ok(None);
     };
+    if record.is_destroyed() {
+        return Ok(None);
+    }
 
     let Some(SubstateValue::Component(component)) = record.substate_value() else {
         return Ok(None);
@@ -78,4 +81,99 @@ fn read_governance_rate<TTx: StateStoreReadTransaction>(
     };
 
     Ok(state.rate_at(epoch.as_u64()).and_then(ExhaustBurnRate::try_new))
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_engine_types::{
+        SubstateVersion,
+        component::{Component, ComponentBody, ComponentHeader},
+    };
+    use tari_ootle_common_types::{NumPreshards, VersionedSubstateId};
+    use tari_ootle_storage::{
+        StateStore,
+        consensus_models::{SubstateTransition, SubstateUpdateBatch},
+    };
+    use tari_state_store_rocksdb::{DatabaseOptions, RocksDbStateStore};
+    use tari_template_lib_types::{
+        EntityId,
+        SubstateOwnerRule,
+        TemplateAddress,
+        access_rules::{ComponentAccessRules, UpdateRule},
+        governance::BurnRateChange,
+    };
+
+    use super::*;
+
+    fn governance_component(state: &BurnRateGovernanceState) -> SubstateValue {
+        SubstateValue::Component(Component {
+            header: ComponentHeader {
+                template_address: TemplateAddress::default(),
+                owner_rule: SubstateOwnerRule::None,
+                access_rules: ComponentAccessRules::new(),
+                entity_id: EntityId::default(),
+                upgrade_rule: UpdateRule::Locked,
+                rules_updater: None,
+            },
+            body: ComponentBody::from_cbor_value(tari_bor::to_value(state).unwrap()),
+        })
+    }
+
+    #[test]
+    fn destroyed_unpruned_governance_component_falls_back_to_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RocksDbStateStore::<String>::open(dir.path(), DatabaseOptions::default()).unwrap();
+        let substate_id = SubstateId::Component(BURN_RATE_GOVERNANCE_COMPONENT_ADDRESS);
+        let versioned = VersionedSubstateId::new(substate_id.clone(), SubstateVersion::ZERO);
+        let shard = versioned.to_shard(NumPreshards::P256);
+
+        let state = BurnRateGovernanceState {
+            schedule: vec![BurnRateChange {
+                activation_epoch: 5,
+                rate_bps: 7_500,
+            }],
+            retired_from: None,
+        };
+
+        store
+            .with_write_tx(|tx| {
+                let mut batch = SubstateUpdateBatch::new(Network::LocalNet, Epoch(1));
+                batch.with_transition(shard, 1).push(SubstateTransition::Up {
+                    id: substate_id.clone(),
+                    version: SubstateVersion::ZERO,
+                    substate_or_hash: governance_component(&state).into(),
+                });
+                SubstateRecord::commit_batch(tx, batch)
+            })
+            .unwrap();
+
+        let live_rate = store
+            .with_read_tx(|tx| read_governance_rate(tx, Epoch(5)))
+            .unwrap();
+        assert_eq!(live_rate, Some(ExhaustBurnRate::try_new(7_500).unwrap()));
+
+        store
+            .with_write_tx(|tx| {
+                let mut batch = SubstateUpdateBatch::new(Network::LocalNet, Epoch(2));
+                batch.with_transition(shard, 2).push(SubstateTransition::Down {
+                    id: versioned.clone(),
+                });
+                SubstateRecord::commit_batch(tx, batch)
+            })
+            .unwrap();
+
+        store
+            .with_read_tx(|tx| {
+                let record = SubstateRecord::get_latest(tx, &substate_id).unwrap();
+                assert!(record.is_destroyed());
+                assert!(record.substate_value().is_some());
+                assert_eq!(read_governance_rate(tx, Epoch(5)).unwrap(), None);
+                assert_eq!(
+                    resolve_epoch_exhaust_burn_rate(tx, Network::LocalNet, Epoch(5)).unwrap(),
+                    resolve_exhaust_burn_rate(Network::LocalNet, Epoch(5), None)
+                );
+                Ok::<_, HotStuffError>(())
+            })
+            .unwrap();
+    }
 }

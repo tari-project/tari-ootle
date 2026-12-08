@@ -135,7 +135,16 @@ impl OotleWallet {
         &self,
         spec: ResolvedStealthTransferSpec,
     ) -> WalletResult<StealthTransferStatement> {
-        let address = self.default_address();
+        self.create_transfer_statement_for(self.default_address(), spec).await
+    }
+
+    /// Build the complete stealth transfer statement for `spec` using the registered key provider for `address`.
+    /// See [`crate::stealth::StealthStatementProvider::create_transfer_statement`].
+    pub async fn create_transfer_statement_for(
+        &self,
+        address: &Address,
+        spec: ResolvedStealthTransferSpec,
+    ) -> WalletResult<StealthTransferStatement> {
         let signer = self
             .key_providers
             .get(address)

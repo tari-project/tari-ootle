@@ -20,6 +20,7 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import Alert from "@mui/material/Alert";
 import Stack from "@mui/material/Stack";
 import Table from "@mui/material/Table";
 import TableBody from "@mui/material/TableBody";
@@ -28,80 +29,70 @@ import TableContainer from "@mui/material/TableContainer";
 import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
 import type { IndexerConnection } from "@tari-project/ootle-ts-bindings";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import CopyToClipboard from "../../../Components/CopyToClipboard";
 import { DataTableCell } from "../../../Components/StyledComponents";
 import { getConnections } from "../../../utils/api";
 import { displayDuration } from "../../../utils/helpers";
+import { startConnectionsPoller } from "./connectionsPolling";
 import { shortenString } from "./helpers";
-
-const useInterval = (fn: () => Promise<unknown>, ms: number) => {
-  useEffect(() => {
-    let cancelled = false;
-    let timeoutId: number | undefined;
-
-    const run = async () => {
-      try {
-        await fn();
-      } catch (err) {
-        console.error("Polling callback failed:", err);
-      } finally {
-        if (!cancelled) {
-          timeoutId = window.setTimeout(run, ms);
-        }
-      }
-    };
-
-    run();
-    return () => {
-      cancelled = true;
-      if (timeoutId !== undefined) {
-        window.clearTimeout(timeoutId);
-      }
-    };
-  }, [fn, ms]);
-};
 
 function Connections() {
   const [connections, setConnections] = useState<Array<IndexerConnection>>([]);
+  const [fetchError, setFetchError] = useState<string | null>(null);
 
-  const fetchConnections = useCallback(async () => {
-    const resp = await getConnections();
-    setConnections(resp.connections);
+  useEffect(() => {
+    return startConnectionsPoller({
+      fetchConnections: getConnections,
+      onSuccess: (resp) => {
+        setConnections(resp.connections);
+        setFetchError(null);
+      },
+      onError: (message) => {
+        setFetchError(message);
+      },
+      intervalMs: 5000,
+    });
   }, []);
-  useInterval(fetchConnections, 5000);
 
   return (
-    <TableContainer>
-      <Table>
-        <TableHead>
-          <TableRow>
-            <TableCell>Peer ID</TableCell>
-            <TableCell>Age</TableCell>
-            <TableCell>Direction</TableCell>
-            <TableCell>Latency</TableCell>
-            <TableCell>User Agent</TableCell>
-          </TableRow>
-        </TableHead>
-        <TableBody>
-          {connections &&
-            connections.map(({ connection_id, age, direction, peer_id, ping_latency, user_agent }) => (
-              <TableRow key={connection_id}>
-                <DataTableCell>
-                  <Stack direction="row" alignItems="center">
-                    {peer_id ? shortenString(peer_id) : "--"}
-                    {peer_id && <CopyToClipboard copy={peer_id} />}
-                  </Stack>
-                </DataTableCell>
-                <DataTableCell>{displayDuration(age)}</DataTableCell>
-                <DataTableCell>{direction}</DataTableCell>
-                <DataTableCell>{ping_latency ? displayDuration(ping_latency) : "--"}</DataTableCell>
-                <DataTableCell>{user_agent ? user_agent.replace(/^\/tari\//, "") : "--"}</DataTableCell>
-              </TableRow>
-            ))}
-        </TableBody>
-      </Table>
-    </TableContainer>
+    <>
+      {fetchError && (
+        <Alert severity="error" sx={{ mb: 2 }}>
+          {fetchError}
+        </Alert>
+      )}
+      <TableContainer>
+        <Table>
+          <TableHead>
+            <TableRow>
+              <TableCell>Peer ID</TableCell>
+              <TableCell>Age</TableCell>
+              <TableCell>Direction</TableCell>
+              <TableCell>Latency</TableCell>
+              <TableCell>User Agent</TableCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {connections &&
+              connections.map(({ connection_id, age, direction, peer_id, ping_latency, user_agent }) => (
+                <TableRow key={connection_id}>
+                  <DataTableCell>
+                    <Stack direction="row" alignItems="center">
+                      {peer_id ? shortenString(peer_id) : "--"}
+                      {peer_id && <CopyToClipboard copy={peer_id} />}
+                    </Stack>
+                  </DataTableCell>
+                  <DataTableCell>{displayDuration(age)}</DataTableCell>
+                  <DataTableCell>{direction}</DataTableCell>
+                  <DataTableCell>{ping_latency ? displayDuration(ping_latency) : "--"}</DataTableCell>
+                  <DataTableCell>{user_agent ? user_agent.replace(/^\/tari\//, "") : "--"}</DataTableCell>
+                </TableRow>
+              ))}
+          </TableBody>
+        </Table>
+      </TableContainer>
+    </>
   );
 }
 

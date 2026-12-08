@@ -1,7 +1,7 @@
 //   Copyright 2024 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use std::path::PathBuf;
+use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -32,9 +32,9 @@ impl ProcessDefinition for WalletDaemon {
         let jrpc_port = context.get_free_port("jrpc").await?;
         // The web and JRPC ports are the same. Some other components expect a "web" port.
         context.port_allocator_mut().set_port("web", jrpc_port);
-        let listen_ip = context.listen_ip();
+        let listen_ip = *context.listen_ip();
 
-        let json_rpc_address = format!("{listen_ip}:{jrpc_port}");
+        let json_rpc_address = SocketAddr::new(listen_ip, jrpc_port);
         let vite_dev_port = context
             .get_setting(ENABLE_VITE_DEV_SETTINGS_KEY)
             .and_then(|s| s.parse::<u16>().ok());
@@ -98,5 +98,66 @@ impl ProcessDefinition for WalletDaemon {
 
     fn get_relative_data_path(&self) -> Option<PathBuf> {
         Some("data".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        net::{IpAddr, Ipv6Addr},
+    };
+
+    use tari_ootle_wallet_sdk::Network;
+
+    use super::*;
+    use crate::{
+        config::InstanceType,
+        process_manager::{InstanceManager, PortAllocator},
+    };
+
+    #[tokio::test]
+    async fn ipv6_listen_ip_is_bracketed_in_listen_on_arg() {
+        let bin = PathBuf::from("tari_ootle_walletd");
+        let envs = Vec::new();
+        let mut ports = PortAllocator::new(18000, &[]).create(InstanceType::TariWalletDaemon);
+        ports.set_port("jrpc", 18001);
+        let instances = InstanceManager::new(
+            PathBuf::from("/tmp/swarm"),
+            Network::LocalNet,
+            HashMap::new(),
+            vec![],
+            18000,
+        );
+        let mut settings = HashMap::new();
+        settings.insert(
+            WALLET_DAEMON_INDEXER_URL_SETTINGS_KEY.to_string(),
+            "http://127.0.0.1:18000".to_string(),
+        );
+
+        let context = ProcessContext::new(
+            1,
+            &bin,
+            &envs,
+            PathBuf::from("/tmp/swarm/wallet"),
+            PathBuf::from("/tmp/swarm/processes"),
+            PathBuf::from("/tmp/swarm"),
+            Network::LocalNet,
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            &mut ports,
+            &instances,
+            &settings,
+        );
+
+        let cmd = WalletDaemon::new().get_command(context).await.unwrap();
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.contains(&"--listen-on=[::1]:18001".to_string()),
+            "expected bracketed IPv6 --listen-on arg, got {args:?}"
+        );
     }
 }

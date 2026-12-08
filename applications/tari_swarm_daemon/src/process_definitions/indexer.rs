@@ -1,7 +1,7 @@
 //   Copyright 2024 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use std::path::PathBuf;
+use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -24,11 +24,11 @@ impl ProcessDefinition for Indexer {
         let mut command = Command::new(context.bin());
         let api_port = context.get_free_port("api").await?;
         let web_ui_port = context.get_free_port("web").await?;
-        let listen_ip = context.listen_ip();
+        let listen_ip = *context.listen_ip();
 
         let api_public_url = context.get_public_api_url();
-        let api_listener_address = format!("{listen_ip}:{api_port}");
-        let web_ui_listener_address = format!("{listen_ip}:{web_ui_port}");
+        let api_listener_address = SocketAddr::new(listen_ip, api_port);
+        let web_ui_listener_address = SocketAddr::new(listen_ip, web_ui_port);
 
         let rate_limit = context
             .get_setting("enable_rate_limit")

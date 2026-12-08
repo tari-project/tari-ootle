@@ -24,20 +24,25 @@ import { StyledPaper } from "@components/StyledComponents";
 import Grid from "@mui/material/Grid";
 import Typography from "@mui/material/Typography";
 import { isRouteErrorResponse, useRouteError } from "react-router-dom";
+import { resolveErrorPageContent } from "./errorPageHelpers";
 
 export default function ErrorPage() {
-  let error: any = useRouteError();
-  console.error("Error", error);
+  const error: unknown = useRouteError();
+  if (error != null) {
+    console.error("Error", error);
+  }
+  const { heading, detail } = resolveErrorPageContent(error, isRouteErrorResponse(error));
 
   return (
     <Grid size={12}>
       <StyledPaper sx={{ textAlign: "center" }}>
         <Typography variant="h3">Oops!</Typography>
-        {/* <Typography>Sorry, an unexpected error has occurred.</Typography> */}
-        <Typography>
-          {!isRouteErrorResponse(error) ? "Invalid page" : "Unexpected Error"}
-          <i>{error?.statusText || error?.message}</i>
-        </Typography>
+        <Typography>{heading}</Typography>
+        {detail && (
+          <Typography>
+            <i>{detail}</i>
+          </Typography>
+        )}
       </StyledPaper>
     </Grid>
   );

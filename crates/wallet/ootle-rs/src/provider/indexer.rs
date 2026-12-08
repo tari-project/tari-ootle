@@ -265,16 +265,29 @@ impl<Wallet> IndexerProvider<Wallet> {
                         cursor,
                     })
                     .await?;
+                let page_is_empty = resp.utxos.is_empty();
                 for (id, utxo) in resp.utxos {
                     let utxo = utxo.decode().map_err(|e| IndexerRestClientError::InvalidResponse {
                         message: format!("The indexer served UTXO {id} that does not decode: {e}"),
                     })?;
                     utxos.push((id, utxo));
                 }
-                cursor = resp.next_cursor;
-                if cursor.is_none() {
+                let Some(next) = resp.next_cursor else {
                     break;
+                };
+                if page_is_empty {
+                    return Err(IndexerRestClientError::InvalidResponse {
+                        message: format!("The indexer returned UTXO page cursor {next} with an empty page"),
+                    }
+                    .into());
                 }
+                if cursor.is_some_and(|prev| next <= prev) {
+                    return Err(IndexerRestClientError::InvalidResponse {
+                        message: format!("The indexer returned a UTXO page cursor that did not advance ({next})"),
+                    }
+                    .into());
+                }
+                cursor = Some(next);
             }
         }
         Ok(utxos)
@@ -449,5 +462,45 @@ mod tests {
             Some(UtxoId::from_array([2; 32])),
             Some(UtxoId::from_array([4; 32]))
         ]);
+    }
+
+    #[tokio::test]
+    async fn fetching_unspent_utxos_rejects_empty_page_with_cursor_and_stalled_cursor() {
+        let sets = (1..=2).map(ValidatorSetFixture::new).collect::<Vec<_>>();
+        let indexer = TestIndexer::spawn(&sets, 0).await;
+        let provider = indexer.provider(IndexerTrust::Trust);
+        let pair = (UtxoTag::new(0), RistrettoPublicKeyBytes::from_bytes(&[1; 32]).unwrap());
+
+        // Empty page with a non-null next_cursor must error instead of looping forever.
+        indexer.serve_utxos(Vec::new(), 2);
+        indexer.force_utxo_next_cursor(Some(UtxoId::from_array([1; 32])));
+        let err = provider
+            .fetch_unspent_utxos(STEALTH_TARI_RESOURCE_ADDRESS, &[pair])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProviderError::IndexerClientError(IndexerRestClientError::InvalidResponse { ref message })
+                    if message.contains("empty page")
+            ),
+            "{err}"
+        );
+
+        // Non-empty page whose next_cursor repeats the previous cursor must error instead of looping.
+        indexer.serve_utxos(vec![utxo(1), utxo(2)], 1);
+        indexer.force_utxo_next_cursor(Some(UtxoId::from_array([1; 32])));
+        let err = provider
+            .fetch_unspent_utxos(STEALTH_TARI_RESOURCE_ADDRESS, &[pair])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProviderError::IndexerClientError(IndexerRestClientError::InvalidResponse { ref message })
+                    if message.contains("did not advance")
+            ),
+            "{err}"
+        );
     }
 }

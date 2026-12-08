@@ -1,11 +1,19 @@
 // Copyright 2024 The Tari Project
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::path::PathBuf;
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+};
 
 use anyhow::bail;
 use log::*;
-use tari_ootle_common_types::layer_one_transaction::LayerOneTransactionDef;
+use tari_ootle_common_types::layer_one_transaction::{
+    LayerOnePayloadType,
+    LayerOneTransactionDef,
+    ValidatorExitParams,
+    ValidatorRegistrationParams,
+};
 use tokio::{
     fs,
     time::{self, Duration},
@@ -98,10 +106,38 @@ async fn ensure_registered(handle: &ManagerHandle, vn_registration_file: &PathBu
     Ok(true)
 }
 
+fn validate_layer_one_payload(
+    transaction_def: &LayerOneTransactionDef<serde_json::Value>,
+) -> Result<(), serde_json::Error> {
+    match transaction_def.payload_type {
+        LayerOnePayloadType::ValidatorRegistration => {
+            serde_json::from_value::<ValidatorRegistrationParams>(transaction_def.payload.clone())?;
+        },
+        LayerOnePayloadType::ValidatorExit => {
+            serde_json::from_value::<ValidatorExitParams>(transaction_def.payload.clone())?;
+        },
+    }
+    Ok(())
+}
+
 async fn check_and_submit_layer_one_transactions(
     handle: &ManagerHandle,
-    vn_layer_one_transactions: &PathBuf,
+    vn_layer_one_transactions: &Path,
 ) -> anyhow::Result<()> {
+    check_and_submit_layer_one_transactions_with(vn_layer_one_transactions, |transaction_def| {
+        handle.submit_transaction(transaction_def)
+    })
+    .await
+}
+
+async fn check_and_submit_layer_one_transactions_with<F, Fut>(
+    vn_layer_one_transactions: &Path,
+    mut submit: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(LayerOneTransactionDef<serde_json::Value>) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
     let complete_dir = vn_layer_one_transactions.join("complete");
     fs::create_dir_all(&complete_dir).await?;
     let failed_dir = vn_layer_one_transactions.join("failed");
@@ -132,14 +168,24 @@ async fn check_and_submit_layer_one_transactions(
         };
         match serde_json::from_reader::<_, LayerOneTransactionDef<serde_json::Value>>(f) {
             Ok(transaction_def) => {
-                info!("Submitting {} transaction", transaction_def.payload_type);
-                if let Err(err) = handle.submit_transaction(transaction_def).await {
+                if let Err(err) = validate_layer_one_payload(&transaction_def) {
                     warn!(
-                        "Failed to submit transaction: {}. Moving to {}",
+                        "Invalid {} payload in {}: {}. Moving to {}",
+                        transaction_def.payload_type,
+                        file.path().display(),
                         err,
                         failed_dir.display()
                     );
                     fs::rename(file.path(), failed_dir.join(file.file_name())).await?;
+                    continue;
+                }
+                info!("Submitting {} transaction", transaction_def.payload_type);
+                if let Err(err) = submit(transaction_def).await {
+                    warn!(
+                        "Failed to submit transaction {}: {}. Will retry on next poll",
+                        file.path().display(),
+                        err
+                    );
                     continue;
                 }
                 info!(
@@ -157,4 +203,112 @@ async fn check_and_submit_layer_one_transactions(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use anyhow::anyhow;
+    use tari_ootle_common_types::Epoch;
+    use tari_template_lib_types::crypto::{RistrettoPublicKeyBytes, SchnorrSignatureBytes};
+
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "tari_watcher_tx_worker_{label}_{}_{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn valid_exit_tx_json() -> String {
+        let tx = LayerOneTransactionDef {
+            payload_type: LayerOnePayloadType::ValidatorExit,
+            payload: ValidatorExitParams {
+                sidechain_public_key: None,
+                public_key: RistrettoPublicKeyBytes::zero(),
+                signature: SchnorrSignatureBytes::zero(),
+                activation_epoch: Epoch(1),
+                max_epoch: Epoch(5),
+            },
+        };
+        serde_json::to_string(&tx).unwrap()
+    }
+
+    #[tokio::test]
+    async fn transient_submission_error_keeps_file_for_retry_and_moves_to_complete_on_recovery() {
+        let tmp = TempDirGuard::new("retry");
+        let tx_file = tmp.0.join("exit.json");
+        fs::write(&tx_file, valid_exit_tx_json()).await.unwrap();
+
+        check_and_submit_layer_one_transactions_with(&tmp.0, |_| async { Err(anyhow!("connection refused")) })
+            .await
+            .unwrap();
+
+        assert!(tx_file.exists(), "valid tx file must stay in watch dir for retry");
+        assert!(!tmp.0.join("failed").join("exit.json").exists());
+        assert!(!tmp.0.join("complete").join("exit.json").exists());
+
+        check_and_submit_layer_one_transactions_with(&tmp.0, |_| async { Ok(()) })
+            .await
+            .unwrap();
+
+        assert!(!tx_file.exists());
+        assert!(tmp.0.join("complete").join("exit.json").exists());
+        assert!(!tmp.0.join("failed").join("exit.json").exists());
+    }
+
+    #[tokio::test]
+    async fn malformed_payload_is_moved_to_failed_without_submitting() {
+        let tmp = TempDirGuard::new("bad_payload");
+        let bad_file = tmp.0.join("bad_payload.json");
+        let bad_tx = LayerOneTransactionDef {
+            payload_type: LayerOnePayloadType::ValidatorRegistration,
+            payload: serde_json::json!({ "unexpected": true }),
+        };
+        fs::write(&bad_file, serde_json::to_string(&bad_tx).unwrap())
+            .await
+            .unwrap();
+
+        check_and_submit_layer_one_transactions_with(&tmp.0, |_| async {
+            panic!("submitter must not be called for malformed payloads")
+        })
+        .await
+        .unwrap();
+
+        assert!(!bad_file.exists());
+        assert!(tmp.0.join("failed").join("bad_payload.json").exists());
+        assert!(!tmp.0.join("complete").join("bad_payload.json").exists());
+    }
+
+    #[tokio::test]
+    async fn invalid_json_file_is_moved_to_failed_without_submitting() {
+        let tmp = TempDirGuard::new("bad_json");
+        let bad_file = tmp.0.join("corrupt.json");
+        fs::write(&bad_file, "{not valid json").await.unwrap();
+
+        check_and_submit_layer_one_transactions_with(&tmp.0, |_| async {
+            panic!("submitter must not be called for invalid JSON")
+        })
+        .await
+        .unwrap();
+
+        assert!(!bad_file.exists());
+        assert!(tmp.0.join("failed").join("corrupt.json").exists());
+    }
 }

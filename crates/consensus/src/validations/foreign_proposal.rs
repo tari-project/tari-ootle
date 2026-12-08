@@ -82,13 +82,14 @@ pub fn are_block_foreign_proposals_matched<TTx: StateStoreReadTransaction>(
     block: &Block,
     foreign_proposals: &[ForeignProposal],
 ) -> Result<bool, HotStuffError> {
+    let mut carried_ids = HashSet::with_capacity(foreign_proposals.len());
     let mut carried = HashSet::with_capacity(foreign_proposals.len());
     for proposal in foreign_proposals {
         let Some(shard_group) = proposal.shard_group_checked() else {
             return Ok(false);
         };
         let block_id = proposal.calculate_block_id();
-        if !carried.insert(block_id) {
+        if !carried_ids.insert(block_id) {
             return Ok(false);
         }
         if !block
@@ -97,10 +98,25 @@ pub fn are_block_foreign_proposals_matched<TTx: StateStoreReadTransaction>(
         {
             return Ok(false);
         }
+        carried.insert((block_id, shard_group));
     }
 
-    for atom in block.all_foreign_proposals() {
-        if !carried.contains(&atom.block_id) && !ForeignProposalRecord::record_exists(tx, &atom.block_id)? {
+    let uncarried: Vec<_> = block
+        .all_foreign_proposals()
+        .filter(|atom| !carried.contains(&(atom.block_id, atom.shard_group)))
+        .collect();
+    if uncarried.is_empty() {
+        return Ok(true);
+    }
+
+    let stored = ForeignProposalRecord::get_any(tx, uncarried.iter().map(|atom| &atom.block_id))?;
+    let stored_keys: HashSet<_> = stored
+        .iter()
+        .filter_map(|record| Some((*record.block_id(), record.shard_group_checked()?)))
+        .collect();
+
+    for atom in uncarried {
+        if !stored_keys.contains(&(atom.block_id, atom.shard_group)) {
             return Ok(false);
         }
     }
@@ -373,5 +389,100 @@ mod tests {
             matches!(err, ProposalValidationError::ForeignBlockNamesNoExhaustBurnRate { .. }),
             "unexpected error: {err}"
         );
+    }
+
+    fn local_block_with_foreign_atoms(
+        local_sg: ShardGroup,
+        atoms: Vec<tari_ootle_storage::consensus_models::ForeignProposalAtom>,
+    ) -> Block {
+        use tari_consensus_types::{BlockId, ProposalCertificate, ShardGroupAccumulatedData};
+        use tari_ootle_common_types::{Epoch, NodeHeight};
+        use tari_ootle_storage::consensus_models::{BlockCommands, BlockHeader, Command};
+        use tari_sidechain::{FixedHash, QuorumDecision};
+
+        let epoch = Epoch(1);
+        let justify = ProposalCertificate::new(
+            FixedHash::zero(),
+            BlockId::zero(),
+            NodeHeight(0),
+            epoch,
+            local_sg,
+            ProposalCertificate::genesis_signatures(),
+            QuorumDecision::Accept,
+        );
+        let commands = BlockCommands::init(atoms.into_iter().map(Command::ForeignProposal)).unwrap();
+        let header = BlockHeader::create_unsigned(
+            Network::LocalNet,
+            ProtocolVersion::V0,
+            BlockId::zero(),
+            justify.calculate_id(),
+            None,
+            NodeHeight(1),
+            epoch,
+            local_sg,
+            RistrettoPublicKeyBytes::default(),
+            FixedHash::zero(),
+            &commands,
+            0,
+            0,
+            FixedHash::zero(),
+            ShardGroupAccumulatedData::default(),
+            ExtraData::new(),
+        )
+        .unwrap();
+        Block::new(header, justify, commands, None)
+    }
+
+    #[test]
+    fn are_block_foreign_proposals_matched_checks_shard_group_for_carried_and_stored() {
+        use tari_ootle_storage::{StateStore, consensus_models::ForeignProposalAtom};
+        use tari_state_store_rocksdb::{DatabaseOptions, RocksDbStateStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store: RocksDbStateStore<String> =
+            RocksDbStateStore::open(dir.path().join("db"), DatabaseOptions::default()).unwrap();
+
+        let local_sg = ShardGroup::new(1, 64);
+        let sg_1 = ShardGroup::new(65, 128);
+        let sg_2 = ShardGroup::new(129, 192);
+        let fp = proposal(1, sg_1);
+        let block_id = fp.calculate_block_id();
+
+        let dup_sg_block = local_block_with_foreign_atoms(local_sg, vec![
+            ForeignProposalAtom {
+                block_id,
+                shard_group: sg_1,
+            },
+            ForeignProposalAtom {
+                block_id,
+                shard_group: sg_2,
+            },
+        ]);
+        store
+            .with_read_tx(|tx| {
+                assert!(!are_block_foreign_proposals_matched(tx, &dup_sg_block, std::slice::from_ref(&fp)).unwrap());
+                Ok::<_, HotStuffError>(())
+            })
+            .unwrap();
+
+        store
+            .with_write_tx(|tx| ForeignProposalRecord::new(fp.clone()).save(tx))
+            .unwrap();
+
+        let mismatched_stored_block = local_block_with_foreign_atoms(local_sg, vec![ForeignProposalAtom {
+            block_id,
+            shard_group: sg_2,
+        }]);
+        let matched_stored_block = local_block_with_foreign_atoms(local_sg, vec![ForeignProposalAtom {
+            block_id,
+            shard_group: sg_1,
+        }]);
+        store
+            .with_read_tx(|tx| {
+                assert!(!are_block_foreign_proposals_matched(tx, &mismatched_stored_block, &[]).unwrap());
+                assert!(are_block_foreign_proposals_matched(tx, &matched_stored_block, &[]).unwrap());
+                Ok::<_, HotStuffError>(())
+            })
+            .unwrap();
     }
 }

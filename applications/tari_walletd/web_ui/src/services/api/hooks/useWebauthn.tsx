@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 import queryClient from "@api/queryClient";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { type QueryClient, useMutation, useQuery } from "@tanstack/react-query";
+import type { WebauthnAlreadyRegisteredResponse } from "@tari-project/ootle-ts-bindings";
 import {
   webauthnAlreadyRegistered,
   webauthnListPasskeys,
@@ -10,17 +11,28 @@ import {
   webauthnRenamePasskey,
 } from "@utils/json_rpc";
 
+export const WEBAUTHN_ALREADY_REGISTERED_QUERY_KEY = ["webauthn_already_registered"] as const;
 export const WEBAUTHN_PASSKEYS_QUERY_KEY = ["webauthn_passkeys"] as const;
+
+export const shouldRefetchWebauthnRegistrationStatus = (status: string): boolean => status === "error";
+
+export const markWebauthnRegistered = (client: Pick<QueryClient, "setQueryData"> = queryClient): void => {
+  client.setQueryData<WebauthnAlreadyRegisteredResponse>(WEBAUTHN_ALREADY_REGISTERED_QUERY_KEY, {
+    registered: true,
+  });
+};
 
 const refetchPasskeys = () => queryClient.invalidateQueries({ queryKey: WEBAUTHN_PASSKEYS_QUERY_KEY });
 
 export const useWebauthnAlreadyRegistered = () => {
   return useQuery({
-    queryKey: ["webauthn_already_registered"],
+    queryKey: WEBAUTHN_ALREADY_REGISTERED_QUERY_KEY,
     queryFn: () => {
       return webauthnAlreadyRegistered();
     },
     refetchInterval: false,
+    refetchOnWindowFocus: (query) => shouldRefetchWebauthnRegistrationStatus(query.state.status),
+    refetchOnReconnect: (query) => shouldRefetchWebauthnRegistrationStatus(query.state.status),
     notifyOnChangeProps: ["data", "error"],
     retryOnMount: false,
     retry: false,

@@ -48,11 +48,12 @@ import {
 import { Currency } from "@utils/currency";
 import { formatCurrency, handleChangePage, handleChangeRowsPerPage } from "@utils/helpers";
 import { accountsAssociateStealthResource } from "@utils/json_rpc";
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { IoAdd } from "react-icons/io5";
 import { Form, useParams } from "react-router-dom";
 import { useErrorNotification } from "../../contexts/ErrorNotificationContext";
 import { useAccountsGet, useAccountsGetBalances } from "../../services/api/hooks/useAccounts";
+import { paginateNfts, shouldStepBackNftPage } from "./accountDetailsHelpers";
 import { BalanceChangeHistory, BalanceChangeHistoryAction } from "./BalanceChangeHistory";
 
 function BalanceRow({ balance, accountAddress }: { balance: BalanceEntry; accountAddress: ComponentAddress }) {
@@ -111,14 +112,30 @@ function AccountDetailsContent({ accountAddr }: { accountAddr: string }) {
   const offset = nftPage * nftRowsPerPage;
   const {
     data: nftsListData,
-    isLoading: nftsListIsFetching,
+    isLoading: nftsListIsLoading,
+    isFetching: nftsListIsFetching,
     isError: nftsListIsError,
     error: nftsListError,
-  } = useNFTsList(accountAddress, offset, nftRowsPerPage);
+    refetch: refetchNfts,
+  } = useNFTsList(accountAddress, offset, nftRowsPerPage + 1);
 
-  const currentNfts = nftsListData?.nfts || [];
-  const hasMore = currentNfts.length === nftRowsPerPage;
-  const estimatedTotal = hasMore ? (nftPage + 1) * nftRowsPerPage + 1 : nftPage * nftRowsPerPage + currentNfts.length;
+  const { displayedNfts, estimatedTotal } = useMemo(
+    () => paginateNfts(nftsListData?.nfts, nftPage, nftRowsPerPage),
+    [nftsListData?.nfts, nftPage, nftRowsPerPage],
+  );
+
+  const slicedNftsListData = useMemo(
+    () => (nftsListData ? { ...nftsListData, nfts: displayedNfts } : undefined),
+    [nftsListData, displayedNfts],
+  );
+
+  useEffect(() => {
+    if (
+      shouldStepBackNftPage(nftPage, displayedNfts.length, nftsListIsFetching, nftsListIsError, Boolean(nftsListData))
+    ) {
+      setNftPage((prev) => Math.max(0, prev - 1));
+    }
+  }, [nftPage, displayedNfts.length, nftsListIsFetching, nftsListIsError, nftsListData]);
 
   const onStealthResourceChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     setStealthResource({ ...stealthResource, [event.target.name]: event.target.value });
@@ -284,14 +301,15 @@ function AccountDetailsContent({ accountAddr }: { accountAddr: string }) {
           <InnerHeading>Account NFTs</InnerHeading>
           <NftList
             nftsListIsError={nftsListIsError}
-            nftsListIsFetching={nftsListIsFetching}
+            nftsListIsFetching={nftsListIsLoading}
             nftsListError={nftsListError as ApiError | null}
-            nftsListData={nftsListData}
+            nftsListData={slicedNftsListData}
             totalCount={estimatedTotal}
             page={nftPage}
             rowsPerPage={nftRowsPerPage}
             onPageChange={(event, newPage) => handleChangePage(event, newPage, setNftPage)}
             onRowsPerPageChange={(event) => handleChangeRowsPerPage(event, setNftRowsPerPage, setNftPage)}
+            onManualRefresh={() => void refetchNfts()}
           />
         </StyledPaper>
       </Grid>

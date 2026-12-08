@@ -62,13 +62,14 @@ impl Parse for RpcTraitOptions {
             match name.to_string().as_str() {
                 "protocol_name" => protocol_name = Some(parse_value(input, &name)?),
                 "dep_module" => {
-                    module_name = parse_value(input, &name)?;
+                    let path: syn::Path = parse_value(input, &name)?;
+                    module_name = quote!(#path);
                 },
                 "server_struct" => {
-                    server_struct = parse_value(input, &name)?;
+                    server_struct = Some(parse_value::<Ident>(input, &name)?);
                 },
                 "client_struct" => {
-                    client_struct = parse_value(input, &name)?;
+                    client_struct = Some(parse_value::<Ident>(input, &name)?);
                 },
                 n => {
                     return Err(syn_error!(
@@ -90,8 +91,75 @@ impl Parse for RpcTraitOptions {
             protocol_name: protocol_name
                 .ok_or_else(|| syn::Error::new(Span::call_site(), "protocol_name must be specified"))?,
             dep_module_name: module_name,
-            client_struct,
-            server_struct,
+            client_struct: Some(
+                client_struct.ok_or_else(|| syn::Error::new(Span::call_site(), "client_struct must be specified"))?,
+            ),
+            server_struct: Some(
+                server_struct.ok_or_else(|| syn::Error::new(Span::call_site(), "server_struct must be specified"))?,
+            ),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dep_module_before_other_options_and_trailing_comma() {
+        let opts: RpcTraitOptions = syn::parse2(quote!(
+            protocol_name = "/test/1.0",
+            dep_module = ::my_crate::rpc,
+            server_struct = MyServer,
+            client_struct = MyClient,
+        ))
+        .unwrap();
+        assert_eq!(opts.dep_module_name.to_string(), quote!(::my_crate::rpc).to_string());
+        assert_eq!(opts.server_struct.unwrap(), "MyServer");
+        assert_eq!(opts.client_struct.unwrap(), "MyClient");
+    }
+
+    #[test]
+    fn dep_module_last_with_trailing_comma() {
+        let opts: RpcTraitOptions = syn::parse2(quote!(
+            protocol_name = "/test/1.0",
+            server_struct = MyServer,
+            client_struct = MyClient,
+            dep_module = my_mod::reexports,
+        ))
+        .unwrap();
+        assert_eq!(opts.dep_module_name.to_string(), quote!(my_mod::reexports).to_string());
+    }
+
+    #[test]
+    fn missing_server_or_client_struct_returns_syn_error() {
+        let missing_server = syn::parse2::<RpcTraitOptions>(quote!(
+            protocol_name = "/test/1.0",
+            client_struct = MyClient
+        ));
+        assert!(missing_server.is_err());
+
+        let missing_client = syn::parse2::<RpcTraitOptions>(quote!(
+            protocol_name = "/test/1.0",
+            server_struct = MyServer
+        ));
+        assert!(missing_client.is_err());
+    }
+
+    #[test]
+    fn empty_or_non_ident_struct_value_returns_syn_error() {
+        let empty_server = syn::parse2::<RpcTraitOptions>(quote!(
+            protocol_name = "/test/1.0",
+            server_struct = ,
+            client_struct = MyClient
+        ));
+        assert!(empty_server.is_err());
+
+        let non_ident_server = syn::parse2::<RpcTraitOptions>(quote!(
+            protocol_name = "/test/1.0",
+            server_struct = 123,
+            client_struct = MyClient
+        ));
+        assert!(non_ident_server.is_err());
     }
 }

@@ -85,6 +85,29 @@ function validateSubstateId(id: string): string | null {
   return null;
 }
 
+function parseSubstateAddressParam(raw: string | null): {
+  input: string;
+  fetchAddress: string | null;
+  error: string | null;
+} {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { input: "", fetchAddress: null, error: null };
+  }
+  const error = validateSubstateId(trimmed);
+  if (error) {
+    return { input: trimmed, fetchAddress: null, error };
+  }
+  return { input: trimmed, fetchAddress: trimmed, error: null };
+}
+
+function templateBinaryByteLength(binary: string | null | undefined): number | null {
+  if (typeof binary !== "string") {
+    return null;
+  }
+  return Math.floor(binary.length / 2);
+}
+
 function getSubstateType(substate: SubstateValue): string {
   return Object.keys(substate)[0];
 }
@@ -274,6 +297,7 @@ function VaultView({ data }: { data: any }) {
 }
 
 function TemplateView({ data }: { data: any }) {
+  const binaryBytes = templateBinaryByteLength(data.binary);
   return (
     <FieldTable
       fields={[
@@ -281,7 +305,7 @@ function TemplateView({ data }: { data: any }) {
         { label: "Author", value: data.author },
         { label: "Published Epoch", value: String(data.at_epoch) },
         { label: "Metadata Hash", value: data.metadata_hash || "None" },
-        { label: "Binary Size", value: data.binary ? `${data.binary.length} bytes` : "N/A" },
+        { label: "Binary Size", value: binaryBytes !== null ? `${binaryBytes} bytes` : "N/A" },
       ]}
     />
   );
@@ -359,10 +383,10 @@ function FallbackView({ data }: { data: unknown }) {
 
 function SubstatesLayout() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const initialAddress = searchParams.get("address") || "";
-  const [addressInput, setAddressInput] = useState(initialAddress);
-  const [fetchAddress, setFetchAddress] = useState<string | null>(initialAddress || null);
-  const [validationError, setValidationError] = useState<string | null>(null);
+  const initial = parseSubstateAddressParam(searchParams.get("address"));
+  const [addressInput, setAddressInput] = useState(initial.input);
+  const [fetchAddress, setFetchAddress] = useState<string | null>(initial.fetchAddress);
+  const [validationError, setValidationError] = useState<string | null>(initial.error);
 
   const { data, isLoading, isError, error } = useGetSubstate({
     address: fetchAddress,
@@ -370,12 +394,10 @@ function SubstatesLayout() {
   });
 
   useEffect(() => {
-    const addr = searchParams.get("address") || "";
-    if (addr && addr !== fetchAddress) {
-      setAddressInput(addr);
-      setValidationError(null);
-      setFetchAddress(addr);
-    }
+    const parsed = parseSubstateAddressParam(searchParams.get("address"));
+    setAddressInput(parsed.input);
+    setValidationError(parsed.error);
+    setFetchAddress(parsed.fetchAddress);
   }, [searchParams]);
 
   const handleFetch = useCallback(() => {

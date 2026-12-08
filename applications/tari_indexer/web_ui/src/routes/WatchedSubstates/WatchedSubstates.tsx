@@ -43,8 +43,7 @@ import PageHeading from "../../Components/PageHeading";
 import { StyledPaper } from "../../Components/StyledComponents";
 import { listWatchedSubstates, listWatchedTemplates } from "../../utils/api";
 import { truncateText } from "../../utils/helpers";
-
-const PAGE_SIZE = 20;
+import { buildWatchedSubstatesQuery, parseWatchedSubstatesPage } from "./pagination";
 
 function getErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message) {
@@ -61,6 +60,7 @@ function WatchedSubstatesLayout() {
   const [selectedTemplate, setSelectedTemplate] = useState<string | null>(null);
   const [substates, setSubstates] = useState<WatchedSubstateItem[]>([]);
   const [page, setPage] = useState(0);
+  const [hasNextPage, setHasNextPage] = useState(false);
   const [loading, setLoading] = useState(true);
   const [templatesError, setTemplatesError] = useState<string | null>(null);
   const [substatesError, setSubstatesError] = useState<string | null>(null);
@@ -94,13 +94,11 @@ function WatchedSubstatesLayout() {
     setLoadingSubstates(true);
     setSubstatesError(null);
     try {
-      const resp = await listWatchedSubstates({
-        template_address: templateAddress,
-        limit: BigInt(PAGE_SIZE),
-        offset: BigInt(pageNum * PAGE_SIZE),
-      });
+      const resp = await listWatchedSubstates(buildWatchedSubstatesQuery(templateAddress, pageNum));
       if (reqId !== requestIdRef.current) return;
-      setSubstates(resp.substates);
+      const { items, hasNextPage: next } = parseWatchedSubstatesPage(resp.substates, pageNum);
+      setSubstates(items);
+      setHasNextPage(next);
       setPage(pageNum);
     } catch (err: unknown) {
       if (reqId !== requestIdRef.current) return;
@@ -116,6 +114,7 @@ function WatchedSubstatesLayout() {
     if (!selectedTemplate) return;
     setSubstates([]);
     setPage(0);
+    setHasNextPage(false);
     void fetchSubstates(selectedTemplate, 0);
     return () => {
       requestIdRef.current++;
@@ -123,7 +122,7 @@ function WatchedSubstatesLayout() {
   }, [selectedTemplate, fetchSubstates]);
 
   async function handleChangePage(newPage: number) {
-    if (!selectedTemplate || newPage < 0) return;
+    if (!selectedTemplate || loadingSubstates || newPage < 0 || (newPage > page && !hasNextPage)) return;
     await fetchSubstates(selectedTemplate, newPage);
   }
 
@@ -245,7 +244,7 @@ function WatchedSubstatesLayout() {
               <IconButton
                 aria-label="next page"
                 onClick={() => handleChangePage(page + 1)}
-                disabled={loadingSubstates || substates.length < PAGE_SIZE}
+                disabled={loadingSubstates || !hasNextPage}
               >
                 <KeyboardArrowRightIcon />
               </IconButton>

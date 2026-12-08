@@ -113,27 +113,25 @@ mod tariswap {
                 .withdraw(output_bucket_amount)
         }
 
-        /// Contribute A and B liquiidity to the pool, returning LP tokens
+        /// Contribute A and B liquidity to the pool, returning LP tokens
         pub fn add_liquidity(&mut self, a_bucket: Bucket, b_bucket: Bucket) -> Bucket {
             // check that the buckets are correct
             let a_resource = a_bucket.resource_address();
             let b_resource = b_bucket.resource_address();
             self.check_pool_resources(a_resource, b_resource);
 
-            // extract the bucket amounts for later
+            // read amounts and pre-deposit reserves before mutating the vaults
             let a_amount = a_bucket.amount();
             let b_amount = b_bucket.amount();
+            let a_reserve = self.get_pool_balance(a_resource);
+            let b_reserve = self.get_pool_balance(b_resource);
+            let lp_supply = self.lp_total_supply();
+
+            let new_lp_amount = calculate_lp_mint_amount(a_amount, b_amount, a_reserve, b_reserve, lp_supply);
 
             // add the liquidity to the pool
             self.pools.get_mut(&a_resource).unwrap().deposit(a_bucket);
             self.pools.get_mut(&b_resource).unwrap().deposit(b_bucket);
-
-            // get the bucket/pool ratios
-            let a_ratio = self.get_pool_ratio(a_resource, a_amount);
-            let b_ratio = self.get_pool_ratio(b_resource, b_amount);
-
-            // the amount of new lp tokens are proportional to the bucket-pool ratios
-            let new_lp_amount = a_ratio * a_amount + b_ratio * b_amount;
 
             // mint and return the new lp tokens
             ResourceManager::get(self.lp_resource).mint_fungible(new_lp_amount)
@@ -233,5 +231,89 @@ mod tariswap {
                 resource
             );
         }
+    }
+}
+fn calculate_lp_mint_amount(
+    a_amount: Amount,
+    b_amount: Amount,
+    a_reserve: Amount,
+    b_reserve: Amount,
+    lp_supply: Amount,
+) -> Amount {
+    assert!(!a_amount.is_zero() && !b_amount.is_zero(), "Cannot add zero liquidity");
+
+    if lp_supply.is_zero() {
+        return a_amount + b_amount;
+    }
+
+    assert!(
+        !a_reserve.is_zero() && !b_reserve.is_zero(),
+        "Inconsistent pool state: non-zero LP supply with empty reserve"
+    );
+
+    let lp_supply = lp_supply.into_precision_amount();
+    let a_lp = a_amount
+        .into_precision_amount()
+        .checked_mul(lp_supply)
+        .and_then(|num| num.checked_div(a_reserve.into_precision_amount()))
+        .expect("Overflow calculating LP amount for resource A");
+    let b_lp = b_amount
+        .into_precision_amount()
+        .checked_mul(lp_supply)
+        .and_then(|num| num.checked_div(b_reserve.into_precision_amount()))
+        .expect("Overflow calculating LP amount for resource B");
+
+    let new_lp_amount = Amount::try_from(a_lp.min(b_lp)).expect("LP amount conversion failed");
+    assert!(!new_lp_amount.is_zero(), "Deposit too small to mint LP tokens");
+    new_lp_amount
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_deposit_mints_sum_of_amounts() {
+        let lp = calculate_lp_mint_amount(
+            Amount::from(1_000u64),
+            Amount::from(100u64),
+            Amount::ZERO,
+            Amount::ZERO,
+            Amount::ZERO,
+        );
+        assert_eq!(lp, Amount::from(1_100u64));
+    }
+
+    #[test]
+    fn subsequent_equal_and_smaller_deposits_mint_proportional_lp_tokens() {
+        let equal_lp = calculate_lp_mint_amount(
+            Amount::from(1_000u64),
+            Amount::from(100u64),
+            Amount::from(1_000u64),
+            Amount::from(100u64),
+            Amount::from(1_100u64),
+        );
+        assert_eq!(equal_lp, Amount::from(1_100u64));
+
+        let smaller_lp = calculate_lp_mint_amount(
+            Amount::from(100u64),
+            Amount::from(10u64),
+            Amount::from(1_000u64),
+            Amount::from(100u64),
+            Amount::from(1_100u64),
+        );
+        assert_eq!(smaller_lp, Amount::from(110u64));
+    }
+
+    #[test]
+    fn imbalanced_subsequent_deposit_mints_minimum_ratio_share() {
+        let lp = calculate_lp_mint_amount(
+            Amount::from(2_000u64),
+            Amount::from(100u64),
+            Amount::from(1_000u64),
+            Amount::from(100u64),
+            Amount::from(1_100u64),
+        );
+        assert_eq!(lp, Amount::from(1_100u64));
     }
 }

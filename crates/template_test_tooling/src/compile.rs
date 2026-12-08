@@ -60,29 +60,7 @@ where
     let wasm_name = wasm_name(pkg_dir)?;
     let target_dir = target_dir(pkg_dir, &wasm_name, &target_dir_key(features, &envs))?;
 
-    let mut command = Command::new("cargo");
-    command
-        .current_dir(pkg_dir)
-        .envs(envs)
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .args([
-            "build",
-            "--target",
-            "wasm32-unknown-unknown",
-            "--release",
-            // Strip the `name`, `producers` and `target_features` custom sections the wasm
-            // toolchain emits. `WasmModule::validate` rejects a published template that
-            // carries any custom section other than `tari_tdef`, so templates must ship stripped.
-            "--config",
-            "profile.release.strip=\"symbols\"",
-        ]);
-
-    if !features.is_empty() {
-        command.arg("--features");
-        command.args(features.iter().map(ToString::to_string));
-    }
-
-    let output = command.output()?;
+    let output = cargo_build_command(pkg_dir, &target_dir, features, &envs).output()?;
     if !output.status.success() {
         eprintln!("stdout:");
         eprintln!("{}", String::from_utf8_lossy(&output.stdout));
@@ -102,6 +80,37 @@ where
 
     let code = fs::read(path).map_err(|e| io::Error::other(format!("Failed to read wasm file: {}", e)))?;
     Ok(WasmModule::from_code(code))
+}
+
+fn cargo_build_command(
+    pkg_dir: &Path,
+    target_dir: &Path,
+    features: &[&str],
+    envs: &[(OsString, OsString)],
+) -> Command {
+    let mut command = Command::new("cargo");
+    command
+        .current_dir(pkg_dir)
+        .envs(envs.iter().map(|(k, v)| (k, v)))
+        .env("CARGO_TARGET_DIR", target_dir)
+        .args([
+            "build",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            // Strip the `name`, `producers` and `target_features` custom sections the wasm
+            // toolchain emits. `WasmModule::validate` rejects a published template that
+            // carries any custom section other than `tari_tdef`, so templates must ship stripped.
+            "--config",
+            "profile.release.strip=\"symbols\"",
+        ]);
+
+    if !features.is_empty() {
+        command.arg("--features");
+        command.arg(features.join(","));
+    }
+
+    command
 }
 
 fn wasm_name(pkg_dir: &Path) -> io::Result<String> {
@@ -292,5 +301,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cargo_build_command_passes_multiple_features_as_one_comma_separated_argument() {
+        let cmd = cargo_build_command(Path::new("."), Path::new("target"), &["alpha", "beta"], &[]);
+        let args = cmd.get_args().collect::<Vec<_>>();
+        let pos = args
+            .iter()
+            .position(|arg| *arg == OsStr::new("--features"))
+            .expect("--features flag missing");
+        assert_eq!(args.get(pos + 1).copied(), Some(OsStr::new("alpha,beta")));
+        assert!(!args.contains(&OsStr::new("beta")));
+
+        let no_features_cmd = cargo_build_command(Path::new("."), Path::new("target"), &[], &[]);
+        assert!(!no_features_cmd.get_args().any(|arg| arg == OsStr::new("--features")));
     }
 }

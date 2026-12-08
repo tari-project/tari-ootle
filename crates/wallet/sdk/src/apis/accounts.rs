@@ -476,9 +476,15 @@ impl<'a, TSpec: WalletSdkSpec> AccountsApi<'a, TSpec> {
     ) -> Result<bool, AccountsApiError> {
         Ok(self.store.with_write_tx(|tx| -> Result<_, WalletStorageError> {
             let current_vault = tx.vaults_get(&vault_address)?;
+            if vault_version < current_vault.vault_version {
+                return Ok(false);
+            }
             if current_vault.revealed_balance == revealed_balance &&
                 current_vault.confidential_balance == confidential_balance
             {
+                if vault_version > current_vault.vault_version {
+                    tx.vaults_update(vault_address, vault_version, revealed_balance, confidential_balance)?;
+                }
                 return Ok(false);
             }
             let recorded = tx.balance_changes_insert(

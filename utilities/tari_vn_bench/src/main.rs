@@ -89,6 +89,7 @@ struct Cli {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    validate_cli(&cli)?;
 
     let constants = match cli.network.as_str() {
         "mainnet" => ConsensusConstants::mainnet(),
@@ -188,4 +189,52 @@ fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+fn validate_cli(cli: &Cli) -> anyhow::Result<()> {
+    if !cli.epoch_minutes.is_finite() || cli.epoch_minutes <= 0.0 {
+        anyhow::bail!("--epoch-minutes must be a finite number greater than 0");
+    }
+    if !cli.committee_rtt_ms.is_finite() || cli.committee_rtt_ms < 0.0 {
+        anyhow::bail!("--committee-rtt-ms must be a finite number greater than or equal to 0");
+    }
+    if !cli.propose_target_secs.is_finite() || cli.propose_target_secs <= 0.0 {
+        anyhow::bail!("--propose-target-secs must be a finite number greater than 0");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_cli_accepts_defaults_and_zero_rtt() {
+        let default_cli = Cli::try_parse_from(["tari-vn-bench"]).unwrap();
+        assert!(validate_cli(&default_cli).is_ok());
+
+        let zero_rtt = Cli::try_parse_from(["tari-vn-bench", "--committee-rtt-ms=0"]).unwrap();
+        assert!(validate_cli(&zero_rtt).is_ok());
+    }
+
+    #[test]
+    fn validate_cli_rejects_invalid_float_parameters() {
+        let invalid_cases = [
+            "--propose-target-secs=0",
+            "--propose-target-secs=-1",
+            "--propose-target-secs=NaN",
+            "--propose-target-secs=inf",
+            "--epoch-minutes=0",
+            "--epoch-minutes=-5",
+            "--epoch-minutes=NaN",
+            "--epoch-minutes=inf",
+            "--committee-rtt-ms=-1",
+            "--committee-rtt-ms=NaN",
+            "--committee-rtt-ms=inf",
+        ];
+
+        for flag in invalid_cases {
+            let cli = Cli::try_parse_from(["tari-vn-bench", flag]).unwrap();
+            assert!(validate_cli(&cli).is_err(), "expected {flag} to be rejected");
+        }
+    }
 }

@@ -165,12 +165,13 @@ export function toEntries(lines: Line[]): Line[][] {
     if (startsRecord) {
       inPanic = false;
     } else if (!timestamped) {
-      if (inPanic && line.text.trim() === "") {
-        inPanic = false;
-      } else if (!inPanic && line.text.includes("panicked at")) {
+      if (line.text.includes("panicked at")) {
         inPanic = true;
         entries.push([line]);
         continue;
+      }
+      if (inPanic && (line.text.trim() === "" || line.level !== null)) {
+        inPanic = false;
       }
     }
 

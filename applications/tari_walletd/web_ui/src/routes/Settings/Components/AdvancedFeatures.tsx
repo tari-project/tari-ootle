@@ -9,25 +9,38 @@ import useSettingsStore from "@store/settingsStore";
 import { AdvancedUiFeatures } from "@tari-project/ootle-ts-bindings";
 import { settingsGet, settingsSet } from "@utils/json_rpc";
 import { useEffect, useRef, useState } from "react";
-import { formatSettingsError, persistAdvancedFeatureToggle } from "./advancedFeaturesHelpers";
+import {
+  formatSettingsError,
+  runGuardedFeatureToggle,
+  shouldApplyInitialSettingsResult,
+} from "./advancedFeaturesHelpers";
 
 function AdvancedFeatures() {
   const { advancedUiFeatures, setAdvancedUiFeatures } = useSettingsStore();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const userToggledRef = useRef(false);
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     settingsGet()
       .then((res) => {
-        if (!cancelled && !userToggledRef.current) {
+        if (shouldApplyInitialSettingsResult(cancelled, userToggledRef.current)) {
           setAdvancedUiFeatures(res.advanced_ui_features);
           setError(null);
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (shouldApplyInitialSettingsResult(cancelled, userToggledRef.current)) {
           setError(formatSettingsError(err, "Failed to load advanced feature settings."));
         }
       });
@@ -37,10 +50,13 @@ function AdvancedFeatures() {
   }, [setAdvancedUiFeatures]);
 
   const setFeature = (feature: keyof AdvancedUiFeatures) => async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (savingRef.current) {
+      return;
+    }
     userToggledRef.current = true;
     setSaving(true);
     setError(null);
-    const result = await persistAdvancedFeatureToggle({
+    const result = await runGuardedFeatureToggle(savingRef, {
       current: advancedUiFeatures,
       feature,
       enabled: e.target.checked,
@@ -48,6 +64,9 @@ function AdvancedFeatures() {
       persist: (updated) =>
         settingsSet({ indexer_url: null, indexer_urls: null, advanced_ui_features: updated, claimed_accounts: null }),
     });
+    if (result.status === "ignored" || !mountedRef.current) {
+      return;
+    }
     if (!result.ok) {
       setError(result.error);
     }

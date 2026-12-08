@@ -28,6 +28,7 @@ use crate::{
         auth::Authenticator,
         helpers::{not_found, unauthorized},
     },
+    services::WebauthnServiceError,
 };
 
 pub const REFRESH_TOKEN_COOKIE: &str = "r-tkn";
@@ -39,7 +40,20 @@ pub async fn handle_login_request(
 ) -> Result<(CookieJar, JsonRpcResponse), anyhow::Error> {
     let (answer_id, request) = request;
 
-    context.authenticator().authenticate(&request.credentials).await?;
+    context
+        .authenticator()
+        .authenticate(&request.credentials)
+        .await
+        .map_err(|err| {
+            if matches!(
+                err.downcast_ref::<WebauthnServiceError>(),
+                Some(WebauthnServiceError::WalletStorage(_))
+            ) {
+                err
+            } else {
+                unauthorized(err)
+            }
+        })?;
     let jwt = context.jwt_api();
     let claims = jwt.generate_auth_claims(request.permissions.into())?;
     let token = jwt.grant(&claims)?;
@@ -250,5 +264,47 @@ mod tests {
             jrpc.error_reason(),
             JsonRpcErrorReason::ApplicationError(code) if code == ApplicationErrorCode::NotFound as i32
         ));
+    }
+
+    #[tokio::test]
+    async fn failed_login_request_returns_unauthorized_401() {
+        let daemon = TestDaemon::start().await;
+        let mut config = daemon.context.config().clone();
+        config.authentication = WalletDaemonAuth::WebAuthn;
+        let store = daemon.context.wallet_sdk().store().clone();
+        let context = HandlerContext::new(
+            daemon.context.wallet_sdk().clone(),
+            daemon.context.notifier().clone(),
+            daemon.context.transaction_service().clone(),
+            daemon.context.account_monitor().clone(),
+            config.clone(),
+            crate::handlers::auth::create_authenticator(&config, store).unwrap(),
+            "test jwt secret".parse().unwrap(),
+            daemon.context.shutdown_signal().clone(),
+        );
+
+        let err = handle_login_request(
+            &context,
+            None,
+            (Id::Num(1), AuthLoginRequest {
+                permissions: vec![Permission::Admin],
+                credentials: AuthCredentials::None,
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        let jrpc = err.downcast_ref::<JsonRpcError>().expect("JsonRpcError");
+        assert!(matches!(
+            jrpc.error_reason(),
+            JsonRpcErrorReason::ApplicationError(code) if code == ApplicationErrorCode::Unauthorized as i32
+        ));
+
+        let response = crate::server::resolve_handler_error(
+            Id::Num(1),
+            &crate::handlers::error::HandlerError::Anyhow(err),
+        );
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["error"]["code"], ApplicationErrorCode::Unauthorized as i32);
     }
 }

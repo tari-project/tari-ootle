@@ -12,6 +12,7 @@ use std::{
 use borsh::BorshSerialize;
 use minicbor::{CborLen, Decode, Decoder, Encode, decode};
 use serde::{Deserialize, Deserializer, Serialize};
+use tari_engine_types::SubstateVersion;
 
 use crate::{NumPreshards, SubstateAddress, shard::Shard, uint::U256};
 
@@ -151,7 +152,8 @@ impl ShardGroup {
     }
 
     pub fn shard_iter_with_global(self) -> impl Iterator<Item = Shard> + 'static {
-        iter::once(Shard::global()).chain(self.shard_iter())
+        let start = self.start.as_u32().max(1);
+        iter::once(Shard::global()).chain((start..=self.end_inclusive.as_u32()).map(Shard::from))
     }
 
     /// Returns the intersection of two shard groups, if they overlap.
@@ -207,7 +209,7 @@ impl ShardGroup {
         let end = if end_shard == num_shards {
             SubstateAddress::max()
         } else {
-            SubstateAddress::from_u256_zero_version(U256::from(end_shard) * shard_size - U256::ONE)
+            SubstateAddress::from_u256(U256::from(end_shard) * shard_size - U256::ONE, SubstateVersion::new(u64::MAX))
         };
         SubstateAddress::from_u256_zero_version(start)..=end
     }
@@ -318,6 +320,34 @@ mod tests {
         let range = sg.to_substate_address_range(NumPreshards::P64);
         assert_eq!(*range.start(), SubstateAddress::zero());
         assert_eq!(*range.end(), SubstateAddress::max());
+    }
+
+    #[test]
+    fn to_substate_address_range_includes_nonzero_versions_at_upper_boundary() {
+        let last_key = U256::MAX >> 1;
+        let sg1 = ShardGroup::new(1, 1);
+        let sg2 = ShardGroup::new(2, 2);
+        let range1 = sg1.to_substate_address_range(NumPreshards::P2);
+        let range2 = sg2.to_substate_address_range(NumPreshards::P2);
+
+        for version in [0u64, 1, u64::MAX] {
+            let addr = SubstateAddress::from_u256(last_key, SubstateVersion::new(version));
+            assert!(sg1.contains(&addr.to_shard(NumPreshards::P2)));
+            assert!(range1.contains(&addr), "version {version} missing from shard group 1-1");
+            assert!(!range2.contains(&addr), "version {version} leaked into shard group 2-2");
+        }
+    }
+
+    #[test]
+    fn shard_iter_with_global_does_not_duplicate_global_shard() {
+        assert_eq!(ShardGroup::new(0, 2).shard_iter_with_global().collect::<Vec<_>>(), vec![
+            Shard::global(),
+            Shard::from(1),
+            Shard::from(2),
+        ]);
+        assert_eq!(ShardGroup::new(0, 0).shard_iter_with_global().collect::<Vec<_>>(), vec![
+            Shard::global(),
+        ]);
     }
 
     #[test]

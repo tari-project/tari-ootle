@@ -55,6 +55,7 @@ use tari_ootle_walletd_client::{
     },
 };
 use tari_template_lib_types::{ResourceAddress, crypto::PedersenCommitmentBytes, stealth::SpendAuthorization};
+use tokio::task;
 
 use super::context::HandlerContext;
 use crate::handlers::{
@@ -285,7 +286,6 @@ pub async fn handle_submit(
     // `transactions:create` (unrestricted submit): the transaction is frozen at
     // creation, so this confers no ability to alter what gets signed.
     context.authorize(token, &[Permission::TransactionRequests(TxRequestAction::Create)])?;
-    let sdk = context.wallet_sdk();
 
     // Claim the request before any sealing work: sealing uses a random nonce,
     // so two concurrent submitters that both passed a status *check* would
@@ -312,42 +312,53 @@ pub async fn handle_submit(
         lock_ids: model.lock_ids,
     };
 
-    let response = match submit_inner_for_request(context, submit).await {
-        Ok(response) => response,
-        Err(e) => {
-            // A failed submit never stored a transaction, so nothing will
-            // submit one for this request. Release the claim so the approval
-            // survives and another holder can retry. Best-effort: if this also
-            // fails the claim expires with the request.
-            if let Err(release_err) = sdk.store().with_write_tx(|tx| {
-                tx.transaction_request_transition(
-                    req.request_id,
-                    &[TransactionRequestStatus::Submitting],
-                    TransactionRequestStatus::Approved,
-                )
-            }) {
-                warn!(
-                    target: LOG_TARGET,
-                    "Failed to release submit claim on transaction request {}: {release_err}", req.request_id,
-                );
-            }
-            return Err(e);
-        },
-    };
+    let task_context = context.clone();
+    let request_id = req.request_id;
+    // The request is already claimed as Submitting, so submission and its
+    // final status transition run to completion in a detached task even if the
+    // caller drops the connection mid-flight.
+    let response = task::spawn(async move {
+        let sdk = task_context.wallet_sdk();
+        let response = match submit_inner_for_request(&task_context, submit).await {
+            Ok(response) => response,
+            Err(e) => {
+                // A failed submit never stored a transaction, so nothing will
+                // submit one for this request. Release the claim so the approval
+                // survives and another holder can retry. Best-effort: if this also
+                // fails the claim expires with the request.
+                if let Err(release_err) = sdk.store().with_write_tx(|tx| {
+                    tx.transaction_request_transition(
+                        request_id,
+                        &[TransactionRequestStatus::Submitting],
+                        TransactionRequestStatus::Approved,
+                    )
+                }) {
+                    warn!(
+                        target: LOG_TARGET,
+                        "Failed to release submit claim on transaction request {request_id}: {release_err}",
+                    );
+                }
+                return Err(e);
+            },
+        };
 
-    // Record what it became, so the approval is linked to the transaction it
-    // authorised rather than dead-ending at "Submitted".
-    sdk.store()
-        .with_write_tx(|tx| tx.transaction_request_mark_submitted(req.request_id, response.transaction_id))?;
+        // Record what it became, so the approval is linked to the transaction it
+        // authorised rather than dead-ending at "Submitted".
+        sdk.store()
+            .with_write_tx(|tx| tx.transaction_request_mark_submitted(request_id, response.transaction_id))?;
 
-    info!(
-        target: LOG_TARGET,
-        "Transaction request {} submitted as {}", req.request_id, response.transaction_id,
-    );
+        info!(
+            target: LOG_TARGET,
+            "Transaction request {request_id} submitted as {}", response.transaction_id,
+        );
 
-    Ok(TransactionRequestSubmitResponse {
-        transaction_id: response.transaction_id,
+        Ok(TransactionRequestSubmitResponse {
+            transaction_id: response.transaction_id,
+        })
     })
+    .await??;
+
+    Ok(response)
 }
 
 /// Refuses `lock_ids` unless `caller` created each lock and neither a
@@ -996,6 +1007,108 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn handle_submit_marks_submitted_even_when_caller_drops_in_flight() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{Json, Router, routing::post};
+        use tari_indexer_client::types::{SubmitTransactionRequest, SubmitTransactionResponse};
+        use tokio::sync::oneshot;
+
+        let (entered_tx, entered_rx) = oneshot::channel::<TransactionId>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+
+        let router = Router::new().route(
+            "/transactions",
+            post(move |Json(req): Json<SubmitTransactionRequest>| {
+                let entered_tx = entered_tx.clone();
+                let release_rx = release_rx.clone();
+                async move {
+                    let transaction_id = req.transaction.decode().unwrap().calculate_id();
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        drop(tx.send(transaction_id));
+                    }
+                    if let Some(rx) = release_rx.lock().unwrap().take() {
+                        drop(rx.await);
+                    }
+                    Json(SubmitTransactionResponse { transaction_id })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, router).await);
+        });
+
+        let daemon = TestDaemon::start_with_transaction_service().await;
+        daemon
+            .context
+            .wallet_sdk()
+            .get_network_interface()
+            .set_endpoints(vec![url::Url::parse(&format!("http://{addr}")).unwrap()])
+            .unwrap();
+
+        let tool = daemon.api_key("htlc-swap-tool", "transaction_requests:create");
+        let lock_id = lock_for(&daemon, owner_of(&daemon, &tool));
+        let request_id = handle_create(&daemon.context, Some(&tool), create_request(vec![lock_id], 60 * 60))
+            .await
+            .unwrap()
+            .request_id;
+        handle_approve(
+            &daemon.context,
+            Some(&daemon.session),
+            TransactionRequestDecisionRequest { request_id },
+        )
+        .await
+        .unwrap();
+
+        let submit_context = daemon.context.clone();
+        let submit_task = tokio::spawn(async move {
+            handle_submit(&submit_context, Some(&tool), TransactionRequestSubmitRequest {
+                request_id,
+            })
+            .await
+        });
+
+        let expected_tx_id = tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("submission reached indexer")
+            .unwrap();
+        assert_eq!(status_of(&daemon, request_id), TransactionRequestStatus::Submitting);
+
+        // Dropping the caller mid-flight keeps the detached task running to mark the request Submitted.
+        submit_task.abort();
+        drop(submit_task.await);
+        release_tx.send(()).unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let model = loop {
+            let model = daemon
+                .context
+                .wallet_sdk()
+                .store()
+                .with_read_tx(|tx| tx.transaction_request_get(request_id))
+                .unwrap();
+            if model.status == TransactionRequestStatus::Submitted {
+                break model;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "request remained in {:?} after caller dropped mid-flight",
+                model.status
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        assert_eq!(model.status, TransactionRequestStatus::Submitted);
+        assert_eq!(model.transaction_id, Some(expected_tx_id));
+        assert_eq!(get_lock(&daemon, lock_id).transaction_id, Some(expected_tx_id));
+        server.abort();
     }
 
     #[tokio::test]

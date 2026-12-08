@@ -122,7 +122,15 @@ impl borsh::BorshSerialize for RistrettoPublicKeyBytes {
 impl borsh::BorshDeserialize for RistrettoPublicKeyBytes {
     fn deserialize_reader<R>(reader: &mut R) -> Result<Self, borsh::io::Error>
     where R: borsh::io::Read {
-        let bytes = borsh::BorshDeserialize::deserialize_reader(reader)?;
+        let len = <u32 as borsh::BorshDeserialize>::deserialize_reader(reader)?;
+        if len as usize != Self::length() {
+            return Err(borsh::io::Error::new(
+                borsh::io::ErrorKind::InvalidData,
+                "Invalid length for RistrettoPublicKeyBytes",
+            ));
+        }
+        let mut bytes = [0u8; Self::length()];
+        reader.read_exact(&mut bytes)?;
         Ok(Self(bytes))
     }
 }
@@ -161,6 +169,7 @@ mod tests {
 
     #[cfg(feature = "borsh")]
     mod borsh_tests {
+        use borsh::BorshDeserialize;
         use tari_crypto::{
             keys::PublicKey,
             ristretto::{RistrettoPublicKey, RistrettoSecretKey},
@@ -180,6 +189,29 @@ mod tests {
                 encoded_expanded, encoded,
                 "RistrettoPublicKeyBytes should match RistrettoPublicKey borsh encoding"
             );
+        }
+
+        #[test]
+        fn borsh_round_trip_and_matches_tari_crypto() {
+            let k = RistrettoSecretKey::from(u64::MAX);
+            let expanded = RistrettoPublicKey::from_secret_key(&k);
+            let bytes = RistrettoPublicKeyBytes::from_bytes(expanded.as_bytes()).unwrap();
+
+            let encoded = borsh::to_vec(&bytes).unwrap();
+            let decoded: RistrettoPublicKeyBytes = borsh::from_slice(&encoded).unwrap();
+            assert_eq!(decoded, bytes);
+
+            let encoded_expanded = borsh::to_vec(&expanded).unwrap();
+            let decoded_from_expanded: RistrettoPublicKeyBytes = borsh::from_slice(&encoded_expanded).unwrap();
+            assert_eq!(decoded_from_expanded, bytes);
+
+            for bad_len in [31u32, 33] {
+                let mut buf = borsh::to_vec(&bad_len).unwrap();
+                buf.extend_from_slice(&[0u8; 32]);
+                let mut slice = buf.as_slice();
+                let err = RistrettoPublicKeyBytes::deserialize_reader(&mut slice).unwrap_err();
+                assert_eq!(err.kind(), borsh::io::ErrorKind::InvalidData);
+            }
         }
     }
 }

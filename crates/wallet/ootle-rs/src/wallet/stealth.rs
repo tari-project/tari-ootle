@@ -85,19 +85,37 @@ impl WalletStealthAuthorizer<'_, OotleWallet> {
         }
     }
 
-    /// The one-time keys of the stealth inputs this authorizer signs for.
-    async fn own_authorizers(&self) -> signer::Result<Vec<RistrettoPublicKeyBytes>> {
-        let mut keys = Vec::with_capacity(self.authorizers.len());
-        for req in &self.authorizers {
+    /// Stealth inputs requiring authorization signatures on `unsigned`.
+    fn required_stealth_authorizers<'a>(
+        &'a self,
+        unsigned: &UnsignedTransaction,
+    ) -> impl Iterator<Item = &'a StealthSignerRequirement> {
+        let seal_input = match &self.seal {
+            Seal::StealthInput(req) if !unsigned.main_signer().is_seal_signer_authorized() => Some(req),
+            _ => None,
+        };
+        seal_input
+            .into_iter()
+            .chain(self.authorizers.iter().filter(move |req| seal_input != Some(*req)))
+    }
+
+    /// The one-time keys of the stealth inputs this authorizer signs for on `unsigned`.
+    async fn own_authorizers(&self, unsigned: &UnsignedTransaction) -> signer::Result<Vec<RistrettoPublicKeyBytes>> {
+        let mut keys = Vec::new();
+        for req in self.required_stealth_authorizers(unsigned) {
             keys.push(self.wallet.stealth_public_key(req.signer(), req.public_nonce()).await?);
         }
         Ok(keys)
     }
 
     /// The full authorizer set: `external_authorizers` together with this authorizer's own stealth input keys.
-    async fn authorizer_set(&self, external_authorizers: &[RistrettoPublicKeyBytes]) -> signer::Result<AuthorizerSet> {
+    async fn authorizer_set(
+        &self,
+        unsigned: &UnsignedTransaction,
+        external_authorizers: &[RistrettoPublicKeyBytes],
+    ) -> signer::Result<AuthorizerSet> {
         let mut set: AuthorizerSet = external_authorizers.iter().collect();
-        for key in self.own_authorizers().await? {
+        for key in self.own_authorizers(unsigned).await? {
             set.insert(key);
         }
         Ok(set)
@@ -114,7 +132,7 @@ impl WalletStealthAuthorizer<'_, OotleWallet> {
         external_authorizers: &[RistrettoPublicKeyBytes],
     ) -> signer::Result<TransactionMessage> {
         let seal_signer = self.seal_public_key().await?;
-        let authorizers = self.authorizer_set(external_authorizers).await?;
+        let authorizers = self.authorizer_set(unsigned, external_authorizers).await?;
         Ok(TransactionSignature::create_message(
             AuthorizationContext::new(&seal_signer, &authorizers),
             unsigned.body(),
@@ -129,15 +147,16 @@ impl TransactionSealSigner for WalletStealthAuthorizer<'_, OotleWallet> {
         unsigned: &UnsignedTransaction,
         external_authorizers: &AuthorizerSet,
     ) -> signer::Result<Vec<TransactionAuthorization>> {
-        if self.authorizers.is_empty() {
+        let required: Vec<_> = self.required_stealth_authorizers(unsigned).collect();
+        if required.is_empty() {
             return Ok(Vec::new());
         }
 
         let seal_signer = self.seal_public_key().await?;
-        let authorizers = self.authorizer_set(external_authorizers.keys()).await?;
+        let authorizers = self.authorizer_set(unsigned, external_authorizers.keys()).await?;
         let context = AuthorizationContext::new(&seal_signer, &authorizers);
-        let mut authorizations = Vec::with_capacity(self.authorizers.len());
-        for req in &self.authorizers {
+        let mut authorizations = Vec::with_capacity(required.len());
+        for req in required {
             let auth = self
                 .wallet
                 .authorize_transaction_with_stealth_key(req.signer(), req.public_nonce(), context, unsigned)
@@ -178,6 +197,7 @@ mod tests {
         ristretto::{RistrettoPublicKey, RistrettoSecretKey},
     };
     use tari_ootle_common_types::Epoch;
+    use tari_ootle_transaction::{MainSigner, is_canonical_authorization_list};
 
     use super::*;
     use crate::{
@@ -328,5 +348,61 @@ mod tests {
 
         assert_ne!(first, second);
         assert_ne!(&first, address.account_public_key());
+    }
+
+    #[tokio::test]
+    async fn unauthorized_seal_signer_authorizes_sealing_stealth_input() {
+        let (wallet, address) = wallet();
+        let expected_seal = wallet
+            .stealth_public_key(&address, &public_nonce(1))
+            .await
+            .expect("the wallet owns the sealing input");
+        let second_key = wallet
+            .stealth_public_key(&address, &public_nonce(2))
+            .await
+            .expect("the wallet owns the second input");
+
+        for main_signer in [MainSigner::None, MainSigner::Authorizer(expected_seal)] {
+            let authorizer = wallet.stealth_authorizer(SignatureRequirements::stealth_seal(signers(&address, [1])));
+            let unsigned_tx = Transaction::builder(Network::LocalNet, Epoch(1))
+                .with_main_signer(main_signer)
+                .build_unsigned();
+            let tx = authorizer
+                .sign_transaction(unsigned_tx)
+                .await
+                .expect("signing must succeed");
+
+            assert!(tx.has_authorizer());
+            assert!(tx.verify_all_signatures());
+            assert_eq!(tx.signatures().len(), 1);
+            assert!(tx.signers_iter().any(|k| k == &expected_seal));
+            if let MainSigner::Authorizer(expected_main) = main_signer {
+                assert_eq!(tx.main_signer(), Some(expected_main));
+            }
+
+            let multi_auth = wallet.stealth_authorizer(SignatureRequirements::stealth_seal(signers(&address, [1, 2])));
+            let unsigned_multi = Transaction::builder(Network::LocalNet, Epoch(1))
+                .with_main_signer(main_signer)
+                .build_unsigned();
+            let ext_secret = RistrettoSecretKey::random(&mut rand::rng());
+            let ext_key = RistrettoPublicKey::from_secret_key(&ext_secret).to_byte_type();
+            let msg = multi_auth
+                .authorization_message(&unsigned_multi, &[ext_key])
+                .await
+                .expect("authorization message must succeed");
+            let tx_multi = TransactionRequest::new()
+                .with_transaction(unsigned_multi)
+                .add_authorization(sign_authorization(&ext_secret, &msg))
+                .build(&multi_auth)
+                .await
+                .expect("multi-input signing must succeed");
+
+            assert!(tx_multi.verify_all_signatures());
+            assert!(is_canonical_authorization_list(tx_multi.signatures()));
+            assert_eq!(tx_multi.signatures().len(), 3);
+            assert!(tx_multi.signers_iter().any(|k| k == &expected_seal));
+            assert!(tx_multi.signers_iter().any(|k| k == &second_key));
+            assert!(tx_multi.signers_iter().any(|k| k == &ext_key));
+        }
     }
 }

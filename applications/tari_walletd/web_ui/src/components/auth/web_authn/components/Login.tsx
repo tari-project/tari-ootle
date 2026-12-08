@@ -18,11 +18,12 @@ import {
   parseWebauthnRequestOptions,
 } from "./webauthnLoginHelpers";
 
-export const getCredential = async (challenge: any, allowCredentials: any) => {
+export const getCredential = async (challenge: any, allowCredentials: any, rpId?: string) => {
   const credentials = assertWebauthnGetSupported(navigator.credentials);
   const publicKeyCredentialRequestOptions: PublicKeyCredentialRequestOptions = {
     challenge: challenge,
     allowCredentials: allowCredentials,
+    ...(rpId ? { rpId } : {}),
     timeout: 60000,
     userVerification: "required",
   };
@@ -59,9 +60,9 @@ function WebauthnLogin(props: WebauthnProps) {
         throw new Error("Failed to get challenge");
       }
 
-      const { challenge, allowCredentials } = parseWebauthnRequestOptions(startAuthResponse.challenge);
+      const { challenge, allowCredentials, rpId } = parseWebauthnRequestOptions(startAuthResponse.challenge);
       const loginSessionId = startAuthResponse.session_id;
-      let credential = await getCredential(challenge, allowCredentials);
+      let credential = await getCredential(challenge, allowCredentials, rpId);
 
       if (!credential) {
         throw new Error("Failed to get credential");

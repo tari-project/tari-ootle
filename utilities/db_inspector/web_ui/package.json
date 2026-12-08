@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint db-inspector",
-    "preview": "vite preview"
+    "preview": "vite preview",
   },
   "dependencies": {
     "@emotion/react": "^11.14.0",

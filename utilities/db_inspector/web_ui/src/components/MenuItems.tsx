@@ -32,25 +32,14 @@ import { GiOilDrum } from "react-icons/gi";
 import { IoHome, IoHomeOutline } from "react-icons/io5";
 import { TiSpanner, TiSpannerOutline } from "react-icons/ti";
 import { NavLink } from "react-router-dom";
-import { DatabaseOpts, useDatabasesList } from "../store/databases.ts";
+import { useDatabasesList } from "../store/databases.ts";
+import { buildSidebarNavItems, type SidebarNavItem } from "./menuItemsHelpers";
 import ThemeSwitcher from "./ThemeSwitcher";
 
 function MainListItems() {
   const theme = useTheme();
 
   const { data: databases, isLoading, error, status } = useDatabasesList();
-
-  if (status === "error") {
-    return (
-      <div>
-        <p>Error loading databases: {error.message}</p>
-      </div>
-    );
-  }
-
-  if (isLoading || !databases) {
-    return <div>Loading...</div>;
-  }
 
   const iconStyle = {
     height: 22,
@@ -63,35 +52,27 @@ function MainListItems() {
     color: theme.palette.primary.main,
   };
 
-  const groupOpts = (db: DatabaseOpts) => {
-    if (db.group == "test") {
-      return {
-        icon: <TiSpannerOutline style={iconStyle} />,
-        activeIcon: <TiSpanner style={activeIconStyle} />,
-      };
+  const iconsForKind = (kind: SidebarNavItem["iconKind"]) => {
+    switch (kind) {
+      case "home":
+        return {
+          icon: <IoHomeOutline style={iconStyle} />,
+          activeIcon: <IoHome style={activeIconStyle} />,
+        };
+      case "test":
+        return {
+          icon: <TiSpannerOutline style={iconStyle} />,
+          activeIcon: <TiSpanner style={activeIconStyle} />,
+        };
+      case "database":
+        return {
+          icon: <GiOilDrum style={iconStyle} />,
+          activeIcon: <OilBarrel style={activeIconStyle} />,
+        };
     }
-
-    return {
-      icon: <GiOilDrum style={iconStyle} />,
-      activeIcon: <OilBarrel style={activeIconStyle} />,
-    };
   };
 
-  const databaseItems = databases.map((db) => ({
-    title: db.name,
-    link: `/databases/${encodeURIComponent(db.name)}`,
-    ...groupOpts(db),
-  }));
-
-  const mainItems = [
-    {
-      title: "Home",
-      icon: <IoHomeOutline style={iconStyle} />,
-      activeIcon: <IoHome style={activeIconStyle} />,
-      link: "/",
-    },
-    ...databaseItems,
-  ];
+  const mainItems = buildSidebarNavItems(databases);
 
   return (
     <Box
@@ -103,37 +84,51 @@ function MainListItems() {
       }}
     >
       <Box>
-        {mainItems.map(({ title, icon, activeIcon, link }, i) => (
-          <NavLink
-            key={i}
-            to={link}
-            style={{
-              textDecoration: "none",
-              color: "inherit",
-            }}
-          >
-            {({ isActive }) => (
-              <ListItemButton
-                sx={{
-                  paddingLeft: "22px",
-                  paddingRight: "22px",
-                }}
-              >
-                <Tooltip
-                  slots={{ transition: Fade }}
-                  slotProps={{ transition: { timeout: 300 } }}
-                  title={title}
-                  followCursor={false}
-                  placement="right"
-                  arrow
+        {mainItems.map(({ key, title, link, end, iconKind }) => {
+          const { icon, activeIcon } = iconsForKind(iconKind);
+          return (
+            <NavLink
+              key={key}
+              to={link}
+              end={end}
+              style={{
+                textDecoration: "none",
+                color: "inherit",
+              }}
+            >
+              {({ isActive }) => (
+                <ListItemButton
+                  sx={{
+                    paddingLeft: "22px",
+                    paddingRight: "22px",
+                  }}
                 >
-                  <ListItemIcon>{isActive ? activeIcon : icon}</ListItemIcon>
-                </Tooltip>
-                <ListItemText secondary={title} />
-              </ListItemButton>
-            )}
-          </NavLink>
-        ))}
+                  <Tooltip
+                    slots={{ transition: Fade }}
+                    slotProps={{ transition: { timeout: 300 } }}
+                    title={title}
+                    followCursor={false}
+                    placement="right"
+                    arrow
+                  >
+                    <ListItemIcon>{isActive ? activeIcon : icon}</ListItemIcon>
+                  </Tooltip>
+                  <ListItemText secondary={title} />
+                </ListItemButton>
+              )}
+            </NavLink>
+          );
+        })}
+        {status === "error" && (
+          <Box sx={{ px: 2, py: 1 }}>
+            <p>Error loading databases: {error.message}</p>
+          </Box>
+        )}
+        {isLoading && (
+          <Box sx={{ px: 2, py: 1 }}>
+            <p>Loading...</p>
+          </Box>
+        )}
       </Box>
       <ThemeSwitcher />
     </Box>

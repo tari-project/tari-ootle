@@ -72,66 +72,66 @@ const mainItems = [
     title: "Recent Transactions",
     icon: <IoBarChartOutline style={iconStyle} />,
     activeIcon: <IoBarChart style={activeIconStyle} />,
-    link: "transactions",
+    link: "/transactions",
   },
   {
     title: "Transaction Receipts",
     icon: <IoReceiptOutline style={iconStyle} />,
     activeIcon: <IoReceipt style={activeIconStyle} />,
-    link: "transaction-receipts",
+    link: "/transaction-receipts",
   },
   {
     title: "Events",
     icon: <TbTimelineEventText style={iconStyle} />,
     activeIcon: <TbTimelineEventText style={activeIconStyle} />,
-    link: "events",
+    link: "/events",
   },
   {
     title: "Substates",
     icon: <PiPuzzlePiece style={iconStyle} />,
     activeIcon: <PiPuzzlePiece style={activeIconStyle} />,
-    link: "substates",
+    link: "/substates",
   },
   {
     title: "Templates",
     icon: <TbTemplate style={iconStyle} />,
     activeIcon: <TbTemplate style={activeIconStyle} />,
-    link: "templates",
+    link: "/templates",
   },
   {
     title: "Watched",
     icon: <IoEyeOutline style={iconStyle} />,
     activeIcon: <IoEye style={activeIconStyle} />,
-    link: "watched",
+    link: "/watched",
   },
   {
     title: "Validators",
     icon: <IoServerOutline style={iconStyle} />,
     activeIcon: <IoServer style={activeIconStyle} />,
-    link: "validators",
+    link: "/validators",
   },
   {
     title: "Sync",
     icon: <IoSyncOutline style={iconStyle} />,
     activeIcon: <IoSync style={activeIconStyle} />,
-    link: "sync",
+    link: "/sync",
   },
   {
     title: "Connections",
     icon: <IoGitNetworkOutline style={iconStyle} />,
     activeIcon: <IoGitNetwork style={activeIconStyle} />,
-    link: "connections",
+    link: "/connections",
   },
   {
     title: "Economics",
     icon: <IoCashOutline style={iconStyle} />,
     activeIcon: <IoCash style={activeIconStyle} />,
-    link: "economics",
+    link: "/economics",
   },
 ];
 
 const MainMenu = mainItems.map(({ title, icon, activeIcon, link }) => (
-  <NavLink to={link} key={title} style={{ textDecoration: "none" }}>
+  <NavLink to={normalizeMenuLink(link)} end={shouldMatchEnd(link)} key={title} style={{ textDecoration: "none" }}>
     {({ isActive }) => (
       <ListItemButton
         sx={{

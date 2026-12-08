@@ -61,6 +61,20 @@ pub(super) fn substate_lookup_error(e: SubstateManagerError) -> ErrorResponse {
     ErrorResponse::internal_error(format!("Error getting substate: {e}"))
 }
 
+async fn require_initial_scanning_complete(context: &HandlerContext) -> Result<(), ErrorResponse> {
+    if !context
+        .epoch_manager()
+        .is_initial_scanning_complete()
+        .await
+        .map_err(ErrorResponse::anyhow)?
+    {
+        return Err(ErrorResponse::service_unavailable(
+            "Indexer is still syncing. Please try again later.",
+        ));
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     get,
     path = "/substates/{substate_id}",
@@ -106,16 +120,7 @@ pub async fn get_substate(
     Path(substate_id): Path<SubstateId>,
     Query(req): Query<GetSubstateRequest>,
 ) -> HandlerResult<Json<GetSubstateResponse>> {
-    if !context
-        .epoch_manager()
-        .is_initial_scanning_complete()
-        .await
-        .map_err(ErrorResponse::anyhow)?
-    {
-        return Err(ErrorResponse::service_unavailable(
-            "Indexer is still syncing. Please try again later.",
-        ));
-    }
+    require_initial_scanning_complete(&context).await?;
     let requirement = SubstateRequirementRef::new(&substate_id, req.version);
 
     let manager = context.substate_manager();
@@ -213,6 +218,8 @@ pub async fn fetch_substates(
     Extension(context): Extension<HandlerContext>,
     Json(req): Json<GetSubstatesRequest>,
 ) -> HandlerResult<Json<GetSubstatesResponse>> {
+    require_initial_scanning_complete(&context).await?;
+
     let GetSubstatesRequest {
         requests,
         cached_only,
@@ -284,6 +291,8 @@ pub async fn get_substate_versions(
     Extension(context): Extension<HandlerContext>,
     Json(req): Json<GetSubstateVersionsRequest>,
 ) -> HandlerResult<Json<GetSubstateVersionsResponse>> {
+    require_initial_scanning_complete(&context).await?;
+
     let GetSubstateVersionsRequest { substate_ids } = req;
 
     if substate_ids.len() > MAX_SUBSTATES_PER_FETCH {

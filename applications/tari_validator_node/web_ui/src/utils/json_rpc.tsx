@@ -70,12 +70,7 @@ async function jsonRpc(method: string, params: any = null) {
   const id = ++nextRequestId;
   const response = await fetch(new URL(JSON_RPC_ADDRESS, window.location.origin), {
     method: "POST",
-    body: JSON.stringify({
-      method: method,
-      jsonrpc: "2.0",
-      id,
-      params: params,
-    }),
+    body: serializeJsonRpcRequest(method, id, params),
     headers: {
       "Content-Type": "application/json",
     },
@@ -88,13 +83,18 @@ async function jsonRpc(method: string, params: any = null) {
       // Non-JSON error response body (e.g. reverse proxy HTML or plain text)
     }
     if (json?.error) {
-      throw json.error;
+      throw toJsonRpcError(method, json.error);
     }
     throw new Error(`JSON-RPC ${method} failed with HTTP ${response.status} ${response.statusText}`.trim());
   }
-  const json = await response.json();
+  let json: { error?: unknown; result?: unknown };
+  try {
+    json = await response.json();
+  } catch {
+    throw formatNonJsonResponseError(method, response.status, response.statusText);
+  }
   if (json?.error) {
-    throw json.error;
+    throw toJsonRpcError(method, json.error);
   }
   return json.result;
 }

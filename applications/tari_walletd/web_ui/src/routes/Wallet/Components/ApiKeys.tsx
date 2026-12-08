@@ -49,6 +49,7 @@ import {
 } from "@mui/material";
 import { permissionToString, type AuthCreateApiKeyResponse, type IssuedApiKey } from "@tari-project/ootle-ts-bindings";
 import { useState } from "react";
+import { parseCustomExpiryDate } from "./apiKeyHelpers";
 
 /// Permissions the create-key dialog offers as selectable checkboxes.
 ///
@@ -311,25 +312,12 @@ export default function ApiKeys() {
       const ts = Math.floor(Date.now() / 1000) + preset.seconds;
       expires_at = BigInt(ts);
     } else if (expiryChoice === "custom") {
-      if (!customExpiresOn) {
-        setCreateError("Pick an expiry date, or choose 'Never expires'.");
+      const parsed = parseCustomExpiryDate(customExpiresOn);
+      if (!parsed.ok) {
+        setCreateError(parsed.error);
         return;
       }
-      const [y, m, d] = customExpiresOn.split("-").map((s) => parseInt(s, 10));
-      if (!y || !m || !d) {
-        setCreateError("Expiry date must be a valid calendar date.");
-        return;
-      }
-      // End-of-day in local time is the friendlier reading of "expires on
-      // this date" — the key stays usable through the whole of that day
-      // rather than dying at midnight at the start.
-      const localEndOfDay = new Date(y, m - 1, d, 23, 59, 59);
-      const ts = Math.floor(localEndOfDay.getTime() / 1000);
-      if (ts <= Math.floor(Date.now() / 1000)) {
-        setCreateError("Expiry must be in the future.");
-        return;
-      }
-      expires_at = BigInt(ts);
+      expires_at = parsed.expiresAt;
     }
     // expiryChoice === "never" → leave expires_at null
     createKey(
@@ -614,7 +602,7 @@ export default function ApiKeys() {
                   value={customExpiresOn}
                   onChange={(e) => setCustomExpiresOn(e.target.value)}
                   InputLabelProps={{ shrink: true }}
-                  inputProps={{ min: minExpiryDate }}
+                  inputProps={{ min: minExpiryDate, max: "9999-12-31" }}
                   helperText="Key stops working at end of day in your local time."
                   fullWidth
                   size="small"

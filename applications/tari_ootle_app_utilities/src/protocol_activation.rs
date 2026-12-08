@@ -69,7 +69,7 @@ where
     let to_record = match ProtocolVersion::check_activation_schedule(
         network,
         &recorded,
-        recorded_genesis.unwrap_or(genesis),
+        recorded_genesis.unwrap_or(ProtocolVersion::V0),
         last_known_epoch,
     ) {
         Ok(schedule) => schedule,
@@ -171,5 +171,47 @@ mod tests {
             recorded_genesis(&global_db),
             Some(ProtocolVersion::genesis(Network::LocalNet))
         );
+    }
+
+    fn pre_v1_node_without_recorded_genesis(dir: &TempDir, epoch: Epoch) -> GlobalDb<Adapter> {
+        let global_db = open_db(dir);
+        let mut tx = global_db.create_transaction().unwrap();
+        let mut metadata = global_db.metadata(&mut tx);
+        metadata
+            .set_metadata(MetadataKey::EpochManagerCurrentEpoch.as_key_bytes(), &epoch)
+            .unwrap();
+        global_db.commit(tx).unwrap();
+        global_db
+    }
+
+    #[test]
+    fn a_pre_v1_node_without_recorded_genesis_is_refused_on_a_v1_genesis_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let global_db = pre_v1_node_without_recorded_genesis(&dir, Epoch(5));
+        let err = check_and_record_activation_schedule(Network::Igor, &global_db, false).unwrap_err();
+        assert!(matches!(err.exit_code, ExitCode::DbInconsistentState), "{err:?}");
+        assert!(
+            err.details
+                .as_deref()
+                .is_some_and(|d| d.contains("V0") && d.contains("V1")),
+            "{err:?}"
+        );
+        assert_eq!(recorded_genesis(&global_db), None);
+    }
+
+    #[test]
+    fn a_new_node_on_a_v1_genesis_network_records_v1() {
+        let dir = tempfile::tempdir().unwrap();
+        let global_db = open_db(&dir);
+        check_and_record_activation_schedule(Network::Igor, &global_db, false).unwrap();
+        assert_eq!(recorded_genesis(&global_db), Some(ProtocolVersion::V1));
+    }
+
+    #[test]
+    fn a_pre_v1_node_without_recorded_genesis_backfills_v0_on_a_v0_genesis_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let global_db = pre_v1_node_without_recorded_genesis(&dir, Epoch(5));
+        check_and_record_activation_schedule(Network::LocalNet, &global_db, false).unwrap();
+        assert_eq!(recorded_genesis(&global_db), Some(ProtocolVersion::V0));
     }
 }

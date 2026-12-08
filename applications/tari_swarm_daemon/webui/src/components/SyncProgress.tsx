@@ -4,12 +4,13 @@
 import { CatchUp, Channel, SYNC_STATES } from "../consensus";
 import { IndexerSyncStats } from "../types";
 import { Tag } from "../ui";
+import { formatCatchUpProgress, indexerSyncFraction, progressBarState } from "./syncProgressHelpers";
 
 /** A bar filled to `fraction` (0 to 1), or a moving stripe when `fraction` is null and progress cannot be measured. */
 export function ProgressBar({ fraction, title }: { fraction: number | null; title?: string }) {
-  const width = fraction === null ? undefined : `${Math.round(Math.min(1, Math.max(0, fraction)) * 100)}%`;
+  const { indeterminate, width } = progressBarState(fraction);
   return (
-    <div className={fraction === null ? "progress indeterminate" : "progress"} title={title}>
+    <div className={indeterminate ? "progress indeterminate" : "progress"} title={title}>
       <div className="progress-fill" style={{ width }} />
     </div>
   );
@@ -36,32 +37,13 @@ export function ValidatorSync({
   if (!catchUp) {
     return null;
   }
-  const done = catchUp.from - catchUp.behind;
-  const label = `caught up ${done} of ${catchUp.from} blocks · ${catchUp.behind} behind`;
+  const { fraction, label } = formatCatchUpProgress(catchUp);
   return (
     <div className="sync">
-      <ProgressBar fraction={done / catchUp.from} title={label} />
+      <ProgressBar fraction={fraction} title={label} />
       {!compact && <span className="faint">{label}</span>}
     </div>
   );
-}
-
-/**
- * How far one shard has synced, from 0 to 1. A shard taking a snapshot reports how much of its key space it has
- * paged; a shard streaming versions compares its verified version with the latest leaf it has seen.
- */
-function shardCompletion(shard: IndexerSyncStats["shards"][number]): number {
-  if (shard.state === "Following") {
-    return 1;
-  }
-  if (shard.snapshot) {
-    return shard.snapshot.fraction;
-  }
-  const tip = shard.tip_leaf?.state_version ?? 0;
-  if (tip === 0) {
-    return 0;
-  }
-  return Math.min(1, (shard.verified?.state_version ?? 0) / tip);
 }
 
 /** An indexer's sync progress across every shard it follows, with the phase of any shard group still syncing. */
@@ -79,7 +61,7 @@ export function IndexerSync({ stats }: { stats: IndexerSyncStats | null | undefi
       </Tag>
     );
   }
-  const fraction = total ? stats.shards.reduce((sum, s) => sum + shardCompletion(s), 0) / total : null;
+  const fraction = indexerSyncFraction(stats.shards);
   const phases = stats.shard_groups
     .filter((g) => g.phase.kind !== "Streaming")
     .map((g) => {

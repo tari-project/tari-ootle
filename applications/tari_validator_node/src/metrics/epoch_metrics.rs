@@ -12,7 +12,7 @@
 //! [`MeteredEpochOracle`], which counts the events it forwards and tracks the highest
 //! epoch ever seen across all event variants.
 
-use std::fmt;
+use std::{fmt, sync::atomic::Ordering};
 
 use prometheus_client::{
     collector::Collector,
@@ -98,6 +98,12 @@ impl PrometheusEpochOracleMetrics {
         }
     }
 
+    fn observe_epoch(&self, epoch: Epoch) {
+        self.last_event_epoch
+            .inner()
+            .fetch_max(epoch.as_u64(), Ordering::Relaxed);
+    }
+
     fn record(&self, event: &EpochEvent) {
         match event {
             EpochEvent::Error(_) => {
@@ -105,23 +111,23 @@ impl PrometheusEpochOracleMetrics {
             },
             EpochEvent::ActiveValidatorNodeSetChanged { epoch, .. } => {
                 self.active_validator_set_changed.inc();
-                self.last_event_epoch.set(epoch.as_u64());
+                self.observe_epoch(*epoch);
             },
             EpochEvent::NewValidatorRegistered { epoch, .. } => {
                 self.new_validator_registered.inc();
-                self.last_event_epoch.set(epoch.as_u64());
+                self.observe_epoch(*epoch);
             },
             EpochEvent::NewValidatorNodeExit { epoch, .. } => {
                 self.new_validator_exit.inc();
-                self.last_event_epoch.set(epoch.as_u64());
+                self.observe_epoch(*epoch);
             },
             EpochEvent::EpochChanged { epoch, .. } => {
                 self.epoch_changed.inc();
-                self.last_event_epoch.set(epoch.as_u64());
+                self.observe_epoch(*epoch);
             },
             EpochEvent::DoneForNow { epoch, .. } => {
                 self.done_for_now.inc();
-                self.last_event_epoch.set(epoch.as_u64());
+                self.observe_epoch(*epoch);
             },
         }
     }
@@ -200,5 +206,43 @@ impl Collector for EpochManagerCollector {
         )?;
         gauge.encode(metric_encoder)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_event_epoch_tracks_highest_observed_epoch_monotonically() {
+        let mut registry = Registry::default();
+        let metrics = PrometheusEpochOracleMetrics::register(&mut registry);
+
+        metrics.record(&EpochEvent::EpochChanged {
+            epoch: Epoch(10),
+            epoch_hash: FixedHash::zero(),
+        });
+        assert_eq!(metrics.last_event_epoch.get(), 10);
+
+        // An event carrying a lower epoch must not lower the high-water mark.
+        metrics.record(&EpochEvent::ActiveValidatorNodeSetChanged {
+            epoch: Epoch(4),
+            node_changes: Vec::new(),
+        });
+        assert_eq!(metrics.last_event_epoch.get(), 10);
+        assert_eq!(metrics.active_validator_set_changed.get(), 1);
+
+        // Error events do not affect the gauge.
+        metrics.record(&EpochEvent::Error(anyhow::anyhow!("transient error")));
+        assert_eq!(metrics.last_event_epoch.get(), 10);
+        assert_eq!(metrics.errors.get(), 1);
+
+        // A higher epoch advances the high-water mark.
+        metrics.record(&EpochEvent::DoneForNow {
+            epoch: Epoch(12),
+            epoch_hash: FixedHash::zero(),
+        });
+        assert_eq!(metrics.last_event_epoch.get(), 12);
+        assert_eq!(metrics.done_for_now.get(), 1);
     }
 }

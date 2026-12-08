@@ -166,10 +166,15 @@ pub fn get_default_config() -> [&'static str; 6] {
 
 /// Writes a single file concatenating all the provided sources to the specified path. If the parent directory does not
 /// exist, it is created. If the file already exists, it is overwritten.
+fn ensure_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(d) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(d)?;
+    }
+    Ok(())
+}
+
 pub fn write_config_to<P: AsRef<Path>>(path: P, sources: &[&str]) -> Result<(), std::io::Error> {
-    if let Some(d) = path.as_ref().parent() {
-        fs::create_dir_all(d)?
-    };
+    ensure_parent_dir(path.as_ref())?;
     let mut file = File::create(path)?;
     for source in sources {
         file.write_all(source.trim().as_bytes())?;
@@ -236,5 +241,21 @@ mod tests {
             "esmeralda.epoch_oracle.y=cli-scoped",
             "epoch_oracle.y=cli-scoped",
         ]);
+    }
+
+    #[test]
+    fn ensure_parent_dir_accepts_bare_relative_filename() {
+        ensure_parent_dir(Path::new("config.toml")).unwrap();
+    }
+
+    #[test]
+    fn write_config_to_creates_missing_nested_parent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested").join("config.toml");
+
+        write_config_to(&nested, &["network = \"localnet\""]).unwrap();
+
+        let written = fs::read_to_string(&nested).unwrap();
+        assert_eq!(written, "network = \"localnet\"\n\n");
     }
 }

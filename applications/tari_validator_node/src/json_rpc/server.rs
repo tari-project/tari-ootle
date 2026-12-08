@@ -25,7 +25,7 @@ use std::{net::SocketAddr, sync::Arc};
 use axum::{
     Json,
     Router,
-    extract::Extension,
+    extract::{DefaultBodyLimit, Extension},
     middleware,
     response::IntoResponse,
     routing::{get, post},
@@ -46,6 +46,8 @@ use super::handlers::JsonRpcHandlers;
 use crate::http_ui;
 
 const LOG_TARGET: &str = "tari::validator_node::json_rpc";
+// Allow hex-encoded JSON-RPC transactions up to 4 MiB (1.25 MiB CBOR transactions with literal args exceed 2 MiB JSON).
+const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Spawn the JSON-RPC server. The returned [`JoinHandle`] completes when `shutdown_signal`
 /// fires and axum's graceful shutdown has drained in-flight requests — this is how the
@@ -85,6 +87,7 @@ pub async fn spawn_json_rpc(
 /// the outermost layer, so a refused host name gets no CORS headers either.
 fn guard(router: Router, enable_permissive_cors: bool, allowed_hosts: AllowedHosts) -> Router {
     router
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(if enable_permissive_cors {
             CorsLayer::permissive()
         } else {
@@ -227,5 +230,40 @@ mod tests {
         for host in ["127.0.0.1:18200", "localhost:18200", "[::1]:18200", "vn.internal:18200"] {
             assert_eq!(status_of("POST", "/json_rpc", host).await, StatusCode::OK, "{host}");
         }
+    }
+
+    #[tokio::test]
+    async fn json_rpc_accepts_bodies_above_2_mib_up_to_limit() {
+        let router = guard(
+            Router::new().route(
+                "/json_rpc",
+                post(|Json(_): Json<serde_json::Value>| async { StatusCode::OK }),
+            ),
+            false,
+            AllowedHosts::new("validator_node.json_rpc_allowed_hosts", [] as [&str; 0]),
+        );
+
+        let body_2_5_mib = format!("{{\"p\":\"{}\"}}", "a".repeat(5 * 512 * 1024));
+        let req_ok = Request::builder()
+            .method("POST")
+            .uri("/json_rpc")
+            .header(header::HOST, "localhost:18200")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body_2_5_mib))
+            .unwrap();
+        assert_eq!(router.clone().oneshot(req_ok).await.unwrap().status(), StatusCode::OK);
+
+        let body_too_large = format!("{{\"p\":\"{}\"}}", "a".repeat(MAX_REQUEST_BODY_BYTES));
+        let req_too_large = Request::builder()
+            .method("POST")
+            .uri("/json_rpc")
+            .header(header::HOST, "localhost:18200")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body_too_large))
+            .unwrap();
+        assert_eq!(
+            router.oneshot(req_too_large).await.unwrap().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 }

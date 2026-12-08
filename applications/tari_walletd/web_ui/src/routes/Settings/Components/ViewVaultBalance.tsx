@@ -32,7 +32,7 @@ import {
 } from "@tari-project/ootle-ts-bindings";
 import { confidentialViewVaultBalance } from "@utils/json_rpc";
 import { useState } from "react";
-import { formatDecryptedBalance, validateViewVaultForm } from "./decryptBalanceHelpers";
+import { formatVaultBalanceEntries, validateViewVaultForm } from "./decryptBalanceHelpers";
 
 import SearchedRange from "./SearchedRange";
 
@@ -46,12 +46,18 @@ function ViewVaultBalanceForm() {
   const [isLoading, setIsLoading] = useState(false);
 
   const onViewBalanceClicked = async () => {
+    if (isLoading) {
+      return;
+    }
+
     const validated = validateViewVaultForm(formState);
     if (!validated.ok) {
+      setVaultBalance(null);
       setError(validated.error);
       return;
     }
 
+    setVaultBalance(null);
     setError(null);
     setIsLoading(true);
     try {
@@ -73,17 +79,7 @@ function ViewVaultBalanceForm() {
 
   const searched = vaultBalance && <SearchedRange searched={vaultBalance.searched} />;
 
-  const balances =
-    vaultBalance &&
-    Object.keys(vaultBalance.balances).map((key) => {
-      return (
-        <Box key={key}>
-          <Typography>
-            {key}: {formatDecryptedBalance(vaultBalance.balances[key])}
-          </Typography>
-        </Box>
-      );
-    });
+  const balanceEntries = vaultBalance ? formatVaultBalanceEntries(vaultBalance.balances) : null;
 
   const onChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setError(null);
@@ -125,10 +121,22 @@ function ViewVaultBalanceForm() {
         </Alert>
       )}
       {searched}
-      {balances && (
+      {balanceEntries !== null && (
         <>
           <Typography variant="h3">Balances</Typography>
-          {balances}
+          {balanceEntries.length > 0 ? (
+            balanceEntries.map(({ commitment, displayValue }) => (
+              <Box key={commitment}>
+                <Typography>
+                  {commitment}: {displayValue}
+                </Typography>
+              </Box>
+            ))
+          ) : (
+            <Typography variant="body2" color="text.secondary">
+              No confidential balances found in this vault.
+            </Typography>
+          )}
         </>
       )}
     </>

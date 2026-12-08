@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   DECRYPT_FAILURE_TEXT,
   formatDecryptedBalance,
+  formatVaultBalanceEntries,
   parseNonNegativeBigInt,
   validateDecryptUtxoForm,
   validateViewVaultForm,
@@ -99,5 +100,20 @@ describe("validateViewVaultForm", () => {
     expect(validateViewVaultForm({ vaultId: "", keyId: "0" }).ok).toBe(false);
     expect(validateViewVaultForm({ vaultId: "vault_00", keyId: "0.5" }).ok).toBe(false);
     expect(validateViewVaultForm({ vaultId: "vault_00", keyId: "-1" }).ok).toBe(false);
+  });
+});
+describe("formatVaultBalanceEntries", () => {
+  it("returns an empty array for null, undefined, or empty balances", () => {
+    expect(formatVaultBalanceEntries(null)).toEqual([]);
+    expect(formatVaultBalanceEntries(undefined)).toEqual([]);
+    expect(formatVaultBalanceEntries({})).toEqual([]);
+  });
+
+  it("formats zero, bigint, and undecryptable vault commitments", () => {
+    expect(formatVaultBalanceEntries({ c1: 0, c2: 42n, c3: null })).toEqual([
+      { commitment: "c1", displayValue: "0" },
+      { commitment: "c2", displayValue: "42" },
+      { commitment: "c3", displayValue: DECRYPT_FAILURE_TEXT },
+    ]);
   });
 });

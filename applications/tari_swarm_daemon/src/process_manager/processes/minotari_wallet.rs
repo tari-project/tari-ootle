@@ -1,7 +1,11 @@
 //   Copyright 2024 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use std::path::{Path, PathBuf};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::anyhow;
 use log::{error, info};
@@ -20,6 +24,10 @@ use tari_template_lib_types::crypto::{PedersenCommitmentBytes, RistrettoPublicKe
 use tari_transaction_components::transaction_components::{MemoField, memo_field::TxType};
 
 use crate::process_manager::Instance;
+
+/// Maximum number of polls for a burn claim proof before giving up (~5 minutes at 2s intervals).
+const MAX_BURN_PROOF_POLL_ATTEMPTS: usize = 150;
+const BURN_PROOF_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct MinoTariWalletProcess {
     instance: Instance,
@@ -98,57 +106,69 @@ impl MinoTariWalletProcess {
     }
 
     async fn wait_for_claim_burn_proof_task_inner(
-        mut client: WalletGrpcClient<tonic::transport::Channel>,
+        client: WalletGrpcClient<tonic::transport::Channel>,
         path: PathBuf,
         commitment: PedersenCommitmentBytes,
         value: u64,
     ) -> anyhow::Result<()> {
-        let mut attempts = 0;
-        loop {
-            let resp = client
-                .get_burn_claim_proof(grpc::GetBurnClaimProofRequest {
-                    commitment: commitment.as_bytes().to_vec(),
-                })
-                .await?;
-            let resp = resp.into_inner();
-            let (Some(output_proof), Some(mined_in_epoch)) = (resp.burn_output_proof, resp.mined_in_epoch) else {
-                attempts += 1;
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                info!("Waiting for burn claim proof... attempt {}", attempts);
-                continue;
-            };
+        let (claim_proof, encrypted_data, output_proof, mined_in_epoch) = poll_for_burn_claim_proof(
+            MAX_BURN_PROOF_POLL_ATTEMPTS,
+            BURN_PROOF_POLL_INTERVAL,
+            client,
+            |mut client| {
+                let commitment_bytes = commitment.as_bytes().to_vec();
+                async move {
+                    let resp = match client
+                        .get_burn_claim_proof(grpc::GetBurnClaimProofRequest {
+                            commitment: commitment_bytes,
+                        })
+                        .await
+                    {
+                        Ok(resp) => resp.into_inner(),
+                        Err(err) => return (client, Err(err.into())),
+                    };
+                    let (Some(output_proof), Some(mined_in_epoch)) = (resp.burn_output_proof, resp.mined_in_epoch)
+                    else {
+                        return (client, Ok(None));
+                    };
+                    (
+                        client,
+                        Ok(Some((resp.claim_proof, resp.encrypted_data, output_proof, mined_in_epoch))),
+                    )
+                }
+            },
+        )
+        .await?;
 
-            info!("Received burn claim proof from wallet.");
+        info!("Received burn claim proof from wallet.");
 
-            let claim_proof = resp.claim_proof.ok_or_else(|| anyhow!("No claim proof in response"))?;
-            let ownership_proof = claim_proof
-                .ownership_proof
-                .ok_or_else(|| anyhow!("No ownership proof in response"))?;
-            let ownership_proof = CompressedRistrettoSchnorr::new(
-                CompressedPublicKey::from_canonical_bytes(&ownership_proof.public_nonce)
-                    .map_err(|e| anyhow!("sig public_nonce parse error {e}"))?,
-                RistrettoSecretKey::from_canonical_bytes(&ownership_proof.signature)
-                    .map_err(|e| anyhow!("sig parse error {e}"))?,
-            );
-            let reciprocal_claim_public_key = CompressedPublicKey::from_canonical_bytes(&claim_proof.claim_public_key)
-                .map_err(|e| anyhow!("reciprocal_claim_public_key parse error {e}"))?;
+        let claim_proof = claim_proof.ok_or_else(|| anyhow!("No claim proof in response"))?;
+        let ownership_proof = claim_proof
+            .ownership_proof
+            .ok_or_else(|| anyhow!("No ownership proof in response"))?;
+        let ownership_proof = CompressedRistrettoSchnorr::new(
+            CompressedPublicKey::from_canonical_bytes(&ownership_proof.public_nonce)
+                .map_err(|e| anyhow!("sig public_nonce parse error {e}"))?,
+            RistrettoSecretKey::from_canonical_bytes(&ownership_proof.signature)
+                .map_err(|e| anyhow!("sig parse error {e}"))?,
+        );
+        let reciprocal_claim_public_key = CompressedPublicKey::from_canonical_bytes(&claim_proof.claim_public_key)
+            .map_err(|e| anyhow!("reciprocal_claim_public_key parse error {e}"))?;
 
-            let proof = CompleteClaimBurnProof {
-                claim_proof: BurnClaimProof {
-                    burn_public_key: reciprocal_claim_public_key,
-                    ownership_proof,
-                    output_proof: L1BurnOutputProof::try_from(output_proof)
-                        .map(burn_output_proof_from_l1)
-                        .map_err(|e| anyhow!("burn output proof parse error: {e}"))?,
-                    value,
-                },
-                encrypted_data: resp.encrypted_data,
-                mined_in_epoch,
-            };
+        let proof = CompleteClaimBurnProof {
+            claim_proof: BurnClaimProof {
+                burn_public_key: reciprocal_claim_public_key,
+                ownership_proof,
+                output_proof: L1BurnOutputProof::try_from(output_proof)
+                    .map(burn_output_proof_from_l1)
+                    .map_err(|e| anyhow!("burn output proof parse error: {e}"))?,
+                value,
+            },
+            encrypted_data,
+            mined_in_epoch,
+        };
 
-            write_claim_burn_proof_file(&path, &proof).await?;
-            break;
-        }
+        write_claim_burn_proof_file(&path, &proof).await?;
 
         Ok(())
     }
@@ -188,6 +208,35 @@ pub struct BurnClaimProofResponse {
     pub tx_id: u64,
     pub claim_public_key: RistrettoPublicKeyBytes,
     pub commitment: PedersenCommitmentBytes,
+}
+
+async fn poll_for_burn_claim_proof<S, T, F, Fut>(
+    max_attempts: usize,
+    retry_interval: Duration,
+    mut state: S,
+    mut fetch: F,
+) -> anyhow::Result<T>
+where
+    F: FnMut(S) -> Fut,
+    Fut: Future<Output = (S, anyhow::Result<Option<T>>)>,
+{
+    for attempt in 1..=max_attempts {
+        let (next_state, result) = fetch(state).await;
+        state = next_state;
+        if let Some(proof) = result? {
+            return Ok(proof);
+        }
+        if attempt == max_attempts {
+            return Err(anyhow!(
+                "Timed out waiting for burn claim proof after {max_attempts} attempts"
+            ));
+        }
+        info!("Waiting for burn claim proof... attempt {attempt}/{max_attempts}");
+        tokio::time::sleep(retry_interval).await;
+    }
+    Err(anyhow!(
+        "Timed out waiting for burn claim proof after {max_attempts} attempts"
+    ))
 }
 
 async fn write_claim_burn_proof_file(path: &Path, proof: &CompleteClaimBurnProof) -> anyhow::Result<()> {
@@ -263,5 +312,63 @@ mod tests {
         let decoded: CompleteClaimBurnProof = serde_json::from_slice(&tokio::fs::read(&nested).await.unwrap()).unwrap();
         assert_eq!(decoded.claim_proof.value, 1000);
         assert_eq!(decoded.mined_in_epoch, 7);
+    }
+
+    #[tokio::test]
+    async fn poll_for_burn_claim_proof_times_out_after_max_attempts() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let err = poll_for_burn_claim_proof(3, Duration::ZERO, calls.clone(), |calls| async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (calls, Ok(None::<u32>))
+        })
+        .await
+        .unwrap_err();
+
+        assert!(err.to_string().contains("Timed out waiting for burn claim proof after 3 attempts"));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn poll_for_burn_claim_proof_succeeds_before_limit() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let value = poll_for_burn_claim_proof(3, Duration::ZERO, calls.clone(), |calls| async move {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let res = if n < 3 { Ok(None) } else { Ok(Some(42u32)) };
+            (calls, res)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(value, 42);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn poll_for_burn_claim_proof_propagates_errors_immediately() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let err = poll_for_burn_claim_proof(5, Duration::ZERO, calls.clone(), |calls| async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (calls, Err(anyhow!("rpc down")) as anyhow::Result<Option<u32>>)
+        })
+        .await
+        .unwrap_err();
+
+        assert!(err.to_string().contains("rpc down"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

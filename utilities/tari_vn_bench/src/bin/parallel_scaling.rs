@@ -147,6 +147,7 @@ fn run_workload(
         "threads", "wall s", "tx/s", "speedup", "efficiency", "loadavg before"
     );
 
+    let base_threads = thread_counts[0];
     let mut base_tx_per_sec = 0.0;
     for (i, &k) in thread_counts.iter().enumerate() {
         let load_before = loadavg();
@@ -159,15 +160,10 @@ fn run_workload(
         if i == 0 {
             base_tx_per_sec = tx_per_sec;
         }
-        let speedup = tx_per_sec / base_tx_per_sec;
+        let (speedup, efficiency_pct) = scaling_metrics(tx_per_sec, base_tx_per_sec, k, base_threads);
         println!(
             "{:>7} {:>10.3} {:>10.1} {:>8.2}x {:>10.1}% {:>16}",
-            k,
-            best_secs,
-            tx_per_sec,
-            speedup,
-            100.0 * speedup / k as f64,
-            load_before
+            k, best_secs, tx_per_sec, speedup, efficiency_pct, load_before
         );
     }
     Ok(())
@@ -214,6 +210,7 @@ fn run_instantiate_scaling(test: &TemplateTest, thread_counts: &[usize]) -> anyh
         "threads", "wall s", "inst/s", "speedup", "efficiency", "loadavg before"
     );
 
+    let base_threads = thread_counts[0];
     let mut base_per_sec = 0.0;
     for (i, &k) in thread_counts.iter().enumerate() {
         let load_before = loadavg();
@@ -245,15 +242,10 @@ fn run_instantiate_scaling(test: &TemplateTest, thread_counts: &[usize]) -> anyh
         if i == 0 {
             base_per_sec = per_sec;
         }
-        let speedup = per_sec / base_per_sec;
+        let (speedup, efficiency_pct) = scaling_metrics(per_sec, base_per_sec, k, base_threads);
         println!(
             "{:>7} {:>10.3} {:>12.1} {:>8.2}x {:>10.1}% {:>16}",
-            k,
-            best_secs,
-            per_sec,
-            speedup,
-            100.0 * speedup / k as f64,
-            load_before
+            k, best_secs, per_sec, speedup, efficiency_pct, load_before
         );
     }
     Ok(())
@@ -299,4 +291,25 @@ fn execute_one(
         anyhow::bail!("benchmark transaction was rejected: {reason}");
     }
     Ok(())
+}
+/// Speedup and parallel efficiency (%) relative to the baseline thread count `base_threads`.
+fn scaling_metrics(throughput: f64, base_throughput: f64, threads: usize, base_threads: usize) -> (f64, f64) {
+    let speedup = throughput / base_throughput;
+    let efficiency_pct = 100.0 * speedup * (base_threads as f64) / (threads as f64);
+    (speedup, efficiency_pct)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaling_metrics_normalizes_efficiency_against_baseline_thread_count() {
+        assert_eq!(scaling_metrics(400.0, 100.0, 4, 1), (4.0, 100.0));
+        assert_eq!(scaling_metrics(200.0, 100.0, 4, 1), (2.0, 50.0));
+
+        assert_eq!(scaling_metrics(400.0, 400.0, 4, 4), (1.0, 100.0));
+        assert_eq!(scaling_metrics(800.0, 400.0, 8, 4), (2.0, 100.0));
+        assert_eq!(scaling_metrics(600.0, 400.0, 8, 4), (1.5, 75.0));
+    }
 }

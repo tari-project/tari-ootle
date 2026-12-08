@@ -14,6 +14,9 @@ use crate::{
     process_manager::InstanceId,
 };
 
+/// First non-privileged TCP port that may be allocated to a swarm instance.
+const MIN_ALLOCATABLE_PORT: u16 = 1024;
+
 pub struct PortAllocator {
     instances: Arc<Mutex<HashMap<InstanceId, HashMap<&'static str, u16>>>>,
     start_port_overrides: HashMap<InstanceType, Arc<AtomicU16>>,
@@ -103,20 +106,32 @@ impl AllocatedPorts {
     }
 
     pub async fn get_or_next_port(&mut self, name: &'static str) -> u16 {
+        self.get_or_next_port_with(name, check_local_port).await
+    }
+
+    async fn get_or_next_port_with<F, Fut>(&mut self, name: &'static str, mut is_free: F) -> u16
+    where
+        F: FnMut(u16) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
         if let Some(port) = self.ports.get(name) {
             return *port;
         }
-        loop {
+        for _ in 0..=usize::from(u16::MAX) {
             let port = self.next_port();
-            if port == 0 || self.is_port_in_use_by_swarm(port) {
+            if port < MIN_ALLOCATABLE_PORT || self.is_port_in_use_by_swarm(port) {
                 continue;
             }
-            if check_local_port(port).await {
+            if is_free(port).await {
                 log::debug!("Port {port} is free for {name}");
                 self.ports.insert(name, port);
                 return port;
             }
         }
+        panic!(
+            "No free local TCP port available in {MIN_ALLOCATABLE_PORT}..={} for '{name}'",
+            u16::MAX
+        );
     }
 }
 
@@ -162,5 +177,26 @@ mod tests {
         let mut ports = allocator.create(InstanceType::MinoTariNode);
         let port = ports.get_or_next_port("p2p").await;
         assert_ne!(port, 0);
+        assert!(port >= MIN_ALLOCATABLE_PORT);
+    }
+
+    #[tokio::test]
+    async fn port_allocator_skips_privileged_ports_on_wraparound() {
+        let mut allocator = PortAllocator::new(u16::MAX, &[]);
+        let mut existing = allocator.create(InstanceType::MinoTariNode);
+        existing.set_port("reserved", u16::MAX);
+        allocator.register(1, existing);
+
+        let mut ports = allocator.create(InstanceType::TariValidatorNode);
+        let port = ports.get_or_next_port("p2p").await;
+        assert!(port >= MIN_ALLOCATABLE_PORT, "allocated privileged port {port}");
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "No free local TCP port available")]
+    async fn port_allocator_panics_instead_of_hanging_when_no_ports_are_available() {
+        let mut allocator = PortAllocator::new(MIN_ALLOCATABLE_PORT, &[]);
+        let mut ports = allocator.create(InstanceType::MinoTariNode);
+        let _port = ports.get_or_next_port_with("p2p", |_| async { false }).await;
     }
 }

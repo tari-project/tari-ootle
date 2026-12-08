@@ -26,6 +26,7 @@ import type { FeeReceipt as FeeReceiptType } from "@tari-project/ootle-ts-bindin
 import { DataTableCell } from "../../../Components/StyledComponents";
 import { CURRENCY } from "../../../utils/constants";
 import { formatCurrency } from "../../../utils/helpers";
+import { computeIndexerFeeReceiptFigures } from "./feeReceiptHelpers";
 
 const FEE_SOURCE_LABELS: Record<string, string> = {
   Initial: "Initial",
@@ -38,10 +39,6 @@ const FEE_SOURCE_LABELS: Record<string, string> = {
   TemplatePublish: "Template publish",
 };
 
-function unsignedSaturatingSub(a: bigint): bigint {
-  return a < BigInt(0) ? BigInt(0) : a;
-}
-
 export default function FeeReceipt({ data }: { data: FeeReceiptType }) {
   if (!data) {
     return (
@@ -53,25 +50,20 @@ export default function FeeReceipt({ data }: { data: FeeReceiptType }) {
     );
   }
 
-  const totalFeesCharged = Object.entries(data.cost_breakdown?.breakdown || {}).reduce(
-    (sum, [_, value]) => BigInt(sum) + BigInt(value),
-    BigInt(0),
-  );
-  const totalRefunded = unsignedSaturatingSub(
-    BigInt(data.total_fee_payment) - totalFeesCharged - BigInt(data.total_fee_overcharge),
-  );
-
-  // The burn is a share of what was paid, so the rate shown is burn / paid to one decimal place
-  const exhaustBurn = BigInt(data.exhaust_burn ?? 0);
-  const totalFeesPaid = BigInt(data.total_fees_paid);
-  const burnPercent =
-    exhaustBurn > BigInt(0) && totalFeesPaid > BigInt(0)
-      ? Number((exhaustBurn * BigInt(1000)) / totalFeesPaid) / 10
-      : null;
+  const {
+    totalFeePayment,
+    totalFeesPaid,
+    totalFeesCharged,
+    totalRefunded,
+    overcharge,
+    exhaustBurn,
+    burnPercent,
+    breakdownEntries,
+  } = computeIndexerFeeReceiptFigures(data);
 
   const feeItems: { label: string; value: string; help?: string }[] = [
-    { label: "Total Fee Payment", value: formatCurrency(data.total_fee_payment, CURRENCY.DECIMALS, CURRENCY.SYMBOL) },
-    { label: "Total Fees Paid", value: formatCurrency(data.total_fees_paid, CURRENCY.DECIMALS, CURRENCY.SYMBOL) },
+    { label: "Total Fee Payment", value: formatCurrency(totalFeePayment, CURRENCY.DECIMALS, CURRENCY.SYMBOL) },
+    { label: "Total Fees Paid", value: formatCurrency(totalFeesPaid, CURRENCY.DECIMALS, CURRENCY.SYMBOL) },
     { label: "Total Fees Charged", value: formatCurrency(totalFeesCharged, CURRENCY.DECIMALS, CURRENCY.SYMBOL) },
     {
       label: "Exhaust Burn",
@@ -88,7 +80,7 @@ export default function FeeReceipt({ data }: { data: FeeReceiptType }) {
     },
     {
       label: "Fees Overcharge",
-      value: formatCurrency(data.total_fee_overcharge, CURRENCY.DECIMALS, CURRENCY.SYMBOL),
+      value: formatCurrency(overcharge, CURRENCY.DECIMALS, CURRENCY.SYMBOL),
       help:
         "An overcharge occurs when paying more fees than required using stealth transfers. To preserve privacy, " +
         "there is no vault to refund excess fees, therefore the fees are given to validators in their entirety.",
@@ -114,14 +106,14 @@ export default function FeeReceipt({ data }: { data: FeeReceiptType }) {
               <DataTableCell>{item.value}</DataTableCell>
             </TableRow>
           ))}
-          {data.cost_breakdown?.breakdown && (
+          {breakdownEntries.length > 0 && (
             <TableRow>
               <DataTableCell>
                 <Typography variant="body2">Cost Breakdown</Typography>
               </DataTableCell>
               <DataTableCell>
                 <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1 }}>
-                  {Object.entries(data.cost_breakdown.breakdown).map(([key, value]) => (
+                  {breakdownEntries.map(([key, value]) => (
                     <Chip
                       key={key}
                       label={`${FEE_SOURCE_LABELS[key] ?? key}: ${value}`}

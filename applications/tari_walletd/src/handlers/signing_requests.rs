@@ -34,7 +34,13 @@ use tari_ootle_wallet_sdk::{
         SigningRequestModel,
         SigningRequester,
     },
-    storage::{ReadableWalletStore, WalletStoreReader, WalletStoreWriter, WriteableWalletStore},
+    storage::{
+        ReadableWalletStore,
+        WalletStorageError,
+        WalletStoreReader,
+        WalletStoreWriter,
+        WriteableWalletStore,
+    },
 };
 use tari_ootle_walletd_client::{
     permissions::{Permission, TxRequestAction},
@@ -56,7 +62,7 @@ use crate::handlers::{
     component_rules_changes::component_rules_changes,
     component_upgrades::component_upgrades,
     helpers,
-    helpers::{OrJrpcNotFound, invalid_params, invalid_request, validate_transaction_for_approval},
+    helpers::{OrJrpcNotFound, invalid_params, invalid_request, not_found, validate_transaction_for_approval},
     transaction::validate_epoch_bounds,
 };
 
@@ -283,7 +289,8 @@ pub async fn handle_approve(
 
     let model = sdk
         .store()
-        .with_write_tx(|tx| tx.signing_request_mark_signed(req.request_id, &signature))?;
+        .with_write_tx(|tx| tx.signing_request_mark_signed(req.request_id, &signature))
+        .map_err(map_decision_storage_error)?;
 
     info!(
         target: LOG_TARGET,
@@ -307,11 +314,11 @@ pub async fn handle_reject(
 ) -> Result<SigningRequestDecisionResponse, anyhow::Error> {
     context.authorize_user_only(token, &[Permission::SigningRequests(TxRequestAction::Approve)])?;
 
-    get_pending(context, req.request_id)?;
     let model = context
         .wallet_sdk()
         .store()
-        .with_write_tx(|tx| tx.signing_request_reject(req.request_id))?;
+        .with_write_tx(|tx| tx.signing_request_reject(req.request_id))
+        .map_err(map_decision_storage_error)?;
 
     info!(target: LOG_TARGET, "Signing request {} rejected", req.request_id);
 
@@ -320,6 +327,14 @@ pub async fn handle_reject(
         status: model.effective_status_now(),
         signature: None,
     })
+}
+
+fn map_decision_storage_error(err: WalletStorageError) -> anyhow::Error {
+    match err {
+        WalletStorageError::NotFound { .. } => not_found(err),
+        WalletStorageError::UnexpectedState { .. } => invalid_request(err),
+        other => other.into(),
+    }
 }
 
 /// Loads a request that is still awaiting a decision, or explains why it is
@@ -726,5 +741,61 @@ mod tests {
                 JsonRpcErrorReason::ApplicationError(code) if code == ApplicationErrorCode::NotFound as i32
             ));
         }
+    }
+
+    #[test]
+    fn decision_storage_errors_map_to_expected_jrpc_error_codes() {
+        let not_found_err = map_decision_storage_error(WalletStorageError::NotFound {
+            operation: "signing_request_mark_signed",
+            entity: "signing_requests".to_string(),
+            key: "1".to_string(),
+        });
+        let jrpc = not_found_err.downcast_ref::<JsonRpcError>().expect("JsonRpcError");
+        assert!(matches!(
+            jrpc.error_reason(),
+            JsonRpcErrorReason::ApplicationError(code) if code == ApplicationErrorCode::NotFound as i32
+        ));
+
+        let state_err = map_decision_storage_error(WalletStorageError::UnexpectedState {
+            operation: "signing_request_mark_signed",
+            entity: "signing_request",
+            key: "1".to_string(),
+            expected: "unexpired Pending".to_string(),
+            actual: "Signed".to_string(),
+        });
+        let jrpc = state_err.downcast_ref::<JsonRpcError>().expect("JsonRpcError");
+        assert!(matches!(
+            jrpc.error_reason(),
+            JsonRpcErrorReason::ApplicationError(code) if code == ApplicationErrorCode::InvalidRequest as i32
+        ));
+
+        let op_err = map_decision_storage_error(WalletStorageError::OperationError {
+            operation: "signing_request_mark_signed",
+            details: "io".to_string(),
+        });
+        assert!(op_err.downcast_ref::<JsonRpcError>().is_none());
+    }
+
+    #[tokio::test]
+    async fn rejecting_already_decided_request_returns_invalid_request_jrpc_error() {
+        let test = setup().await;
+        let request_id = insert_request(&test);
+
+        handle_approve(&test.context, Some(&test.session), SigningRequestDecisionRequest {
+            request_id,
+        })
+        .await
+        .unwrap();
+
+        let err = handle_reject(&test.context, Some(&test.session), SigningRequestDecisionRequest {
+            request_id,
+        })
+        .await
+        .unwrap_err();
+        let jrpc = err.downcast_ref::<JsonRpcError>().expect("JsonRpcError");
+        assert!(matches!(
+            jrpc.error_reason(),
+            JsonRpcErrorReason::ApplicationError(code) if code == ApplicationErrorCode::InvalidRequest as i32
+        ));
     }
 }

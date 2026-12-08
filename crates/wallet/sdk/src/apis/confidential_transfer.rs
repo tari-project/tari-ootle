@@ -590,7 +590,7 @@ impl ConfidentialTransferParams {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub enum UtxoInputSelection {
     ConfidentialOnly,

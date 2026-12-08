@@ -37,7 +37,7 @@ import {
   Typography,
 } from "@mui/material";
 import Grid from "@mui/material/Grid";
-import { Event, TransactionId } from "@tari-project/ootle-ts-bindings";
+import { convertCborValue, Event, TransactionId } from "@tari-project/ootle-ts-bindings";
 import saveAs from "file-saver";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
@@ -137,15 +137,15 @@ function EventsLayout() {
   }
 
   const handlePayloadDownload = (txId: TransactionId, event: Event) => {
-    const data = event.payload;
-    const json = JSON.stringify(data, null, 2);
+    const decoded = decodeEventPayload(event.payload, convertCborValue);
+    const json = serializeEventPayload(decoded);
     const blob = new Blob([json], { type: "application/json" });
     const filename = `event-${txId}-${event.topic}.json`;
     saveAs(blob, filename);
   };
 
   const handlePayloadView = (event: Event) => {
-    setSelectedPayload(event.payload);
+    setSelectedPayload((decodeEventPayload(event.payload, convertCborValue) ?? {}) as object);
     setJsonDialogOpen(true);
   };
 
@@ -285,7 +285,7 @@ function EventsLayout() {
             >
               <KeyboardArrowLeftIcon />
             </IconButton>
-            <Typography sx={{}}>{page}</Typography>
+            <Typography sx={{}}>{formatEventPageNumber(page)}</Typography>
             <IconButton
               aria-label="next page"
               disabled={loading || nextCursor === null}

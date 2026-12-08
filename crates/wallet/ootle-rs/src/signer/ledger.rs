@@ -274,6 +274,12 @@ fn verified_seal(
             "the Ledger device returned a seal signature that does not verify for this transaction",
         ));
     }
+    if !unsealed.verify_all_signatures(SchemaVersion::CURRENT, signature.public_key()) {
+        return Err(SignerError::other(format!(
+            "the Ledger device sealed with public key {}, which does not match the transaction's authorizations",
+            signature.public_key()
+        )));
+    }
     Ok(signature)
 }
 
@@ -282,6 +288,12 @@ fn verified_authorization(
     context: AuthorizationContext<'_>,
     unsigned: &UnsignedTransactionV1,
 ) -> signer::Result<TransactionAuthorization> {
+    if !context.authorizers().contains(signature.public_key()) {
+        return Err(SignerError::other(format!(
+            "the Ledger device signed with public key {}, which is not in this transaction's authorizer set",
+            signature.public_key()
+        )));
+    }
     if !signature.verify_message(TransactionSignature::create_message(context, unsigned)) {
         return Err(SignerError::other(
             "the Ledger device returned an authorization signature that does not verify for this transaction",
@@ -351,7 +363,7 @@ mod tests {
         keys::{PublicKey, SecretKey},
         ristretto::RistrettoSecretKey,
     };
-    use tari_ootle_transaction::{Epoch, Transaction as TransactionBuilderEntry, UnsealedTransactionV1};
+    use tari_ootle_transaction::{AuthorizerSet, Epoch, Transaction as TransactionBuilderEntry, UnsealedTransactionV1};
 
     use super::*;
 
@@ -437,5 +449,72 @@ mod tests {
         .unwrap();
         assert!(verified_account_key(&pk_a, &pk_a).is_ok());
         assert!(verified_account_key(&pk_b, &pk_a).is_err());
+    }
+
+    #[test]
+    fn verified_authorization_rejects_key_not_in_authorizer_set() {
+        let mut rng = rand::rng();
+        let sk_allowed = RistrettoSecretKey::random(&mut rng);
+        let pk_allowed = RistrettoPublicKeyBytes::from_bytes(
+            RistrettoPublicKey::from_secret_key(&sk_allowed).as_bytes(),
+        )
+        .unwrap();
+        let sk_wrong = RistrettoSecretKey::random(&mut rng);
+        let seal_pk = RistrettoPublicKeyBytes::from_bytes(
+            RistrettoPublicKey::from_secret_key(&RistrettoSecretKey::random(&mut rng)).as_bytes(),
+        )
+        .unwrap();
+
+        let authorizers = AuthorizerSet::from(vec![pk_allowed]);
+        let context = AuthorizationContext::new(&seal_pk, &authorizers);
+        let unsigned = TransactionBuilderEntry::builder(Network::LocalNet, Epoch(1))
+            .build_unsigned()
+            .into_body();
+
+        let valid_sig = TransactionSignature::sign(&sk_allowed, context, &unsigned);
+        assert!(verified_authorization(valid_sig, context, &unsigned).is_ok());
+
+        let wrong_sig = TransactionSignature::sign(&sk_wrong, context, &unsigned);
+        assert!(verified_authorization(wrong_sig, context, &unsigned).is_err());
+    }
+
+    #[test]
+    fn verified_seal_rejects_key_mismatched_with_authorizations() {
+        let mut rng = rand::rng();
+        let sk_seal = RistrettoSecretKey::random(&mut rng);
+        let pk_seal = RistrettoPublicKeyBytes::from_bytes(
+            RistrettoPublicKey::from_secret_key(&sk_seal).as_bytes(),
+        )
+        .unwrap();
+        let sk_wrong_seal = RistrettoSecretKey::random(&mut rng);
+        let sk_auth = RistrettoSecretKey::random(&mut rng);
+        let pk_auth = RistrettoPublicKeyBytes::from_bytes(
+            RistrettoPublicKey::from_secret_key(&sk_auth).as_bytes(),
+        )
+        .unwrap();
+
+        let authorizers = AuthorizerSet::from(vec![pk_auth]);
+        let unsigned = TransactionBuilderEntry::builder(Network::LocalNet, Epoch(1))
+            .build_unsigned()
+            .into_body();
+        let auth_sig = TransactionSignature::sign(
+            &sk_auth,
+            AuthorizationContext::new(&pk_seal, &authorizers),
+            &unsigned,
+        );
+        let unsealed = UnsealedTransactionV1::new(unsigned, vec![auth_sig]);
+
+        let valid_seal = TransactionSealSignature::sign(&sk_seal, &unsealed);
+        assert!(verified_seal(valid_seal, &unsealed).is_ok());
+
+        let wrong_seal = TransactionSealSignature::sign(&sk_wrong_seal, &unsealed);
+        assert!(verified_seal(wrong_seal, &unsealed).is_err());
+
+        let unsigned_no_auth = TransactionBuilderEntry::builder(Network::LocalNet, Epoch(1))
+            .build_unsigned()
+            .into_body();
+        let unsealed_no_auth = UnsealedTransactionV1::new(unsigned_no_auth, vec![]);
+        let seal_no_auth = TransactionSealSignature::sign(&sk_wrong_seal, &unsealed_no_auth);
+        assert!(verified_seal(seal_no_auth, &unsealed_no_auth).is_ok());
     }
 }

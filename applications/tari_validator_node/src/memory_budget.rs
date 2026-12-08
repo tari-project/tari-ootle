@@ -108,7 +108,7 @@ impl MemoryBudget {
             },
         ];
 
-        let capped_bytes = lines.iter().map(|l| l.bytes).sum::<u64>();
+        let capped_bytes = lines.iter().fold(0u64, |acc, l| acc.saturating_add(l.bytes));
         let required_bytes = (capped_bytes as f64 * HEADROOM_FACTOR) as u64;
 
         Self {
@@ -166,14 +166,18 @@ pub fn check_against_available_memory(budget: &MemoryBudget) {
 /// `None` anywhere `/proc` is absent, which the node is built for but not deployed on. That is not
 /// an error: the budget is arithmetic over the configuration and stands on its own, and only the
 /// comparison against this machine is lost.
-fn available_memory_bytes() -> Option<u64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+fn parse_meminfo_available_bytes(meminfo: &str) -> Option<u64> {
     meminfo
         .lines()
         .find(|line| line.starts_with("MemAvailable:"))
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|kib| kib.parse::<u64>().ok())
-        .map(|kib| kib * 1024)
+        .map(|kib| kib.saturating_mul(1024))
+}
+
+fn available_memory_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_meminfo_available_bytes(&meminfo)
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -264,5 +268,28 @@ mod tests {
         let config = ValidatorNodeConfig::default();
         let budget = MemoryBudget::from_config(&config, &config.state_store_options(), &TemplateConfig::default());
         assert!(budget.required_bytes > budget.capped_bytes);
+    }
+
+    #[test]
+    fn extreme_configured_caps_saturate_without_overflow() {
+        let mut config = ValidatorNodeConfig::default();
+        config.max_consensus_gossip_queue_bytes = usize::MAX;
+        config.max_transaction_gossip_queue_bytes = usize::MAX;
+
+        let budget = MemoryBudget::from_config(&config, &config.state_store_options(), &TemplateConfig::default());
+        assert_eq!(budget.capped_bytes, u64::MAX);
+        assert_eq!(budget.required_bytes, u64::MAX);
+    }
+
+    #[test]
+    fn parse_meminfo_available_bytes_saturates_on_overflow() {
+        assert_eq!(
+            parse_meminfo_available_bytes("MemTotal: 2048 kB\nMemAvailable: 1024 kB\n"),
+            Some(1024 * 1024)
+        );
+        assert_eq!(
+            parse_meminfo_available_bytes(&format!("MemAvailable: {} kB\n", u64::MAX)),
+            Some(u64::MAX)
+        );
     }
 }

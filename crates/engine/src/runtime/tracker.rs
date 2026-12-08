@@ -545,7 +545,14 @@ impl<TStore: StateReader> StateTracker<TStore> {
             let result = f(state);
             (result, state.authorization_meter().close())
         });
-        self.charge_native_execution(used)?;
+        if used > budget {
+            if budget > 0 {
+                self.charge_native_execution(budget)?;
+            }
+            self.charge_native_execution(used - budget)?;
+        } else {
+            self.charge_native_execution(used)?;
+        }
         result
     }
 
@@ -1015,5 +1022,118 @@ mod tests {
             reason,
             RejectReason::InsufficientFeesPaid("Committing requires 350 but 100 paid".to_string())
         );
+    }
+
+    #[test]
+    fn write_with_authorization_charges_budget_before_failing_on_fee_exhaustion() {
+        use tari_engine_types::{
+            fees::FeeTable,
+            limits::NativeExecutionPoints,
+            resource_container::ResourceContainer,
+        };
+        use tari_template_lib::types::{
+            Amount,
+            access_rules::{AccessRule, RequireRule, RestrictedAccessRule, RuleRequirement},
+            constants::STEALTH_TARI_RESOURCE_ADDRESS,
+        };
+
+        let mut fee_table = FeeTable::zero_rated();
+        fee_table.per_wasm_point_cost = 1;
+        fee_table.wasm_points_cost_divisor = 1_000;
+
+        let tracker = StateTracker::new(
+            MemoryStateStore::new(),
+            [(VirtualSubstateId::CurrentEpoch, VirtualSubstate::CurrentEpoch(0))]
+                .into_iter()
+                .collect(),
+            CallScope::new(),
+            HashSet::new(),
+            Hash32::zero(),
+            Hash32::zero(),
+            TransactionWeight::new(0),
+            DeclaredInputLoad::default(),
+            WasmMeteringRate::from_fee_table(&fee_table),
+            ExhaustBurnRate::new(0),
+            FeeScale::default(),
+            Network::LocalNet,
+            false,
+        );
+
+        tracker.write_with(|state| {
+            state
+                .pay_fee(
+                    ResourceContainer::stealth(STEALTH_TARI_RESOURCE_ADDRESS, Amount::from(10u64)),
+                    None,
+                )
+                .unwrap();
+        });
+        tracker.fee_checkpoint().unwrap();
+
+        let budget = tracker.native_execution_headroom();
+        assert!(budget > 0);
+        let req_count = usize::try_from(budget / NativeExecutionPoints::PER_ACCESS_RULE_NODE + 10).unwrap();
+        let rule = AccessRule::Restricted(RestrictedAccessRule::Require(RequireRule::AnyOf(vec![
+            RuleRequirement::Resource(STEALTH_TARI_RESOURCE_ADDRESS);
+            req_count
+        ])));
+
+        let err = tracker
+            .write_with_authorization(|state| state.authorization().check_access_rule(&rule))
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::InsufficientFeesForNativeExecution { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(tracker.accumulated_native_points(), budget);
+        assert_eq!(tracker.native_execution_headroom(), 0);
+    }
+
+    #[test]
+    fn write_with_authorization_charges_budget_before_failing_on_max_native_cap() {
+        use tari_template_lib::types::{
+            access_rules::{AccessRule, RequireRule, RestrictedAccessRule, RuleRequirement},
+            constants::STEALTH_TARI_RESOURCE_ADDRESS,
+        };
+
+        let tracker = StateTracker::new(
+            MemoryStateStore::new(),
+            [(VirtualSubstateId::CurrentEpoch, VirtualSubstate::CurrentEpoch(0))]
+                .into_iter()
+                .collect(),
+            CallScope::new(),
+            HashSet::new(),
+            Hash32::zero(),
+            Hash32::zero(),
+            TransactionWeight::new(0),
+            DeclaredInputLoad::default(),
+            WasmMeteringRate::unmetered(),
+            ExhaustBurnRate::new(0),
+            FeeScale::default(),
+            Network::LocalNet,
+            true,
+        );
+
+        tracker
+            .charge_native_execution(limits::MAX_NATIVE_POINTS_PER_TRANSACTION - 1_000)
+            .unwrap();
+        assert_eq!(tracker.native_execution_headroom(), 1_000);
+
+        let rule = AccessRule::Restricted(RestrictedAccessRule::Require(RequireRule::AnyOf(vec![
+            RuleRequirement::Resource(STEALTH_TARI_RESOURCE_ADDRESS);
+            10
+        ])));
+
+        let err = tracker
+            .write_with_authorization(|state| state.authorization().check_access_rule(&rule))
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::MaxNativeExecutionPointsExceeded { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            tracker.accumulated_native_points(),
+            limits::MAX_NATIVE_POINTS_PER_TRANSACTION
+        );
+        assert_eq!(tracker.native_execution_headroom(), 0);
     }
 }

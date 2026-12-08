@@ -1002,8 +1002,9 @@ fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<Option<u64>> {
 /// behind any provider returning raw [`PublishedTemplate`] bytes.
 ///
 /// On `get_template(addr)`:
-/// 1. If the cache file `{addr}_{ENGINE_FINGERPRINT}.bin` exists, deserialize and return — no compile, no
-///    inner-provider call.
+/// 1. When `verify_exists_in_inner` is enabled (the default), verify `inner.has_template(addr)` first so
+///    artifacts left behind by an offline state rollback are not served. If the cache file
+///    `{addr}_{ENGINE_FINGERPRINT}.bin` exists, deserialize and return without recompiling.
 /// 2. Otherwise delegate to `inner` for the raw `PublishedTemplate`, compile via [`WasmModule::load`], offer the
 ///    compiled module to the cache, return. The artifact is written by the cache's writer thread, so the caller pays
 ///    the compile but not the flush.
@@ -1016,11 +1017,16 @@ fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<Option<u64>> {
 pub struct DiskCachedWasmTemplateProvider<TStore> {
     inner: TStore,
     cache: WasmModuleCache,
+    verify_exists_in_inner: bool,
 }
 
 impl<TStore> DiskCachedWasmTemplateProvider<TStore> {
     pub fn new(inner: TStore, cache: WasmModuleCache) -> Self {
-        Self { inner, cache }
+        Self {
+            inner,
+            cache,
+            verify_exists_in_inner: true,
+        }
     }
 
     /// Opens a cache at `path`, bounded to `cap_bytes`, for this provider's exclusive use. A process whose cache
@@ -1030,21 +1036,26 @@ impl<TStore> DiskCachedWasmTemplateProvider<TStore> {
         let wasm_cache = WasmModuleCache::open(path, cap_bytes)?;
         Ok(Self::new(inner, wasm_cache))
     }
+
+    /// Skips the `inner.has_template` check before answering from disk. Appropriate for callers whose
+    /// inner provider has no rollback exposure and where `has_template` would perform an expensive fetch
+    /// (for example the indexer's dry-run network template provider).
+    pub fn without_inner_existence_check(mut self) -> Self {
+        self.verify_exists_in_inner = false;
+        self
+    }
 }
 
-/// Both lookups below answer from a cache hit without asking `inner`. What makes that sound is a
-/// property of the directory rather than of this type: every artifact in it is one whose template
-/// substate had been resolved before it was written, and templates are immutable and are never
-/// destroyed, so an artifact that was right when written stays right.
+/// By default, both lookups verify that `inner` still holds the template substate before answering
+/// from the disk cache. Offline state rollbacks (`tari_validator_rollback apply`) can remove a
+/// previously cached template substate without clearing the cache directory, so checking
+/// `inner.has_template` prevents a restarted rolled-back node from serving a stale artifact that
+/// peers reject as `TemplateNotFound`. Callers without rollback exposure (such as the indexer dry-run
+/// chain) can opt out via [`DiskCachedWasmTemplateProvider::without_inner_existence_check`].
 ///
-/// This provider is the directory's only writer, and it stores only what `inner.get_template` has
-/// just served. It resolves builtin addresses without consulting the cache at all — their addresses are constants
-/// rather than hashes of their binaries, so an artifact filed under one would outlive the binary it
-/// came from.
-///
-/// Any other writer owes this path the same guarantee. `call_function` resolves a template through the
-/// provider and nothing else, so a node serving an artifact for a substate that does not exist
-/// executes a call every other node aborts.
+/// Builtin addresses bypass the disk cache completely because their addresses are constants
+/// rather than hashes of their binaries, so an artifact filed under one would outlive a builtin
+/// recompile.
 impl<TStore> TemplateProvider for DiskCachedWasmTemplateProvider<TStore>
 where TStore: TemplateProvider<Template = PublishedTemplate> + Clone + 'static
 {
@@ -1069,6 +1080,15 @@ where TStore: TemplateProvider<Template = PublishedTemplate> + Clone + 'static
             return Ok(Some(WasmModule::load(published.binary.as_slice())?));
         }
 
+        if self.verify_exists_in_inner &&
+            !self
+                .inner
+                .has_template(address)
+                .map_err(|e| DiskCachedWasmTemplateProviderError::Inner(e.into()))?
+        {
+            return Ok(None);
+        }
+
         if let Some(loaded) = self.cache.try_load(address) {
             return Ok(Some(loaded));
         }
@@ -1087,10 +1107,10 @@ where TStore: TemplateProvider<Template = PublishedTemplate> + Clone + 'static
     }
 
     fn has_template(&self, address: &TemplateAddress) -> Result<bool, Self::Error> {
-        // Cheap path: cache hit implies the template exists. A miss falls
-        // through to the inner provider, which is allowed to answer without
-        // materialising the binary.
-        if !is_builtin_template_address(address) && self.cache.path_for(address).exists() {
+        if !self.verify_exists_in_inner &&
+            !is_builtin_template_address(address) &&
+            self.cache.path_for(address).exists()
+        {
             return Ok(true);
         }
         self.inner
@@ -1281,6 +1301,57 @@ mod tests {
             first.template_def().functions().len(),
             second.template_def().functions().len(),
         );
+    }
+
+    #[test]
+    fn it_does_not_serve_cached_template_removed_from_inner_store() {
+        #[derive(Clone)]
+        struct MutableStore(Arc<std::sync::Mutex<std::collections::HashMap<TemplateAddress, PublishedTemplate>>>);
+
+        impl TemplateProvider for MutableStore {
+            type Error = StaticStoreError;
+            type Template = PublishedTemplate;
+
+            fn get_template(&self, address: &TemplateAddress) -> Result<Option<Self::Template>, Self::Error> {
+                Ok(self.0.lock().unwrap().get(address).cloned())
+            }
+
+            fn has_template(&self, address: &TemplateAddress) -> Result<bool, Self::Error> {
+                Ok(self.0.lock().unwrap().contains_key(address))
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let cache = WasmModuleCache::open(dir.path(), TEST_CAP_BYTES).unwrap();
+        let addr = addr_of_byte(0x42);
+        let published = PublishedTemplate {
+            template_name: "Account".try_into().expect("valid name"),
+            author: RistrettoPublicKeyBytes::default(),
+            binary: account_binary().to_vec().try_into().expect("template binary too large"),
+            at_epoch: 0,
+            metadata_hash: None,
+        };
+        let mut map = std::collections::HashMap::new();
+        map.insert(addr, published);
+        let store = MutableStore(Arc::new(std::sync::Mutex::new(map)));
+        let provider = DiskCachedWasmTemplateProvider::new(store.clone(), cache.clone());
+
+        assert!(provider.has_template(&addr).unwrap());
+        provider.get_template(&addr).unwrap().expect("loaded");
+        cache.flush();
+        assert!(cache.path_for(&addr).exists(), "store should write a cached artifact");
+
+        // Simulate an offline state rollback removing the template substate.
+        store.0.lock().unwrap().remove(&addr);
+
+        assert!(cache.path_for(&addr).exists(), "stale artifact still present on disk");
+        assert!(!provider.has_template(&addr).unwrap());
+        assert!(provider.get_template(&addr).unwrap().is_none());
+
+        // Opting out of the inner check answers from the disk cache without querying `inner`.
+        let unchecked = provider.without_inner_existence_check();
+        assert!(unchecked.has_template(&addr).unwrap());
+        assert!(unchecked.get_template(&addr).unwrap().is_some());
     }
 
     #[test]

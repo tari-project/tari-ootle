@@ -10,6 +10,7 @@ import { readChannels } from "../consensus";
 import { distinguish } from "../names";
 import { useSwarm } from "../state/context";
 import { ActionButton, Copyable, Empty, Live, Panel, Tag } from "../ui";
+import { parseValidatorRouteId, resolveValidatorRegistrationControls } from "./validatorsHelpers";
 
 function PoolTable({ validatorId }: { validatorId: number }) {
   const swarm = useSwarm();
@@ -53,7 +54,7 @@ export default function Validators() {
   const { channels } = readChannels(swarm.validators, swarm.details);
   const label = distinguish(swarm.validators.map((v) => v.name));
 
-  const selectedId = id ? Number(id) : swarm.validators[0]?.instance_id;
+  const selectedId = parseValidatorRouteId(id, swarm.validators[0]?.instance_id);
   const channel = channels.find((c) => c.vn.instance_id === selectedId);
 
   // Land on a real validator when the URL names one that has gone away.
@@ -89,10 +90,13 @@ export default function Validators() {
   const detail = channel ? swarm.details[channel.vn.instance_id] : undefined;
   const epoch = detail?.epoch;
   const committee = epoch?.committee_info;
-  // The epoch manager's own answer to "am I in the active set this epoch", which is what
-  // registration and exit gate on. Registration submitted but not yet activated reads as
-  // false, so Register stays available until the validator is actually in.
-  const isRegistered = epoch?.is_valid === true;
+  const registrationControls = channel
+    ? resolveValidatorRegistrationControls({
+        isRunning: channel.vn.is_running,
+        epochIsValid: epoch?.is_valid,
+        hasError: Boolean(detail?.error),
+      })
+    : null;
 
   return (
     <div className="stack">
@@ -144,14 +148,8 @@ export default function Validators() {
                   <Running isRunning={channel.vn.is_running} />
                   <ActionButton
                     className="btn sm"
-                    title={
-                      !channel.vn.is_running
-                        ? "Start the validator to submit a registration"
-                        : isRegistered
-                          ? "This validator is already in the active set"
-                          : "Submit a registration for this validator. Mine a block to confirm it."
-                    }
-                    disabled={!channel.vn.is_running || isRegistered}
+                    title={registrationControls?.registerTitle}
+                    disabled={registrationControls?.registerDisabled ?? true}
                     onAct={() =>
                       swarm.act("Register validator", () =>
                         swarmRpc("register_validator_node", {
@@ -165,14 +163,8 @@ export default function Validators() {
                   </ActionButton>
                   <ActionButton
                     className="btn sm"
-                    title={
-                      !channel.vn.is_running
-                        ? "Start the validator to submit an exit"
-                        : isRegistered
-                          ? "Submit an exit for this validator. Mine a block to confirm it."
-                          : "This validator is not in the active set"
-                    }
-                    disabled={!channel.vn.is_running || !isRegistered}
+                    title={registrationControls?.exitTitle}
+                    disabled={registrationControls?.exitDisabled ?? true}
                     onAct={() =>
                       swarm.act("Submit exit", () =>
                         swarmRpc("exit_validator_node", {

@@ -115,6 +115,11 @@ pub fn validate_balance_proof_signature(
         return false;
     }
 
+    if inputs_statement.inputs.is_empty() && outputs_statement.outputs.is_empty() {
+        warn!(target: LOG_TARGET, "Balance proof is not permitted for revealed-only transfers");
+        return false;
+    }
+
     let mut seen_inputs = BTreeSet::new();
     for input in &inputs_statement.inputs {
         if !seen_inputs.insert(input.commitment) {
@@ -123,11 +128,24 @@ pub fn validate_balance_proof_signature(
         }
     }
 
-    if let Some(revealed) = outputs_statement.revealed_output &&
-        !revealed.amount.is_positive()
-    {
-        warn!(target: LOG_TARGET, "Revealed output amount must be positive");
-        return false;
+    let mut seen_outputs = BTreeSet::new();
+    for output in &outputs_statement.outputs {
+        let commitment = *output.commitment();
+        if seen_inputs.contains(&commitment) || !seen_outputs.insert(commitment) {
+            warn!(target: LOG_TARGET, "Duplicate or colliding commitment in transfer outputs");
+            return false;
+        }
+    }
+
+    if let Some(revealed) = outputs_statement.revealed_output {
+        if !revealed.amount.is_positive() {
+            warn!(target: LOG_TARGET, "Revealed output amount must be positive");
+            return false;
+        }
+        if RistrettoPublicKey::convert_from_byte_type(&revealed.receiver).is_err() {
+            warn!(target: LOG_TARGET, "Malformed revealed output receiver");
+            return false;
+        }
     }
 
     let Ok(sig) = EngineSchnorrSignature::convert_from_byte_type(signature) else {
@@ -170,6 +188,10 @@ pub fn validate_balance_proof_signature(
 
     let public_excess =
         agg_inputs + revealed_input_commit.as_public_key() - &agg_outputs - revealed_output_commit.as_public_key();
+    if public_excess == RistrettoPublicKey::default() {
+        warn!(target: LOG_TARGET, "Balance proof public excess cannot be identity");
+        return false;
+    }
 
     let public_nonce = signature.public_nonce();
     let Ok(public_nonce) = public_nonce.try_from_byte_type() else {
@@ -184,4 +206,133 @@ pub fn validate_balance_proof_signature(
         covenant_claims,
     );
     sig.verify_raw_uniform(&public_excess, &message)
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_crypto::keys::SecretKey;
+    use tari_engine_types::crypto::commit_u64_amount;
+    use tari_template_lib_types::{
+        EncryptedData,
+        crypto::{RangeProofBytes, RistrettoPublicKeyBytes, UtxoTag},
+        stealth::{RevealedOutput, SpendAuthorization, SpendWitness, StealthInput, StealthUnspentOutput, UnspentOutput},
+    };
+
+    use super::*;
+
+    fn forged_identity_proof() -> BalanceProofSignature {
+        let nonce = RistrettoSecretKey::from(7u64);
+        let public_nonce = RistrettoPublicKey::from_secret_key(&nonce);
+        EngineSchnorrSignature::new(public_nonce, nonce).to_byte_type()
+    }
+
+    fn dummy_output(commitment: PedersenCommitmentBytes) -> StealthUnspentOutput {
+        StealthUnspentOutput {
+            output: UnspentOutput {
+                commitment,
+                sender_public_nonce: RistrettoPublicKeyBytes::default(),
+                encrypted_data: EncryptedData::empty(),
+                minimum_value_promise: 0,
+                viewable_balance_proof: None,
+            },
+            auth: SpendAuthorization::Key(RistrettoPublicKeyBytes::default()),
+            tag: UtxoTag::new(0),
+        }
+    }
+
+    #[test]
+    fn rejects_forged_proof_on_revealed_only_transfer() {
+        let inputs = StealthInputsStatement {
+            inputs: vec![],
+            revealed_amount: Amount::from(100u64),
+        };
+        let outputs = StealthOutputsStatement::new_revealed_only(
+            Amount::from(100u64),
+            RistrettoPublicKeyBytes::default(),
+        );
+        let forged = forged_identity_proof();
+
+        assert!(!validate_balance_proof_signature(&forged, &inputs, &outputs, &[]));
+    }
+
+    #[test]
+    fn rejects_forged_proof_on_identity_public_excess() {
+        let mask = RistrettoSecretKey::from(11u64);
+        let in_commit = commit_u64_amount(&mask, 150).to_byte_type();
+        let out_commit = commit_u64_amount(&mask, 100).to_byte_type();
+        let inputs = StealthInputsStatement {
+            inputs: vec![StealthInput {
+                commitment: in_commit,
+                witness: SpendWitness::KeyPath,
+            }],
+            revealed_amount: Amount::zero(),
+        };
+        let outputs = StealthOutputsStatement {
+            outputs: vec![dummy_output(out_commit)],
+            revealed_output: Some(RevealedOutput::new(
+                Amount::from(50u64),
+                RistrettoPublicKeyBytes::default(),
+            )),
+            agg_range_proof: RangeProofBytes::empty(),
+        };
+        let forged = forged_identity_proof();
+
+        assert!(!validate_balance_proof_signature(&forged, &inputs, &outputs, &[]));
+    }
+
+    #[test]
+    fn rejects_duplicate_and_colliding_output_commitments() {
+        let in_mask = RistrettoSecretKey::random(&mut rand::rng());
+        let out_mask = RistrettoSecretKey::random(&mut rand::rng());
+        let in_commit = commit_u64_amount(&in_mask, 200).to_byte_type();
+        let out_commit = commit_u64_amount(&out_mask, 100).to_byte_type();
+
+        let inputs = StealthInputsStatement {
+            inputs: vec![StealthInput {
+                commitment: in_commit,
+                witness: SpendWitness::KeyPath,
+            }],
+            revealed_amount: Amount::zero(),
+        };
+        let dup_outputs = StealthOutputsStatement {
+            outputs: vec![dummy_output(out_commit), dummy_output(out_commit)],
+            revealed_output: None,
+            agg_range_proof: RangeProofBytes::empty(),
+        };
+        let agg_out_mask = &out_mask + &out_mask;
+        let sig = generate_stealth_balance_proof_signature(&in_mask, &agg_out_mask, &inputs, &dup_outputs, &[]);
+        assert!(!validate_balance_proof_signature(&sig, &inputs, &dup_outputs, &[]));
+
+        let colliding_outputs = StealthOutputsStatement {
+            outputs: vec![dummy_output(in_commit)],
+            revealed_output: None,
+            agg_range_proof: RangeProofBytes::empty(),
+        };
+        let forged = forged_identity_proof();
+        assert!(!validate_balance_proof_signature(&forged, &inputs, &colliding_outputs, &[]));
+    }
+
+    #[test]
+    fn rejects_non_canonical_revealed_receiver() {
+        let in_mask = RistrettoSecretKey::random(&mut rand::rng());
+        let in_commit = commit_u64_amount(&in_mask, 100).to_byte_type();
+        let inputs = StealthInputsStatement {
+            inputs: vec![StealthInput {
+                commitment: in_commit,
+                witness: SpendWitness::KeyPath,
+            }],
+            revealed_amount: Amount::zero(),
+        };
+        let bad_receiver = RistrettoPublicKeyBytes::from_array([0xffu8; 32]);
+        let outputs = StealthOutputsStatement::new_revealed_only(Amount::from(100u64), bad_receiver);
+        let sig = generate_stealth_balance_proof_signature(
+            &in_mask,
+            &RistrettoSecretKey::default(),
+            &inputs,
+            &outputs,
+            &[],
+        );
+
+        assert!(!validate_balance_proof_signature(&sig, &inputs, &outputs, &[]));
+    }
 }

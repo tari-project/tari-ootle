@@ -34,7 +34,13 @@ export function SenderAddress({ address }: { address: string }) {
   // The sender may be one of the wallet's own accounts (e.g. a self-transfer or change) — there's nothing to
   // "add to contacts" in that case. We compare on the (account_key, view_key) identity so a SenderAddress that
   // carries a destination tag still matches the bare account or address-book entry.
-  const { identityKey: senderIdentity, destinationTagText } = useMemo(() => parseSenderAddress(address), [address]);
+  const {
+    identityKey: senderIdentity,
+    destinationTagText,
+    bareAddress,
+  } = useMemo(() => parseSenderAddress(address), [address]);
+  // Contacts store the bare account address so a one-time payment reference tag is not re-attached to future sends.
+  const contactAddress = bareAddress ?? address;
   const ownAccount = useMemo(
     () =>
       senderIdentity === null
@@ -73,7 +79,7 @@ export function SenderAddress({ address }: { address: string }) {
       return;
     }
     try {
-      await addMutation.mutateAsync({ name: name.trim(), address, note: note.trim() || null });
+      await addMutation.mutateAsync({ name: name.trim(), address: contactAddress, note: note.trim() || null });
       resetDialog();
     } catch (e: unknown) {
       setFormError(formatAddressBookAddError(e));
@@ -131,7 +137,7 @@ export function SenderAddress({ address }: { address: string }) {
               fullWidth
               autoFocus
             />
-            <TextField label="Address" value={address} fullWidth disabled />
+            <TextField label="Address" value={contactAddress} fullWidth disabled />
             <TextField
               label="Note (optional)"
               value={note}

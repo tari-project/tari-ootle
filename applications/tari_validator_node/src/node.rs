@@ -20,7 +20,11 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::{process, time::Duration};
+use std::{
+    process,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use anyhow::Context;
 use log::*;
@@ -35,12 +39,41 @@ use tari_shutdown::Shutdown;
 use crate::{Services, ValidatorNodeStateStore};
 
 const LOG_TARGET: &str = "tari::validator_node";
+struct PanicNotifier {
+    triggered: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl PanicNotifier {
+    fn new() -> Self {
+        Self {
+            triggered: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn trigger(&self) {
+        self.triggered.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    async fn notified(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.triggered.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 lazy_static::lazy_static! {
-    static ref PANIC_NOTIFIER: tokio::sync::Notify = tokio::sync::Notify::new();
+    static ref PANIC_NOTIFIER: PanicNotifier = PanicNotifier::new();
 }
 
 pub fn trigger_panic_notifier() {
-    PANIC_NOTIFIER.notify_waiters();
+    PANIC_NOTIFIER.trigger();
 }
 
 pub struct ValidatorNode {
@@ -214,5 +247,42 @@ impl ValidatorNode {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn trigger_before_wait_still_wakes_waiter() {
+        let notifier = PanicNotifier::new();
+        notifier.trigger();
+
+        tokio::time::timeout(Duration::from_millis(100), notifier.notified())
+            .await
+            .expect("notified should resolve immediately after a prior trigger");
+        tokio::time::timeout(Duration::from_millis(100), notifier.notified())
+            .await
+            .expect("latched trigger should remain observable on subsequent waits");
+    }
+
+    #[tokio::test]
+    async fn trigger_wakes_active_waiter() {
+        let notifier = Arc::new(PanicNotifier::new());
+        let waiter_notifier = notifier.clone();
+        let handle = tokio::spawn(async move {
+            waiter_notifier.notified().await;
+        });
+
+        tokio::task::yield_now().await;
+        notifier.trigger();
+
+        tokio::time::timeout(Duration::from_millis(100), handle)
+            .await
+            .expect("active waiter should be woken")
+            .unwrap();
     }
 }

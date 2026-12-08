@@ -153,10 +153,7 @@ pub struct StealthInputsStatement {
     /// The stealth inputs that are to be spent
     #[n(0)]
     #[cbor(decode_with = "decode_inputs")]
-    #[cfg_attr(
-        feature = "serde",
-        serde(deserialize_with = "ootle_serde::bounded_seq::deserialize::<{ MAX_STEALTH_INPUTS }, _, _>")
-    )]
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_inputs"))]
     pub inputs: Vec<StealthInput>,
     /// The total amount of revealed funds being spent.
     #[n(1)]
@@ -234,6 +231,22 @@ pub const MAX_STEALTH_INPUTS: usize = 1000;
 
 /// The most stealth outputs one [`StealthOutputsStatement`] may create. Decoding refuses more.
 pub const MAX_STEALTH_OUTPUTS: usize = 16;
+
+#[cfg(feature = "serde")]
+fn deserialize_inputs<'de, D>(deserializer: D) -> Result<Vec<StealthInput>, D::Error>
+where D: serde::Deserializer<'de> {
+    let mut num_nodes = 0usize;
+    ootle_serde::bounded_seq::deserialize_with_fn::<{ MAX_STEALTH_INPUTS }, StealthInput, _, _>(
+        deserializer,
+        |input| {
+            num_nodes = num_nodes.saturating_add(input.num_nodes());
+            if num_nodes > MAX_ACCESS_RULE_NODES {
+                return Err("stealth inputs hold more than MAX_ACCESS_RULE_NODES spend condition nodes");
+            }
+            Ok(())
+        },
+    )
+}
 
 // Each input decodes to a fixed-size value however few bytes encode it, and its spend condition counts toward one
 // node bound shared by every input of the statement.
@@ -418,6 +431,16 @@ mod tests {
             MAX_CONDITIONS_PER_CONJUNCTION,
             MAX_INCLUSION_PROOF_LEN
         )])));
+
+        let per_input = MAX_CONDITIONS_PER_CONJUNCTION;
+        let num_inputs = MAX_ACCESS_RULE_NODES / per_input;
+        let at_limit = statement((0..num_inputs).map(|_| script_path_input(per_input, 0)).collect());
+        assert_eq!(at_limit.num_nodes(), MAX_ACCESS_RULE_NODES);
+        assert!(deserializes(&at_limit));
+
+        let mut over_limit = at_limit;
+        over_limit.inputs_statement.inputs.push(script_path_input(1, 0));
+        assert!(!deserializes(&over_limit));
         assert!(!deserializes(&statement(vec![script_path_input(
             1,
             MAX_INCLUSION_PROOF_LEN + 1

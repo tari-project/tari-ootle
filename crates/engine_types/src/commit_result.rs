@@ -174,6 +174,8 @@ pub struct FinalizeResult {
     /// the persisted receipt, whose every field is priced into the storage charge of each
     /// transaction.
     #[n(5)]
+    #[cbor(default)]
+    #[serde(default)]
     pub total_fees_required: u64,
 }
 
@@ -768,5 +770,43 @@ mod tests {
     fn required_fees_reports_the_larger_of_the_two() {
         let result = result_charged(400).with_total_fees_required(9_000);
         assert!(result.required_fees() > 9_000);
+    }
+
+    #[derive(Serialize, minicbor::Encode)]
+    struct LegacyFinalizeResult {
+        #[n(0)]
+        transaction_hash: Hash32,
+        #[n(1)]
+        events: Vec<Event>,
+        #[n(2)]
+        logs: Vec<LogEntry>,
+        #[n(3)]
+        result: TransactionResult,
+        #[n(4)]
+        fee_receipt: FeeReceipt,
+    }
+
+    #[test]
+    fn decodes_legacy_payload_missing_total_fees_required_in_cbor_and_json() {
+        let base = result_charged(5_000);
+        let legacy = LegacyFinalizeResult {
+            transaction_hash: base.transaction_hash,
+            events: base.events,
+            logs: base.logs,
+            result: base.result,
+            fee_receipt: base.fee_receipt,
+        };
+
+        let cbor_bytes = tari_bor::encode(&legacy).unwrap();
+        let from_cbor: FinalizeResult = tari_bor::decode_exact(&cbor_bytes).unwrap();
+        assert_eq!(from_cbor.total_fees_required, 0);
+        assert_eq!(from_cbor.charged_fees(), 5_000);
+        assert_eq!(from_cbor.required_fees(), 5_000 + FEE_ESTIMATE_ALLOWANCE);
+
+        let json = serde_json::to_string(&legacy).unwrap();
+        let from_json: FinalizeResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(from_json.total_fees_required, 0);
+        assert_eq!(from_json.charged_fees(), 5_000);
+        assert_eq!(from_json.required_fees(), 5_000 + FEE_ESTIMATE_ALLOWANCE);
     }
 }

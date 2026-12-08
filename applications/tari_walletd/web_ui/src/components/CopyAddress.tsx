@@ -23,8 +23,7 @@
 import CopyToClipboard from "@components/CopyToClipboard";
 import { Stack } from "@mui/material";
 import Typography from "@mui/material/Typography";
-import { shortenString } from "@tari-project/ootle-ts-bindings";
-import { isSubstateIdString, shortenSubstateId, substateIdToString } from "@utils/helpers";
+import { resolveCopyAddress } from "./copyAddressHelpers";
 
 interface Props {
   address: string;
@@ -32,16 +31,14 @@ interface Props {
 }
 
 export default function CopyAddress({ address, display }: Props) {
-  const shortAddress = isSubstateIdString(address) ? shortenSubstateId(address) : shortenString(address);
-  const addressString = isSubstateIdString(address) ? substateIdToString(address) : address;
-  const displayStr = display && (typeof display === "object" ? shortenSubstateId(display) : display);
+  const { copyValue, displayText, canCopy } = resolveCopyAddress(address, display);
 
   return (
     <Stack direction="row" gap={0.3} style={{ width: "max-content" }} alignItems="center">
-      <Typography variant="span" title={addressString}>
-        {displayStr || shortAddress}
+      <Typography variant="span" title={copyValue || undefined}>
+        {displayText}
       </Typography>
-      <CopyToClipboard copy={addressString} />
+      {canCopy && <CopyToClipboard copy={copyValue} />}
     </Stack>
   );
 }

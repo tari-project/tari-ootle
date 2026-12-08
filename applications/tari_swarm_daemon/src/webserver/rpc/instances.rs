@@ -19,7 +19,16 @@ pub struct StartAllResponse {
 }
 
 pub async fn start_all(context: &HandlerContext, req: StartAllRequest) -> Result<StartAllResponse, anyhow::Error> {
-    let instances = context.process_manager().list_instances(req.instance_type).await?;
+    let instances: Vec<_> = context
+        .process_manager()
+        .list_instances(req.instance_type)
+        .await?
+        .into_iter()
+        .filter(|instance| {
+            req.instance_type.is_some() ||
+                (!instance.instance_type.is_wallet_daemon_create_key() && !instance.instance_type.is_miner())
+        })
+        .collect();
 
     let num_instances = instances.len() as u32;
     for instance in instances {
@@ -213,4 +222,88 @@ pub async fn delete_data(
     context.process_manager().delete_instance_data(instance.id).await?;
 
     Ok(DeleteInstanceDataResponse { success: true })
+}
+#[cfg(test)]
+mod tests {
+    use tari_ootle_wallet_sdk::Network;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::{
+        config::{Config, ProcessesConfig, WebserverConfig},
+        process_manager::{InstanceInfo, PortAllocator, ProcessManagerHandle, ProcessManagerRequest},
+    };
+
+    fn test_config() -> Config {
+        Config {
+            base_dir: PathBuf::from("data/swarm"),
+            start_port: 12000,
+            network: Network::LocalNet,
+            settings: HashMap::new(),
+            webserver: WebserverConfig::default(),
+            processes: ProcessesConfig {
+                force_compile: false,
+                instances: vec![],
+                executables: vec![],
+            },
+            skip_registration: false,
+            enable_manual_validator_connect: false,
+            public_ip: None,
+            log_to_file: false,
+        }
+    }
+
+    fn fake_instance(id: InstanceId, instance_type: InstanceType, ports: &mut PortAllocator) -> InstanceInfo {
+        InstanceInfo {
+            id,
+            name: format!("{instance_type}-{id}"),
+            ports: ports.create(instance_type),
+            base_path: PathBuf::from(format!("/tmp/inst-{id}")),
+            stdout_log_path: PathBuf::from(format!("/tmp/inst-{id}/stdout.log")),
+            stderr_log_path: PathBuf::from(format!("/tmp/inst-{id}/stderr.log")),
+            instance_type,
+            settings: HashMap::new(),
+            is_running: false,
+            is_config_dirty: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn start_all_without_filter_skips_one_shot_instances() {
+        let (tx, mut rx) = mpsc::channel::<ProcessManagerRequest>(16);
+        let context = HandlerContext::new(test_config(), ProcessManagerHandle::new(tx));
+
+        let mock_pm = tokio::spawn(async move {
+            let mut ports = PortAllocator::new(12000, &[]);
+            let instances = vec![
+                fake_instance(0, InstanceType::TariWalletDaemonCreateKey, &mut ports),
+                fake_instance(1, InstanceType::MinoTariNode, &mut ports),
+                fake_instance(2, InstanceType::MinoTariMiner, &mut ports),
+                fake_instance(3, InstanceType::TariWalletDaemon, &mut ports),
+            ];
+            let mut started_ids = Vec::new();
+            while let Some(req) = rx.recv().await {
+                match req {
+                    ProcessManagerRequest::ListInstances { reply, .. } => {
+                        drop(reply.send(Ok(instances.clone())));
+                    },
+                    ProcessManagerRequest::StartInstance { instance_id, reply } => {
+                        started_ids.push(instance_id);
+                        drop(reply.send(Ok(())));
+                    },
+                    _ => panic!("unexpected ProcessManagerRequest"),
+                }
+            }
+            started_ids
+        });
+
+        let resp = start_all(&context, StartAllRequest { instance_type: None })
+            .await
+            .unwrap();
+        drop(context);
+
+        let started_ids = mock_pm.await.unwrap();
+        assert_eq!(resp.num_instances, 2);
+        assert_eq!(started_ids, vec![1, 3]);
+    }
 }

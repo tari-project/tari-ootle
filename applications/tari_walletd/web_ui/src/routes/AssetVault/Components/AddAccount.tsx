@@ -32,8 +32,9 @@ import { useTheme } from "@mui/material/styles";
 import TextField from "@mui/material/TextField";
 import { setAccount, setOotleAddress } from "@store/accountStore";
 import type { AccountsCreateResponse } from "@tari-project/ootle-ts-bindings";
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { Form } from "react-router-dom";
+import { formatAddAccountError, submitAccountCreate } from "./addAccountHelpers";
 
 function AddAccount({ open, setOpen }: { open: boolean; setOpen: React.Dispatch<React.SetStateAction<boolean>> }) {
   const [accountFormState, setAccountFormState] = useState({
@@ -41,9 +42,20 @@ function AddAccount({ open, setOpen }: { open: boolean; setOpen: React.Dispatch<
   });
   const { mutateAsync: mutateAddAccount, isPending, error, isSuccess, reset } = useAccountsCreate();
   const theme = useTheme();
+  const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleClose = () => {
-    if (isPending) {
+    if (isPending || submittingRef.current) {
       return;
     }
     setAccountFormState({ accountName: "" });
@@ -65,18 +77,18 @@ function AddAccount({ open, setOpen }: { open: boolean; setOpen: React.Dispatch<
 
   const onSubmitAddAccount = async (e: FormEvent) => {
     e.preventDefault();
-    const accountName = accountFormState.accountName.trim();
-    if (isPending || !accountName) {
+    if (isPending) {
       return;
     }
-    try {
-      const newAccount: AccountsCreateResponse = await mutateAddAccount({ accountName });
-      setAccount(newAccount.account);
-      setOotleAddress(newAccount.address);
-      await queryClient.invalidateQueries({ queryKey: ["accounts"] });
-    } catch (error) {
-      console.error("Failed to create account:", error);
-    }
+    await submitAccountCreate(accountFormState.accountName, {
+      submittingRef,
+      isActive: () => mountedRef.current && openRef.current,
+      mutateAddAccount: (params): Promise<AccountsCreateResponse> => mutateAddAccount(params),
+      setAccount,
+      setOotleAddress,
+      invalidateAccounts: () => queryClient.invalidateQueries({ queryKey: ["accounts"] }),
+      onError: (err) => console.error("Failed to create account:", err),
+    });
   };
 
   const onAccountChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -87,16 +99,6 @@ function AddAccount({ open, setOpen }: { open: boolean; setOpen: React.Dispatch<
       ...accountFormState,
       [e.target.name]: e.target.value,
     });
-  };
-
-  const getErrorMessage = (error: any): string => {
-    if (!error) return "";
-    const message = error.message || "";
-    const invalidRequestMatch = message.match(/Invalid request:\s*(.+)/);
-    if (invalidRequestMatch) {
-      return invalidRequestMatch[1];
-    }
-    return message || "Failed to create account. Please try again.";
   };
 
   return (
@@ -118,7 +120,7 @@ function AddAccount({ open, setOpen }: { open: boolean; setOpen: React.Dispatch<
               disabled={isPending}
               autoFocus
               error={!!error}
-              helperText={error ? getErrorMessage(error) : ""}
+              helperText={error ? formatAddAccountError(error) : ""}
             />
 
             <Stack

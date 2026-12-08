@@ -120,6 +120,8 @@ pub enum LoggingError {
     },
     #[error("Could not open log file {}: {source}", .path.display())]
     OpenFile { path: PathBuf, source: io::Error },
+    #[error("Log file sink name '{0}' is reserved")]
+    ReservedSinkName(String),
     #[error("A global logger is already installed: {0}")]
     AlreadyInitialized(#[from] tracing_subscriber::util::TryInitError),
 }
@@ -239,6 +241,9 @@ pub fn build(
     };
 
     for (name, file) in &config.files {
+        if name == CONSOLE_SINK {
+            return Err(LoggingError::ReservedSinkName(name.clone()));
+        }
         if file.filter.trim() == "off" {
             continue;
         }
@@ -462,6 +467,17 @@ mod tests {
         let err = build(&config, "off", dir.path(), Vec::new()).err().unwrap();
         assert!(
             matches!(&err, LoggingError::InvalidFilter { sink, .. } if sink == "engine"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_a_file_sink_named_console() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(&[(CONSOLE_SINK, "info")]);
+        let err = build(&config, "off", dir.path(), Vec::new()).err().unwrap();
+        assert!(
+            matches!(&err, LoggingError::ReservedSinkName(name) if name == CONSOLE_SINK),
             "{err}"
         );
     }

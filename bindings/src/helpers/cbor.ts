@@ -67,25 +67,25 @@ export function convertCborValue(input: any): any {
 export function tariCborTagHandler(tag: number, value: any): any {
   switch (tag) {
     case TariTypeTag.VaultId:
-      return bytesValueToAddressString("vault", value);
+      return bytesValueToAddressString("vault", value, tag);
     case TariTypeTag.ComponentAddress:
-      return bytesValueToAddressString("component", value);
+      return bytesValueToAddressString("component", value, tag);
     case TariTypeTag.ResourceAddress:
-      return bytesValueToAddressString("resource", value);
+      return bytesValueToAddressString("resource", value, tag);
     case TariTypeTag.NonFungibleAddress:
       return decodeNonFungibleAddress(value, tag);
     case TariTypeTag.ClaimedOutputTombstoneAddress:
-      return bytesValueToAddressString("tombstone", value);
+      return bytesValueToAddressString("tombstone", value, tag);
     case TariTypeTag.TemplateAddress:
-      return bytesValueToAddressString("template", value);
+      return bytesValueToAddressString("template", value, tag);
     case TariTypeTag.ValidatorNodeFeePool:
-      return bytesValueToAddressString("vnfp", value);
+      return bytesValueToAddressString("vnfp", value, tag);
     case TariTypeTag.Utxo:
       return decodeResourceScopedBytesAddress("utxo", value, tag);
     case TariTypeTag.ConfidentialOutput:
       return decodeResourceScopedBytesAddress("coutput", value, tag);
     case TariTypeTag.TransactionReceipt:
-      return bytesValueToAddressString("txreceipt", value);
+      return bytesValueToAddressString("txreceipt", value, tag);
     case TariTypeTag.Metadata:
       return value;
     default:
@@ -218,14 +218,14 @@ function decodeResourceScopedBytesAddress(prefix: string, value: any, tag: numbe
   return { tag, value };
 }
 
-function bytesValueToAddressString(type: string, value: any): string {
+function bytesValueToAddressString(type: string, value: any, tag: number): any {
   let hex: string;
   if (isByteArray(value)) {
     hex = bytesToHex(value);
   } else if (typeof value === "string") {
     hex = value;
   } else {
-    return JSON.stringify(value);
+    return { tag, value };
   }
   return `${type}_${hex}`;
 }

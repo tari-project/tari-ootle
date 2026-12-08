@@ -167,4 +167,26 @@ describe("convertCborValue", () => {
       coutput: `coutput_${RESOURCE_HEX}_${commitHex}`,
     });
   });
+
+  it("falls back to { tag, value } for malformed address tags including BigInt payloads", () => {
+    const bigIntTagged = {
+      "@cbor": "tag",
+      "tag": TariTypeTag.ComponentAddress,
+      "value": { "@cbor": "int", "value": "-18446744073709551616" },
+    };
+    expect(convertCborValue(bigIntTagged)).toEqual({
+      tag: TariTypeTag.ComponentAddress,
+      value: -18446744073709551616n,
+    });
+
+    const objectTagged = {
+      "@cbor": "tag",
+      "tag": TariTypeTag.VaultId,
+      "value": { unexpected: 42 },
+    };
+    expect(convertCborValue(objectTagged)).toEqual({
+      tag: TariTypeTag.VaultId,
+      value: { unexpected: 42 },
+    });
+  });
 });

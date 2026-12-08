@@ -29,6 +29,7 @@ pub enum CommandsCommitProof {
 }
 
 impl CommandsCommitProof {
+    pub const MAX_COMMANDS: usize = 1000;
     pub fn new_latest(commands: Vec<CommandOrHash>, commit_proof: SidechainBlockCommitProof) -> Self {
         Self::new_v1(commands, commit_proof)
     }
@@ -223,17 +224,16 @@ impl CommandsCommitProofV1 {
     }
 
     fn validate_well_formed(&self) -> Result<(), ForeignProposalCommitProofError> {
-        const MAX_COMMANDS: usize = 1000;
-
         if self.commands.is_empty() {
             return Err(ForeignProposalCommitProofError::Invalid(anyhow::anyhow!(
                 "CommandsCommitProofV1 must have at least one command"
             )));
         }
 
-        if self.commands.len() > MAX_COMMANDS {
+        if self.commands.len() > CommandsCommitProof::MAX_COMMANDS {
             return Err(ForeignProposalCommitProofError::Invalid(anyhow::anyhow!(
-                "CommandsCommitProofV1 must have at most 1000 commands but has {}",
+                "CommandsCommitProofV1 must have at most {} commands but has {}",
+                CommandsCommitProof::MAX_COMMANDS,
                 self.commands.len()
             )));
         }

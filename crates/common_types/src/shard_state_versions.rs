@@ -95,9 +95,12 @@ impl ShardStateVersions {
     pub const MAX_LEN: usize = MAX_SHARDS;
 
     pub fn genesis(shard_group: ShardGroup) -> Self {
+        let start = shard_group.start().as_u32().max(1);
+        let end = shard_group.end().as_u32().min(Shard::max().as_u32());
+        let non_global = if end >= start { (end - start + 1) as usize } else { 0 };
         Self {
-            inner: BoundedVersionVec::try_from(vec![StateVersion::zero(); shard_group.len() + 1])
-                .expect("Empty vec should always be valid"),
+            inner: BoundedVersionVec::try_from(vec![StateVersion::zero(); non_global + 1])
+                .expect("1..=MAX_SHARDS length is always within bounds"),
         }
     }
 
@@ -128,10 +131,11 @@ impl ShardStateVersions {
             return None;
         }
         shard_group.checked_len()?;
-        if shard_group.end().as_u32() as usize > MAX_SHARDS {
+        if shard_group.end() > Shard::max() {
             return None;
         }
-        let index = shard.as_u32().checked_sub(shard_group.start().as_u32())? as usize;
+        let start = shard_group.start().as_u32().max(1);
+        let index = shard.as_u32().checked_sub(start)? as usize;
         // + 1 to account for the global shard at index 0
         Some(index + 1)
     }
@@ -143,11 +147,15 @@ impl ShardStateVersions {
 
     pub fn convert_to_map(&self, shard_group: ShardGroup) -> IndexMap<Shard, StateVersion> {
         let mut map = IndexMap::with_capacity(self.len());
+        let start = shard_group.start().as_u32().max(1);
         for (i, version) in self.as_slice().iter().enumerate() {
             let shard = if i == 0 {
                 Shard::global()
             } else {
-                Shard::from(shard_group.start().as_u32() + (i as u32 - 1))
+                let Some(shard_num) = start.checked_add((i - 1) as u32) else {
+                    break;
+                };
+                Shard::from(shard_num)
             };
             map.insert(shard, *version);
         }
@@ -173,7 +181,7 @@ impl ShardStateVersions {
 
         let inner_mut: &mut [StateVersion] = self.inner.as_mut();
         for (i, _) in bitmap.into_iter().enumerate().filter(|(_, v)| *v) {
-            inner_mut[i] = StateVersion::new(inner_mut[i].as_u64() + 1);
+            inner_mut[i] = StateVersion::new(inner_mut[i].as_u64().saturating_add(1));
         }
         self
     }
@@ -270,5 +278,44 @@ mod tests {
         assert_eq!(updated_versions.get(1), Some(2.into()));
         assert_eq!(updated_versions.get(2), Some(4.into()));
         assert_eq!(updated_versions.len(), 3);
+    }
+
+    #[test]
+    fn shard_to_index_rejects_shards_beyond_max_shard() {
+        let out_of_range = ShardGroup::new_unchecked(1, Shard::max().as_u32() + 1);
+        assert_eq!(
+            ShardStateVersions::shard_to_index(out_of_range, Shard::from(Shard::max().as_u32() + 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn genesis_and_shard_to_index_handle_global_inclusive_shard_group() {
+        let full = ShardGroup::new(0, Shard::max().as_u32());
+        let genesis = ShardStateVersions::genesis(full);
+        assert_eq!(genesis.len(), ShardStateVersions::MAX_LEN);
+        assert_eq!(ShardStateVersions::shard_to_index(full, Shard::global()), Some(0));
+        assert_eq!(ShardStateVersions::shard_to_index(full, Shard::from(1)), Some(1));
+        assert_eq!(
+            ShardStateVersions::shard_to_index(full, Shard::max()),
+            Some(Shard::max().as_u32() as usize)
+        );
+    }
+
+    #[test]
+    fn convert_to_map_preserves_global_shard_for_zero_based_group() {
+        let versions = ShardStateVersions::from_vec(vec![10.into(), 20.into(), 30.into()]).unwrap();
+        let map = versions.convert_to_map(ShardGroup::new(0, 2));
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(&Shard::global()), Some(&StateVersion::new(10)));
+        assert_eq!(map.get(&Shard::from(1)), Some(&StateVersion::new(20)));
+        assert_eq!(map.get(&Shard::from(2)), Some(&StateVersion::new(30)));
+    }
+
+    #[test]
+    fn apply_bitmap_saturates_at_u64_max() {
+        let versions = ShardStateVersions::from_vec(vec![StateVersion::new(u64::MAX)]).unwrap();
+        let updated = versions.apply_bitmap(vec![true]);
+        assert_eq!(updated.get(0), Some(StateVersion::new(u64::MAX)));
     }
 }

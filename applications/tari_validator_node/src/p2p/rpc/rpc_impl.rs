@@ -958,7 +958,7 @@ impl<TStateStore: StateStore + Clone + Send + Sync + 'static> ValidatorNodeRpcSe
             .current_epoch()
             .await
             .map_err(RpcStatus::log_internal_error(LOG_TARGET))?;
-        let consensus_epoch = self.epoch_manager.get_current_epoch();
+        let consensus_epoch = self.consensus.current_epoch();
         if consensus_epoch != current_epoch {
             return Err(RpcStatus::unavailable(format!(
                 "Node is not in sync with the consensus epoch. Current epoch: {}, Consensus epoch: {}",
@@ -2141,5 +2141,49 @@ mod tests {
             .get_committed_block_proof(request())
             .await
             .expect("dropping the response frees its share of the response budget");
+    }
+
+    #[tokio::test]
+    async fn get_checkpoints_returns_unavailable_when_consensus_lags_epoch_manager() {
+        use tari_epoch_manager::service::EpochManagerRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = RocksDbStateStore::<String>::open(dir.path().join("db"), DatabaseOptions::default()).unwrap();
+        let (tx_request, mut rx_request) = mpsc::channel(4);
+        let (tx_events, _) = tokio::sync::broadcast::channel(1);
+        let epoch_manager = EpochManagerHandle::new(
+            tx_request,
+            tx_events.downgrade(),
+            Arc::new(std::sync::atomic::AtomicU64::new(5)),
+            tari_epoch_manager::service::CommitteeCache::new(),
+        );
+        let responder = tokio::spawn(async move {
+            while let Some(req) = rx_request.recv().await {
+                if let EpochManagerRequest::IsInitialScanningComplete { reply } = req {
+                    let _ = reply.send(Ok(true));
+                }
+            }
+        });
+
+        let (consensus_events, _) = tokio::sync::broadcast::channel(1);
+        let service = ValidatorNodeRpcServiceImpl::new(
+            epoch_manager,
+            store,
+            MempoolHandle::for_test(),
+            ConsensusHandle::for_test(&consensus_events),
+            1024,
+            10,
+        );
+
+        let err = service
+            .get_checkpoints(Request::new(1.into(), GetCheckpointsRequest {
+                from_epoch: Some(Epoch(4).into()),
+                num_to_return: 10,
+                shard_group: None,
+            }))
+            .await
+            .expect_err("lagging consensus must return Unavailable instead of empty checkpoints");
+        assert_eq!(err.as_status_code(), tari_rpc_framework::RpcStatusCode::Unavailable);
+        responder.abort();
     }
 }

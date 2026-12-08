@@ -249,6 +249,13 @@ impl<T> WasmEnv<T> {
         meter.binding_allowance = binding_allowance;
     }
 
+    /// Returns the binding allowance of the in-flight invocation if its Wasmer meter is exhausted.
+    pub(super) fn exhausted_meter_binding<S: AsStoreMut>(&self, store: &mut S) -> Option<Option<ComputeAllowance>> {
+        let meter = self.invocation_meter.as_ref()?;
+        matches!(get_remaining_points(store, &meter.instance), MeteringPoints::Exhausted)
+            .then_some(meter.binding_allowance)
+    }
+
     pub(super) fn set_last_panic(&mut self, panic: TemplatePanic) {
         self.last_panic = Some(panic);
     }

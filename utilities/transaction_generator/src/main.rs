@@ -358,7 +358,7 @@ fn load_manifest_args(
     cli_args: &[String],
     args_file: Option<&Path>,
 ) -> Result<HashMap<String, ManifestValue>, anyhow::Error> {
-    let mut manifest_args = parse_args(cli_args)?;
+    let mut manifest_args = HashMap::new();
     if let Some(args_file) = args_file {
         let file = io::BufReader::new(fs::File::open(args_file)?);
         for ln in file.lines() {
@@ -371,6 +371,7 @@ fn load_manifest_args(
             manifest_args.insert(key, value);
         }
     }
+    manifest_args.extend(parse_args(cli_args)?);
     Ok(manifest_args)
 }
 
@@ -419,5 +420,23 @@ mod tests {
         fs::write(&temp.0, "count = 42\nmalformed_line_without_equals\n").unwrap();
         let err = load_manifest_args(&[], Some(&temp.0)).unwrap_err();
         assert!(err.to_string().contains("Invalid arg"));
+    }
+
+    #[test]
+    fn cli_args_override_args_file_entries() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let temp = TempFile(std::env::temp_dir().join(format!(
+            "tx_gen_args_override_{}_{}.txt",
+            std::process::id(),
+            nanos
+        )));
+
+        fs::write(&temp.0, "count = 42\nother = 7\n").unwrap();
+        let parsed = load_manifest_args(&["count=99".to_string()], Some(&temp.0)).unwrap();
+        assert_eq!(parsed["count"].to_value().unwrap(), tari_bor::Value::Integer(99.into()));
+        assert_eq!(parsed["other"].to_value().unwrap(), tari_bor::Value::Integer(7.into()));
     }
 }

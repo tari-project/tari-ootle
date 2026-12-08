@@ -42,10 +42,12 @@ use tari_ootle_common_types::{
 use tari_ootle_light_client::{
     DEFAULT_MAX_WALK_EPOCHS,
     LightClientError,
+    MIN_EPOCH_DURATION,
     TrustedValidatorSet,
     TrustedValidatorSetHash,
     VerifiedCommittee,
     WalkPlan,
+    gap_takes_at_least,
     plan_walk,
 };
 use tari_ootle_transaction::TransactionId;
@@ -64,11 +66,6 @@ const CHECKPOINTS_PER_REQUEST: u32 = 100;
 
 /// How long the latest trusted validator set judges the freshness of reads before the provider brings it up to date.
 const SYNC_INTERVAL: Duration = Duration::from_secs(10 * 60);
-
-/// The shortest the provider allows that an epoch lasted on average when it judges whether it could have fallen behind
-/// by a claimed gap of more than [`DEFAULT_MAX_WALK_EPOCHS`]: three quarters of the 20 minute epoch of ten base layer
-/// blocks at the two minute target.
-const MIN_EPOCH_DURATION: Duration = Duration::from_secs(15 * 60);
 
 /// How long the walk must fail on every sync before the provider re-anchors in its place, whatever the gap.
 const REANCHOR_AFTER_FAILING_FOR: Duration = Duration::from_secs(24 * 60 * 60);
@@ -174,13 +171,7 @@ impl TrustState {
         let Some(synced_at) = self.synced_at else {
             return true;
         };
-        let gap = latest_checkpoint
-            .epoch
-            .as_u64()
-            .saturating_sub(trusted.epoch().as_u64()) +
-            1;
-        let gap_takes_at_least = MIN_EPOCH_DURATION.saturating_mul(u32::try_from(gap).unwrap_or(u32::MAX));
-        synced_at.elapsed().unwrap_or_default() >= gap_takes_at_least
+        synced_at.elapsed().unwrap_or_default() >= gap_takes_at_least(trusted.epoch(), latest_checkpoint.epoch)
     }
 
     fn cached_committee(&self, epoch: Epoch, shard_group: ShardGroup) -> Option<VerifiedCommittee> {
@@ -497,13 +488,14 @@ impl IndexerVerifier {
                     shard_group: checkpoint.shard_group(),
                 });
             }
-            versions.extend(checkpoint.shard_group().shard_iter().filter_map(|shard| {
-                let state_version = checkpoint.shard_state_version(shard)?;
-                Some((shard, CheckpointStateVersion {
-                    epoch: checkpoint.epoch(),
-                    state_version,
-                }))
-            }));
+            merge_checkpoint_versions(
+                &mut versions,
+                checkpoint.epoch(),
+                checkpoint
+                    .shard_group()
+                    .shard_iter()
+                    .filter_map(|shard| Some((shard, checkpoint.shard_state_version(shard)?))),
+            );
         }
         Ok(versions)
     }
@@ -710,13 +702,36 @@ impl fmt::Debug for IndexerVerifier {
     }
 }
 
+/// Merges verified shard state versions from a checkpoint without regressing any shard already recorded at a newer
+/// epoch (e.g. when shard groups overlap across a committee count change).
+fn merge_checkpoint_versions(
+    versions: &mut BTreeMap<Shard, CheckpointStateVersion>,
+    checkpoint_epoch: Epoch,
+    shard_versions: impl IntoIterator<Item = (Shard, StateVersion)>,
+) {
+    for (shard, state_version) in shard_versions {
+        let candidate = CheckpointStateVersion {
+            epoch: checkpoint_epoch,
+            state_version,
+        };
+        versions
+            .entry(shard)
+            .and_modify(|existing| {
+                if candidate.epoch > existing.epoch {
+                    *existing = candidate;
+                }
+            })
+            .or_insert(candidate);
+    }
+}
+
 /// Fails unless a proof anchored in `anchor_epoch` is recent enough against the latest trusted set to show current
 /// state.
 fn check_fresh(state: &TrustState, substate_id: &SubstateId, anchor_epoch: Epoch) -> Result<(), VerifyError> {
     let Some(latest) = state.latest.as_ref() else {
         return Ok(());
     };
-    if anchor_epoch.as_u64() + MAX_PROOF_AGE_EPOCHS < latest.epoch().as_u64() {
+    if anchor_epoch.as_u64().saturating_add(MAX_PROOF_AGE_EPOCHS) < latest.epoch().as_u64() {
         return Err(VerifyError::SubstateProofStale {
             substate_id: substate_id.clone(),
             anchor_epoch,
@@ -1670,5 +1685,76 @@ mod tests {
         let resumed = cursor.resume(&bound);
         assert!(resumed.contains(&(shard, StateVersion::from(100))), "{resumed:?}");
         assert_eq!(cursor.position(shard).claim, None);
+    }
+
+    #[tokio::test]
+    async fn a_substate_proof_at_max_epoch_does_not_overflow() {
+        let (sets, indexer, provider) = walked_provider(IndexerTrust::Verify).await;
+        let (id, value) = substate(1);
+        let mut proof = substate_proof(&sets[4], &id, VERSION, &value);
+        proof.anchor.epoch = Epoch(u64::MAX);
+        indexer.serve_substate(id.clone(), VERSION, value, Some(proof));
+
+        let err = read_error(&provider, &id).await;
+        assert!(
+            matches!(
+                err,
+                VerifyError::SubstateProvenPastServedCheckpoints { epoch, .. } if epoch == Epoch(u64::MAX)
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn merge_checkpoint_versions_preserves_newer_epoch_across_overlapping_shard_groups() {
+        let s1 = Shard::from_u32(1);
+        let s2 = Shard::from_u32(2);
+        let s3 = Shard::from_u32(3);
+        let s4 = Shard::from_u32(4);
+
+        let mut versions = BTreeMap::new();
+        merge_checkpoint_versions(&mut versions, Epoch(4), [
+            (s1, StateVersion::new(100)),
+            (s2, StateVersion::new(7)),
+        ]);
+        merge_checkpoint_versions(&mut versions, Epoch(2), [
+            (s1, StateVersion::new(10)),
+            (s2, StateVersion::new(2)),
+            (s3, StateVersion::new(20)),
+            (s4, StateVersion::new(30)),
+        ]);
+
+        assert_eq!(versions[&s1], CheckpointStateVersion {
+            epoch: Epoch(4),
+            state_version: StateVersion::new(100),
+        });
+        assert_eq!(versions[&s2], CheckpointStateVersion {
+            epoch: Epoch(4),
+            state_version: StateVersion::new(7),
+        });
+        assert_eq!(versions[&s3], CheckpointStateVersion {
+            epoch: Epoch(2),
+            state_version: StateVersion::new(20),
+        });
+        assert_eq!(versions[&s4], CheckpointStateVersion {
+            epoch: Epoch(2),
+            state_version: StateVersion::new(30),
+        });
+
+        let mut reverse = BTreeMap::new();
+        merge_checkpoint_versions(&mut reverse, Epoch(2), [
+            (s1, StateVersion::new(10)),
+            (s2, StateVersion::new(2)),
+            (s3, StateVersion::new(20)),
+        ]);
+        merge_checkpoint_versions(&mut reverse, Epoch(4), [
+            (s1, StateVersion::new(100)),
+            (s2, StateVersion::new(7)),
+        ]);
+        assert_eq!(reverse[&s1].epoch, Epoch(4));
+        assert_eq!(reverse[&s1].state_version, StateVersion::new(100));
+        assert_eq!(reverse[&s2].epoch, Epoch(4));
+        assert_eq!(reverse[&s2].state_version, StateVersion::new(7));
+        assert_eq!(reverse[&s3].epoch, Epoch(2));
     }
 }

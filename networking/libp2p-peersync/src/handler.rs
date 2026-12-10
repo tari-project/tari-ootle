@@ -4,7 +4,8 @@
 use std::{
     collections::VecDeque,
     convert::Infallible,
-    future::{Ready, ready},
+    future::{Future, Ready, ready},
+    pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
@@ -73,6 +74,8 @@ pub struct Handler<TStore> {
     config: Config,
     store: TStore,
     semaphore: Arc<Semaphore>,
+    /// In-flight permit acquisition registered on `semaphore` when another connection currently holds the sync permit.
+    pending_permit: Option<Pin<Box<dyn Future<Output = SemaphoreGuardArc> + Send>>>,
     /// Held from the outbound substream request until the outbound sync ends, so `Some` means an outbound sync is
     /// in flight on this connection.
     aquired: Option<SemaphoreGuardArc>,
@@ -103,6 +106,7 @@ impl<TStore: PeerStore> Handler<TStore> {
             inbound_tasks: futures_bounded::FuturesSet::new(config.sync_timeout, config.max_concurrent_streams),
             config: config.clone(),
             semaphore,
+            pending_permit: None,
             aquired: None,
         }
     }
@@ -193,9 +197,14 @@ where TStore: PeerStore
             },
             StreamUpgradeError::Apply(_) => {},
             StreamUpgradeError::Io(e) => {
-                tracing::debug!("outbound stream for request failed: {e}, retrying",);
-                self.aquired = None;
-                self.must_request_substream = true;
+                tracing::debug!("outbound stream for request failed: {e}");
+                self.pending_events.push_back(Event::OutboundFailure {
+                    peer_id: self.peer_id,
+                    error: Error::CodecError(e),
+                });
+                if let Some(err) = self.on_outbound_sync_failed() {
+                    self.pending_events.push_back(Event::Error(err));
+                }
             },
         }
     }
@@ -271,7 +280,7 @@ where TStore: PeerStore
             },
             Poll::Ready(Ok(event)) => {
                 if let Some(err) = self.on_outbound_sync_failed() {
-                    return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::Error(err)));
+                    self.pending_events.push_back(Event::Error(err));
                 }
                 return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event));
             },
@@ -306,11 +315,13 @@ where TStore: PeerStore
 
         // If we've synced from the peer already or if the sync failed, there's nothing further to do
         if self.is_complete {
+            self.pending_permit = None;
             return Poll::Pending;
         }
 
         // If we do not want any peers, there's nothing further to do
         if self.current_want_list.is_empty() && self.pending_local_peer_record.is_none() {
+            self.pending_permit = None;
             return Poll::Pending;
         }
         tracing::debug!(
@@ -322,15 +333,28 @@ where TStore: PeerStore
 
         // Our turn, once this connection's own outbound sync has ended
         if self.must_request_substream && self.aquired.is_none() {
-            // Wait until another sync is complete
-            match self.semaphore.try_acquire_arc() {
-                Some(guard) => {
-                    self.aquired = Some(guard);
-                },
-                None => {
-                    return Poll::Pending;
-                },
-            }
+            let guard = if let Some(pending) = self.pending_permit.as_mut() {
+                match pending.as_mut().poll(cx) {
+                    Poll::Ready(guard) => {
+                        self.pending_permit = None;
+                        guard
+                    },
+                    Poll::Pending => return Poll::Pending,
+                }
+            } else if let Some(guard) = self.semaphore.try_acquire_arc() {
+                guard
+            } else {
+                let semaphore = self.semaphore.clone();
+                let mut fut = Box::pin(async move { semaphore.acquire_arc().await });
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(guard) => guard,
+                    Poll::Pending => {
+                        self.pending_permit = Some(fut);
+                        return Poll::Pending;
+                    },
+                }
+            };
+            self.aquired = Some(guard);
 
             tracing::debug!("peer-sync[{}]: Acquired semaphore", self.peer_id);
 
@@ -689,5 +713,117 @@ mod tests {
         handler.failed_attempts = 1;
         assert!(complete_outbound_sync(&mut handler, peer_batch(0)).is_ready());
         assert_eq!(handler.failed_attempts, 0);
+    }
+
+    #[test]
+    fn queued_handler_is_woken_when_semaphore_permit_is_released() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            task::{Wake, Waker},
+        };
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let semaphore = Arc::new(Semaphore::new(1));
+        let mut handler_a = new_handler(
+            &Config::default(),
+            [PeerId::random()].into_iter().collect(),
+            semaphore.clone(),
+        );
+        let mut handler_b = new_handler(
+            &Config::default(),
+            [PeerId::random()].into_iter().collect(),
+            semaphore.clone(),
+        );
+
+        assert!(is_substream_request(&poll_once(&mut handler_a)));
+
+        let wake_counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(wake_counter.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(handler_b.poll(&mut cx).is_pending());
+        assert_eq!(wake_counter.0.load(Ordering::SeqCst), 0);
+
+        assert!(complete_outbound_sync(&mut handler_a, peer_batch(0)).is_ready());
+        assert!(
+            wake_counter.0.load(Ordering::SeqCst) >= 1,
+            "queued handler must be woken when permit is released"
+        );
+        assert!(is_substream_request(&handler_b.poll(&mut cx)));
+    }
+
+    #[test]
+    fn dial_upgrade_io_error_counts_failure_and_gives_up_after_max_retries() {
+        let config = Config {
+            max_failure_retries: 1,
+            ..Config::default()
+        };
+        let semaphore = Arc::new(Semaphore::new(1));
+        let mut handler = new_handler(&config, [PeerId::random()].into_iter().collect(), semaphore.clone());
+
+        for attempt in 1..=config.max_failure_retries + 1 {
+            assert!(is_substream_request(&poll_once(&mut handler)));
+            handler.on_dial_upgrade_error(DialUpgradeError {
+                info: (),
+                error: StreamUpgradeError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "reset")),
+            });
+            assert_eq!(handler.failed_attempts, attempt);
+            assert!(semaphore.try_acquire().is_some());
+            assert!(matches!(
+                poll_once(&mut handler),
+                Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::OutboundFailure {
+                    error: Error::CodecError(_),
+                    ..
+                }))
+            ));
+        }
+
+        assert!(handler.is_complete);
+        assert!(matches!(
+            poll_once(&mut handler),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::Error(
+                Error::MaxFailedAttemptsReached
+            )))
+        ));
+        assert!(poll_once(&mut handler).is_pending());
+    }
+
+    #[test]
+    fn outbound_failure_event_is_not_dropped_when_max_retries_reached() {
+        let config = Config {
+            max_failure_retries: 0,
+            ..Config::default()
+        };
+        let semaphore = Arc::new(Semaphore::new(1));
+        let peer = PeerId::random();
+        let mut handler = new_handler(&config, [PeerId::random()].into_iter().collect(), semaphore);
+
+        assert!(is_substream_request(&poll_once(&mut handler)));
+        let first = complete_outbound_sync(&mut handler, Event::OutboundFailure {
+            peer_id: peer,
+            error: Error::InboundStreamEnded,
+        });
+        assert!(matches!(
+            first,
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::OutboundFailure {
+                error: Error::InboundStreamEnded,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            poll_once(&mut handler),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::Error(
+                Error::MaxFailedAttemptsReached
+            )))
+        ));
     }
 }

@@ -2714,3 +2714,17 @@ fn no_leaks_over_many_round_trips() {
          iteration would be ~{ITERS})"
     );
 }
+
+#[test]
+fn error_message_survives_json_unescaped_nul() {
+    let substate_id = CArg::new(r#""utxo_\u0000bad""#);
+    let substate_val = CArg::new(r#""""#);
+    let r = unsafe { ootle_decode_stealth_utxo(substate_id.ptr(), substate_val.ptr()) };
+    assert!(!ok(&r));
+    assert_eq!(error_code(&r), "PARSE");
+    let msg = read_cstr(r.error_message);
+    assert!(!msg.is_empty(), "error_message must not be erased on interior NUL");
+    assert!(msg.contains("invalid substate id"), "unexpected message: {msg}");
+    assert!(msg.contains(r"\u0000"), "interior NUL should be escaped: {msg}");
+    unsafe { ootle_result_free(r) };
+}

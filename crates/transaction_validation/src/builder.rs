@@ -15,6 +15,7 @@ use crate::{
     PublishTemplateLimitValidator,
     SignatureLimitValidator,
     StealthTransactionLimitsValidator,
+    TransactionAuthorizerValidator,
     TransactionDryRunValidator,
     TransactionNetworkValidator,
     TransactionSignatureValidator,
@@ -76,6 +77,7 @@ pub fn create_unsigned_structural_transaction_validator(
         .and_then(PublishTemplateLimitValidator::new())
         // Bounds the number of signature verifications a submission goes on to perform.
         .and_then(SignatureLimitValidator::new())
+        .and_then(TransactionAuthorizerValidator::new())
 }
 
 /// Builds the validations an indexer runs against a transaction observed on the gossip topic before
@@ -224,5 +226,77 @@ mod tests {
         )
         .validate(&(), &dry_run_transaction(Epoch(12)))
         .unwrap();
+    }
+
+    #[test]
+    fn the_unsigned_structural_chain_accepts_unverified_signatures_but_enforces_authorizer_structure() {
+        use tari_crypto::{keys::PublicKey as _, ristretto::RistrettoPublicKey, tari_utilities::ByteArray as _};
+        use tari_ootle_transaction::{
+            MainSigner,
+            Sr25519SignatureBytes,
+            TransactionSealSignature,
+            TransactionSignature,
+            UnsealedTransaction,
+            UnsealedTransactionV1,
+        };
+        use tari_template_lib::types::crypto::RistrettoPublicKeyBytes;
+
+        let pk = |n: u64| {
+            let sk = PrivateKey::from(n);
+            RistrettoPublicKeyBytes::from_bytes(RistrettoPublicKey::from_secret_key(&sk).as_bytes()).unwrap()
+        };
+        let (low_pk, high_pk) = {
+            let (a, b) = (pk(2), pk(3));
+            if a < b { (a, b) } else { (b, a) }
+        };
+
+        let build_dry_run = |main_signer: MainSigner, sig_keys: &[RistrettoPublicKeyBytes]| -> Transaction {
+            let unsigned = Transaction::builder_localnet(Epoch(12))
+                .with_main_signer(main_signer)
+                .pay_fee_from_component(ComponentAddress::from_array([1u8; 32]), Amount::new(1000))
+                .with_dry_run(true)
+                .build_unsigned()
+                .into_body();
+            let sigs = sig_keys
+                .iter()
+                .map(|k| TransactionSignature::new(*k, Sr25519SignatureBytes::zero()))
+                .collect();
+            Transaction::new(
+                UnsealedTransaction::V2(UnsealedTransactionV1::new(unsigned, sigs)),
+                TransactionSealSignature::new(pk(1), Sr25519SignatureBytes::zero()),
+            )
+        };
+
+        let validator = create_unsigned_structural_transaction_validator(
+            Network::LocalNet,
+            MAX_TRANSACTION_WEIGHT,
+            MAX_TRANSACTION_SIZE_BYTES,
+        );
+
+        // Zeroed dummy signatures with valid authorizer structure are accepted on dry runs.
+        let dummy_signed = build_dry_run(MainSigner::Authorizer(low_pk), &[low_pk, high_pk]);
+        assert!(!dummy_signed.verify_all_signatures());
+        validator.validate(&(), &dummy_signed).unwrap();
+
+        // Missing authorizer (`signers_iter` empty) must be rejected before execution hits `InvariantError`.
+        let no_authorizer = build_dry_run(MainSigner::None, &[]);
+        assert!(matches!(
+            validator.validate(&(), &no_authorizer),
+            Err(TransactionValidationError::TransactionNotSigned { .. })
+        ));
+
+        // Non-canonical V2 authorizer order must be rejected.
+        let non_canonical = build_dry_run(MainSigner::SealSigner, &[high_pk, low_pk]);
+        assert!(matches!(
+            validator.validate(&(), &non_canonical),
+            Err(TransactionValidationError::AuthorizationsNotCanonical { .. })
+        ));
+
+        // Unmatched `MainSigner::Authorizer` must be rejected.
+        let missing_main = build_dry_run(MainSigner::Authorizer(high_pk), &[low_pk]);
+        assert!(matches!(
+            validator.validate(&(), &missing_main),
+            Err(TransactionValidationError::MainSignerDidNotSign { public_key, .. }) if public_key == high_pk
+        ));
     }
 }

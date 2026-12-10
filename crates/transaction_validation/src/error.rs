@@ -1,7 +1,7 @@
 //    Copyright 2024 The Tari Project
 //    SPDX-License-Identifier: BSD-3-Clause
 
-use tari_engine_types::substate::SubstateId;
+use tari_engine_types::{stealth::ConditionStructureError, substate::SubstateId};
 use tari_networking::NetworkingError;
 use tari_ootle_common_types::Epoch;
 use tari_ootle_storage::{StorageError, consensus_models::TransactionPoolError};
@@ -30,6 +30,15 @@ pub enum TransactionValidationError {
     DisallowedFeeInstruction {
         transaction_id: TransactionId,
         index: usize,
+    },
+    #[error(
+        "Transaction {transaction_id} fee instruction {index} creates an account for {owner_public_key} with custom \
+         owner or access rules, which requires {owner_public_key}'s signature"
+    )]
+    FeeCreateAccountRulesNotSignedByOwner {
+        transaction_id: TransactionId,
+        index: usize,
+        owner_public_key: RistrettoPublicKeyBytes,
     },
     #[error("Output substate exists in transaction {transaction_id}")]
     OutputSubstateExists { transaction_id: TransactionId },
@@ -133,6 +142,11 @@ pub enum TransactionValidationError {
         max: usize,
         actual: usize,
     },
+    #[error("Transaction {transaction_id} reveals an invalid stealth spend condition: {source}")]
+    InvalidStealthSpendCondition {
+        transaction_id: TransactionId,
+        source: ConditionStructureError,
+    },
     #[error(
         "Transaction {transaction_id} contains {actual} publish-template instructions, but the maximum allowed is \
          {max}"
@@ -144,6 +158,8 @@ pub enum TransactionValidationError {
     },
     #[error("Transaction {transaction_id} publishes a template in its fee instructions")]
     PublishTemplateInFeeInstructions { transaction_id: TransactionId },
+    #[error("Transaction {transaction_id} publishes a template without a main signer")]
+    PublishTemplateRequiresMainSigner { transaction_id: TransactionId },
     #[error("Transaction {transaction_id} publishes a {actual} byte template binary, but the maximum allowed is {max}")]
     PublishTemplateBinaryTooLarge {
         transaction_id: TransactionId,
@@ -234,6 +250,7 @@ impl TransactionValidationError {
             Self::NoFeeInstructions { .. } |
             Self::NoFeePaymentInFeeInstructions { .. } |
             Self::DisallowedFeeInstruction { .. } |
+            Self::FeeCreateAccountRulesNotSignedByOwner { .. } |
             Self::InvalidSignature |
             Self::MainSignerDidNotSign { .. } |
             Self::TransactionNotSigned { .. } |
@@ -249,8 +266,10 @@ impl TransactionValidationError {
             Self::TransactionExceedsMaxWeight { .. } |
             Self::TransactionExceedsMaxSize { .. } |
             Self::ExceedsStealthTransactionLimit { .. } |
+            Self::InvalidStealthSpendCondition { .. } |
             Self::TooManyPublishTemplateInstructions { .. } |
             Self::PublishTemplateInFeeInstructions { .. } |
+            Self::PublishTemplateRequiresMainSigner { .. } |
             Self::PublishTemplateBinaryTooLarge { .. } |
             Self::TooManySignatures { .. } |
             Self::TooManyInputs { .. } |
@@ -392,6 +411,18 @@ mod tests {
             TransactionValidationError::InvalidBlobReferences {
                 transaction_id: tx_id(),
                 source: BlobValidationError::UnreferencedBlob { index: 0 },
+            },
+            TransactionValidationError::FeeCreateAccountRulesNotSignedByOwner {
+                transaction_id: tx_id(),
+                index: 0,
+                owner_public_key: RistrettoPublicKeyBytes::default(),
+            },
+            TransactionValidationError::InvalidStealthSpendCondition {
+                transaction_id: tx_id(),
+                source: ConditionStructureError::EmptyConjunction,
+            },
+            TransactionValidationError::PublishTemplateRequiresMainSigner {
+                transaction_id: tx_id(),
             },
         ];
         for err in structural {

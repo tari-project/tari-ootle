@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use log::warn;
-use tari_engine_types::limits::STEALTH_LIMITS;
+use tari_engine_types::{limits::STEALTH_LIMITS, stealth::validate_condition_structure};
 use tari_ootle_transaction::{Instruction, Transaction};
 
 use crate::{TransactionValidationError, Validator};
@@ -63,12 +63,52 @@ impl Validator<Transaction> for StealthTransactionLimitsValidator {
                     STEALTH_LIMITS.max_outputs,
                     transaction,
                 )?;
-                transfers += 1;
-                if is_fee_intent {
-                    fee_intent_transfers += 1;
+                self.check(
+                    "covenant claims",
+                    statement.covenant_claims.len(),
+                    STEALTH_LIMITS.max_inputs,
+                    transaction,
+                )?;
+                for input in &statement.inputs_statement.inputs {
+                    if let Some((leaf, proof, data)) = input.witness.as_script_path() {
+                        self.check(
+                            "witness data bytes",
+                            data.len(),
+                            STEALTH_LIMITS.max_witness_data_len,
+                            transaction,
+                        )?;
+                        self.check(
+                            "inclusion proof siblings",
+                            proof.siblings.len(),
+                            STEALTH_LIMITS.max_inclusion_proof_len,
+                            transaction,
+                        )?;
+                        self.check(
+                            "conditions per conjunction",
+                            leaf.conditions().len(),
+                            STEALTH_LIMITS.max_conditions_per_conjunction,
+                            transaction,
+                        )?;
+                        if let Err(source) = validate_condition_structure(leaf) {
+                            let transaction_id = transaction.calculate_id();
+                            warn!(
+                                target: LOG_TARGET,
+                                "StealthTransactionLimitsValidator - FAIL: {transaction_id} invalid spend condition: \
+                                 {source}"
+                            );
+                            return Err(TransactionValidationError::InvalidStealthSpendCondition {
+                                transaction_id,
+                                source,
+                            });
+                        }
+                    }
                 }
-                inputs += transfer_inputs;
-                outputs += transfer_outputs;
+                transfers = transfers.saturating_add(1);
+                if is_fee_intent {
+                    fee_intent_transfers = fee_intent_transfers.saturating_add(1);
+                }
+                inputs = inputs.saturating_add(transfer_inputs);
+                outputs = outputs.saturating_add(transfer_outputs);
             }
         }
 
@@ -325,5 +365,156 @@ mod tests {
             err,
             TransactionValidationError::ExceedsStealthTransactionLimit { limit: "outputs", .. }
         ));
+    }
+
+    #[test]
+    fn rejects_script_path_witness_data_proof_and_covenant_claims_over_caps() {
+        use tari_template_lib::types::{
+            Hash32,
+            stealth::{
+                AtomicCondition,
+                BuiltinPredicate,
+                CovenantBalanceClaim,
+                MerkleProof,
+                SpendCondition,
+                SpendWitness,
+            },
+        };
+
+        let valid_leaf = SpendCondition::single(AtomicCondition::Builtin(BuiltinPredicate::AfterEpoch(1)));
+
+        // Witness data at the cap is accepted; one byte over `max_witness_data_len` is rejected.
+        let mut at_data_cap = statement(1, 0);
+        at_data_cap.inputs_statement.inputs[0].witness = SpendWitness::script_path_with_data(
+            valid_leaf.clone(),
+            MerkleProof::empty(),
+            vec![0xabu8; STEALTH_LIMITS.max_witness_data_len].into(),
+        );
+        StealthTransactionLimitsValidator::new()
+            .validate(&(), &tx_with_stealth_transfers(vec![at_data_cap]))
+            .unwrap();
+
+        let mut over_data_cap = statement(1, 0);
+        over_data_cap.inputs_statement.inputs[0].witness = SpendWitness::script_path_with_data(
+            valid_leaf.clone(),
+            MerkleProof::empty(),
+            vec![0xabu8; STEALTH_LIMITS.max_witness_data_len + 1].into(),
+        );
+        let err = StealthTransactionLimitsValidator::new()
+            .validate(&(), &tx_with_stealth_transfers(vec![over_data_cap]))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            TransactionValidationError::ExceedsStealthTransactionLimit {
+                limit: "witness data bytes",
+                max,
+                actual,
+                ..
+            } if max == STEALTH_LIMITS.max_witness_data_len && actual == STEALTH_LIMITS.max_witness_data_len + 1
+        ));
+
+        // Inclusion proof siblings over `max_inclusion_proof_len` are rejected.
+        let mut over_proof_cap = statement(1, 0);
+        over_proof_cap.inputs_statement.inputs[0].witness = SpendWitness::script_path(
+            valid_leaf,
+            MerkleProof::new(vec![
+                Hash32::from_array([1u8; 32]);
+                STEALTH_LIMITS.max_inclusion_proof_len + 1
+            ]),
+        );
+        let err = StealthTransactionLimitsValidator::new()
+            .validate(&(), &tx_with_stealth_transfers(vec![over_proof_cap]))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            TransactionValidationError::ExceedsStealthTransactionLimit {
+                limit: "inclusion proof siblings",
+                ..
+            }
+        ));
+
+        // Covenant claims over `max_inputs` are rejected.
+        let mut over_claims_cap = statement(1, 0);
+        over_claims_cap.covenant_claims = (0..=STEALTH_LIMITS.max_inputs)
+            .map(|_| CovenantBalanceClaim {
+                partition_input_index: 0,
+                revealed_amount: Amount::ZERO,
+                signature: tari_template_lib::types::crypto::SchnorrSignatureBytes::zero(),
+            })
+            .collect();
+        let err = StealthTransactionLimitsValidator::new()
+            .validate(&(), &tx_with_stealth_transfers(vec![over_claims_cap]))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            TransactionValidationError::ExceedsStealthTransactionLimit {
+                limit: "covenant claims",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_script_path_spend_conditions() {
+        use tari_engine_types::stealth::ConditionStructureError;
+        use tari_template_lib::types::{
+            TemplateAddress,
+            stealth::{
+                AtomicCondition,
+                BuiltinPredicate,
+                HashAlg,
+                MerkleProof,
+                SpendCondition,
+                SpendWitness,
+                TemplateFunction,
+            },
+        };
+
+        let hashlock = || {
+            AtomicCondition::Builtin(BuiltinPredicate::HashLock {
+                hash: Default::default(),
+                alg: HashAlg::Sha256,
+            })
+        };
+        let template_fn = || {
+            AtomicCondition::TemplateFunction(TemplateFunction::new(
+                TemplateAddress::from_array([1u8; 32]),
+                "check".try_into().unwrap(),
+                vec![],
+            ))
+        };
+
+        // Single hashlock alongside a context-only timelock is valid.
+        let mut valid_stmt = statement(1, 0);
+        valid_stmt.inputs_statement.inputs[0].witness = SpendWitness::script_path(
+            SpendCondition::all([hashlock(), AtomicCondition::Builtin(BuiltinPredicate::AfterEpoch(1))]),
+            MerkleProof::empty(),
+        );
+        StealthTransactionLimitsValidator::new()
+            .validate(&(), &tx_with_stealth_transfers(vec![valid_stmt]))
+            .unwrap();
+
+        for (bad_leaf, expected_err) in [
+            (SpendCondition::all([]), ConditionStructureError::EmptyConjunction),
+            (
+                SpendCondition::all([hashlock(), hashlock()]),
+                ConditionStructureError::MultipleDataConsumers { num_consumers: 2 },
+            ),
+            (
+                SpendCondition::all([hashlock(), template_fn()]),
+                ConditionStructureError::DataConsumerWithTemplateFunction,
+            ),
+        ] {
+            let mut bad_stmt = statement(1, 0);
+            bad_stmt.inputs_statement.inputs[0].witness = SpendWitness::script_path(bad_leaf, MerkleProof::empty());
+            let err = StealthTransactionLimitsValidator::new()
+                .validate(&(), &tx_with_stealth_transfers(vec![bad_stmt]))
+                .unwrap_err();
+            assert!(
+                matches!(&err, TransactionValidationError::InvalidStealthSpendCondition { source, .. } if *source == expected_err),
+                "expected {expected_err:?}, got {err:?}"
+            );
+            assert!(err.is_sender_fault());
+        }
     }
 }

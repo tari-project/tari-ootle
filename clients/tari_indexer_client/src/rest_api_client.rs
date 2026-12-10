@@ -180,7 +180,9 @@ impl IndexerRestApiClient {
         id: &SubstateId,
         req: GetSubstateRequest,
     ) -> Result<GetSubstateResponse, IndexerRestClientError> {
-        self.send_get(format!("substates/{id}"), req).await
+        let id_str = id.to_string();
+        let url = self.url_for_segments(["substates", id_str.as_str()]);
+        self.send_get_url(url, format!("substates/{id_str}"), req).await
     }
 
     pub async fn fetch_substates(
@@ -388,7 +390,15 @@ impl IndexerRestApiClient {
     /// Joins `path` onto the current endpoint. The endpoint is read once, so a request built from the result goes
     /// to a single indexer even if [`set_endpoint`](Self::set_endpoint) runs while it is in flight.
     fn url_for(&self, path: &str) -> String {
-        format!("{}{}", *self.endpoint.borrow(), path)
+        self.url_for_segments(path.split('/')).into()
+    }
+
+    fn url_for_segments<'a>(&self, segments: impl IntoIterator<Item = &'a str>) -> Url {
+        let mut url = self.endpoint.borrow().clone();
+        if let Ok(mut path_segments) = url.path_segments_mut() {
+            path_segments.pop_if_empty().extend(segments);
+        }
+        url
     }
 
     async fn send_sse<P: Into<String>, T: Serialize>(
@@ -404,11 +414,8 @@ impl IndexerRestApiClient {
             source: e.into(),
         })?;
 
-        let mut url = self.url_for(&path);
-        if !query.is_empty() {
-            url.push('?');
-            url.push_str(&query);
-        }
+        let mut url = self.url_for_segments(path.split('/'));
+        append_query(&mut url, &query);
 
         let resp = self.client.get(url).send().await?;
         Ok(resp.into())
@@ -420,18 +427,22 @@ impl IndexerRestApiClient {
         params: T,
     ) -> Result<R, IndexerRestClientError> {
         let path = path.into();
+        let url = self.url_for_segments(path.split('/'));
+        self.send_get_url(url, path, params).await
+    }
 
+    async fn send_get_url<T: Serialize, R: DeserializeOwned>(
+        &self,
+        mut url: Url,
+        path: String,
+        params: T,
+    ) -> Result<R, IndexerRestClientError> {
         // encode query params
         let query = serde_urlencoded::to_string(&params).map_err(|e| IndexerRestClientError::SerializeRequest {
             path: path.clone(),
             source: e.into(),
         })?;
-
-        let mut url = self.url_for(&path);
-        if !query.is_empty() {
-            url.push('?');
-            url.push_str(&query);
-        }
+        append_query(&mut url, &query);
 
         let resp = self.client.get(url).send().await?;
         handle_json_response(resp, path, self.max_response_bytes).await
@@ -539,6 +550,19 @@ struct ErrorBody {
 async fn read_error_details(resp: reqwest::Response) -> Option<String> {
     let body = read_body_capped(resp, MAX_ERROR_BODY_BYTES).await.ok()??;
     serde_json::from_slice::<ErrorBody>(&body).ok()?.error
+}
+
+fn append_query(url: &mut Url, query: &str) {
+    if query.is_empty() {
+        return;
+    }
+    match url.query() {
+        Some(existing) if !existing.is_empty() => {
+            let combined = format!("{existing}&{query}");
+            url.set_query(Some(&combined));
+        },
+        _ => url.set_query(Some(query)),
+    }
 }
 
 #[cfg(test)]
@@ -745,5 +769,77 @@ mod tests {
         client.set_endpoint("not a url").unwrap_err();
 
         assert_eq!(client.endpoint().as_str(), "http://indexer-a.example:18300/");
+    }
+
+    #[test]
+    fn url_for_joins_paths_under_subpath_endpoints_with_or_without_trailing_slash() {
+        let without_slash = IndexerRestApiClient::connect("https://indexer.example/api/v1").unwrap();
+        assert_eq!(
+            without_slash.url_for("substates/fetch"),
+            "https://indexer.example/api/v1/substates/fetch"
+        );
+
+        let with_slash = IndexerRestApiClient::connect("https://indexer.example/api/v1/").unwrap();
+        assert_eq!(
+            with_slash.url_for("substates/fetch"),
+            "https://indexer.example/api/v1/substates/fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_substate_percent_encodes_special_nft_ids_and_preserves_query_params() {
+        use std::sync::mpsc;
+
+        use tari_template_lib_types::{NonFungibleAddress, NonFungibleId};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx_target, rx_target) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 4096];
+            let mut received = Vec::new();
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut req).unwrap();
+                assert!(n > 0);
+                received.extend_from_slice(&req[..n]);
+            }
+            let first_line = String::from_utf8_lossy(&received)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let target = first_line.split_whitespace().nth(1).unwrap_or_default().to_string();
+            let _ignore = tx_target.send(target);
+            let body = br#"{"error":"not found"}"#;
+            let head = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ignore = sock.write_all(head.as_bytes());
+            let _ignore = sock.write_all(body);
+        });
+
+        let client = IndexerRestApiClient::connect(format!("http://{addr}/indexer")).unwrap();
+        let resource = ResourceAddress::from_hex(&"01".repeat(32)).unwrap();
+        let nft_id = NonFungibleId::try_from_string("series/1?x=2#frag%20").unwrap();
+        let id = SubstateId::NonFungible(NonFungibleAddress::new(resource, nft_id));
+
+        let _err = client
+            .get_substate(&id, GetSubstateRequest {
+                version: Some(1u64.into()),
+                local_search_only: false,
+                include_proof: true,
+            })
+            .await
+            .unwrap_err();
+
+        let target = rx_target.recv_timeout(Duration::from_secs(5)).unwrap();
+        let expected = format!(
+            "/indexer/substates/nft_{}_str_series%2F1%3Fx=2%23frag%2520?version=1&local_search_only=false&\
+             include_proof=true",
+            "01".repeat(32)
+        );
+        assert_eq!(target, expected);
     }
 }

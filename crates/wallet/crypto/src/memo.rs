@@ -41,7 +41,7 @@ const SENDER_ADDRESS_MAX_DESTINATION_TAG_LENGTH: usize = 64;
 const SENDER_ADDRESS_MAX_LENGTH: usize = SENDER_ADDRESS_KEYS_LENGTH + 1 + SENDER_ADDRESS_MAX_DESTINATION_TAG_LENGTH;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub enum Memo {
     /// Fixed length 32-byte. This is supported for compatibility with Minotari U256 memos and allows
@@ -234,7 +234,26 @@ impl Memo {
     // know that the max length is 253 bytes we can use a single byte for the length. Borsh uses a u32 for length (3
     // extra bytes of overhead).
 
+    fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::U256(b) if b.len() != 32 => Err("U256 memo must be exactly 32 bytes"),
+            Self::DestinationTagAndBytes(b) if split_len_prefixed(b).is_none() => {
+                Err("DestinationTagAndBytes memo has invalid length prefix")
+            },
+            Self::SenderAddress(b) if split_sender_address(b).is_none() => {
+                Err("SenderAddress memo has invalid length or destination tag")
+            },
+            Self::U256(_) |
+            Self::Message(_) |
+            Self::Bytes(_) |
+            Self::DestinationTagAndBytes(_) |
+            Self::SenderAddress(_) => Ok(()),
+        }
+    }
+
     pub fn encode_into<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
+        self.validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let len = self.len();
         let len = u8::try_from(len).expect("len <= MAX_BYTES_LENGTH <= 255");
         match self {
@@ -337,6 +356,31 @@ impl Memo {
     }
 }
 
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Memo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: serde::Deserializer<'de> {
+        #[derive(serde::Deserialize)]
+        enum RawMemo {
+            U256(MaxBytes<32>),
+            Message(MaxString<MAX_BYTES_LENGTH>),
+            Bytes(MaxBytes<MAX_BYTES_LENGTH>),
+            DestinationTagAndBytes(MaxBytes<MAX_BYTES_LENGTH>),
+            SenderAddress(MaxBytes<SENDER_ADDRESS_MAX_LENGTH>),
+        }
+
+        let memo = match RawMemo::deserialize(deserializer)? {
+            RawMemo::U256(b) => Self::U256(b),
+            RawMemo::Message(s) => Self::Message(s),
+            RawMemo::Bytes(b) => Self::Bytes(b),
+            RawMemo::DestinationTagAndBytes(b) => Self::DestinationTagAndBytes(b),
+            RawMemo::SenderAddress(b) => Self::SenderAddress(b),
+        };
+        memo.validate().map_err(serde::de::Error::custom)?;
+        Ok(memo)
+    }
+}
+
 impl Display for Memo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -424,11 +468,15 @@ fn split_sender_address(body: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     if body.len() < SENDER_ADDRESS_KEYS_LENGTH + 1 {
         return None;
     }
+    let destination_tag_len = body[SENDER_ADDRESS_KEYS_LENGTH] as usize;
+    if destination_tag_len > SENDER_ADDRESS_MAX_DESTINATION_TAG_LENGTH ||
+        body.len() != SENDER_ADDRESS_KEYS_LENGTH + 1 + destination_tag_len
+    {
+        return None;
+    }
     let account_key = &body[..32];
     let view_key = &body[32..SENDER_ADDRESS_KEYS_LENGTH];
-    let destination_tag_len = body[SENDER_ADDRESS_KEYS_LENGTH] as usize;
-    let destination_tag =
-        body.get(SENDER_ADDRESS_KEYS_LENGTH + 1..SENDER_ADDRESS_KEYS_LENGTH + 1 + destination_tag_len)?;
+    let destination_tag = &body[SENDER_ADDRESS_KEYS_LENGTH + 1..];
     Some((account_key, view_key, destination_tag))
 }
 
@@ -633,5 +681,66 @@ mod tests {
         // DestinationTag length (10) exceeds actual data length (5)
         let encoded = [vec![MemoTag::DestinationTagAndBytes as u8, 10u8], vec![1u8; 5]].concat();
         let _err = Memo::decode_from(&mut encoded.as_slice()).unwrap_err();
+    }
+
+    #[test]
+    fn encode_into_and_as_sender_address_reject_structurally_invalid_memos() {
+        let short_u256 = Memo::U256(MaxBytes::new_checked(vec![0xde, 0xad, 0xbe, 0xef]).unwrap());
+        let mut buf = Vec::new();
+        assert_eq!(
+            short_u256.encode_into(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let bad_tag_len = Memo::DestinationTagAndBytes(MaxBytes::new_checked(vec![0xff, 1, 2]).unwrap());
+        assert_eq!(
+            bad_tag_len.encode_into(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let short_sender = Memo::SenderAddress(MaxBytes::new_checked(vec![0u8; 10]).unwrap());
+        assert_eq!(
+            short_sender.encode_into(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // 64-byte keys + tag_len(0) + 1 trailing byte must be rejected by both accessor and encoder.
+        let mut trailing = vec![0u8; SENDER_ADDRESS_KEYS_LENGTH];
+        trailing.push(0);
+        trailing.push(0xff);
+        let trailing_sender = Memo::SenderAddress(MaxBytes::new_checked(trailing).unwrap());
+        assert!(trailing_sender.as_sender_address().is_none());
+        assert_eq!(
+            trailing_sender.encode_into(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_deserialize_rejects_structurally_invalid_memos() {
+        assert!(serde_json::from_str::<Memo>(r#"{"U256":"deadbeef"}"#).is_err());
+        assert!(serde_json::from_str::<Memo>(r#"{"U256":""}"#).is_err());
+
+        assert!(serde_json::from_str::<Memo>(r#"{"DestinationTagAndBytes":""}"#).is_err());
+        assert!(serde_json::from_str::<Memo>(r#"{"DestinationTagAndBytes":"ff0102"}"#).is_err());
+
+        assert!(serde_json::from_str::<Memo>(r#"{"SenderAddress":"00"}"#).is_err());
+        let short_sender_hex = format!("{}0a", "00".repeat(SENDER_ADDRESS_KEYS_LENGTH));
+        assert!(serde_json::from_str::<Memo>(&format!(r#"{{"SenderAddress":"{short_sender_hex}"}}"#)).is_err());
+        let trailing_sender_hex = format!("{}00ff", "00".repeat(SENDER_ADDRESS_KEYS_LENGTH));
+        assert!(serde_json::from_str::<Memo>(&format!(r#"{{"SenderAddress":"{trailing_sender_hex}"}}"#)).is_err());
+
+        let valid_u256 = Memo::new_u256([0xab; 32]);
+        let json = serde_json::to_string(&valid_u256).unwrap();
+        assert_eq!(serde_json::from_str::<Memo>(&json).unwrap(), valid_u256);
+
+        let valid_tag = Memo::new_destination_tag_and_message(b"tag", "hello").unwrap();
+        let json = serde_json::to_string(&valid_tag).unwrap();
+        assert_eq!(serde_json::from_str::<Memo>(&json).unwrap(), valid_tag);
+
+        let valid_sender = Memo::new_sender_address([1u8; 32], [2u8; 32], b"dest").unwrap();
+        let json = serde_json::to_string(&valid_sender).unwrap();
+        assert_eq!(serde_json::from_str::<Memo>(&json).unwrap(), valid_sender);
     }
 }

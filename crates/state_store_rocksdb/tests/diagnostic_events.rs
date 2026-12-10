@@ -332,3 +332,67 @@ fn no_vote_breadcrumbs_in_the_same_cf_are_untouched() {
         .unwrap();
     assert_eq!(no_votes.len(), 1);
 }
+
+#[test]
+fn append_survives_uncommitted_locked_key_from_wedged_writer() {
+    use tari_state_store_rocksdb::column_families::diagnostic_event::DiagnosticEventCf;
+
+    let (db, _tmp) = create_rocksdb();
+
+    // Simulate a writer wedged mid-transaction holding TransactionDB's pessimistic row lock on key 0.
+    let mut wedged_tx = db.create_write_tx().unwrap();
+    wedged_tx
+        .db()
+        .cf(DiagnosticEventCf)
+        .unwrap()
+        .put(&0, &event_at(DiagnosticLevel::Info, "wedged", 1_000), "test")
+        .unwrap();
+
+    let last = db
+        .diagnostic_events_append(&[event_at(DiagnosticLevel::Error, "panic.hook", 2_000)])
+        .expect("append must step past locked uncommitted ids instead of timing out");
+    assert_eq!(last, Some(1));
+
+    wedged_tx.commit().unwrap();
+
+    let events = db.diagnostic_events_query(&page(10)).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].id, 1);
+    assert_eq!(events[0].event.topic, "panic.hook");
+    assert_eq!(events[1].id, 0);
+    assert_eq!(events[1].event.topic, "wedged");
+}
+
+#[test]
+fn append_handles_u64_max_boundary_and_rejects_id_exhaustion_without_overwriting() {
+    use tari_state_store_rocksdb::column_families::diagnostic_event::DiagnosticEventCf;
+
+    let (db, _tmp) = create_rocksdb();
+    db.with_write_tx(|tx| {
+        tx.db().cf(DiagnosticEventCf)?.put(
+            &(u64::MAX - 1),
+            &event_at(DiagnosticLevel::Info, "penultimate", 1_000),
+            "test",
+        )?;
+        Ok::<_, tari_ootle_storage::StorageError>(())
+    })
+    .unwrap();
+
+    let last = db
+        .diagnostic_events_append(&[event_at(DiagnosticLevel::Warn, "final_slot", 2_000)])
+        .unwrap();
+    assert_eq!(last, Some(u64::MAX));
+
+    // Once u64::MAX is occupied, appending further must fail cleanly rather than overwriting u64::MAX.
+    assert!(
+        db.diagnostic_events_append(&[event_at(DiagnosticLevel::Error, "overflow", 3_000)])
+            .is_err()
+    );
+
+    let events = db.diagnostic_events_query(&page(10)).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].id, u64::MAX);
+    assert_eq!(events[0].event.topic, "final_slot");
+    assert_eq!(events[1].id, u64::MAX - 1);
+    assert_eq!(events[1].event.topic, "penultimate");
+}

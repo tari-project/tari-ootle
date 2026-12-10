@@ -5,7 +5,7 @@ use std::{
     fmt,
     marker::PhantomData,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -124,6 +124,7 @@ pub type RocksDbReadOnlyStateStore<TAddr> = RocksDbStateStore<TAddr, ReadOnlyDb>
 pub struct RocksDbStateStore<TAddr, DB = TransactionDB> {
     db: Arc<DB>,
     pending: Arc<SharedPendingState>,
+    diagnostic_append_lock: Arc<Mutex<()>>,
     options: DatabaseOptions,
     memory_budget: RocksDbMemoryBudget,
     _addr: PhantomData<TAddr>,
@@ -147,6 +148,7 @@ impl<TAddr> RocksDbStateStore<TAddr, TransactionDB> {
         let db = Self {
             db: Arc::new(db),
             pending: Arc::new(SharedPendingState::new(pending)),
+            diagnostic_append_lock: Arc::new(Mutex::new(())),
             options,
             memory_budget,
             _addr: PhantomData,
@@ -214,6 +216,7 @@ impl<TAddr> RocksDbStateStore<TAddr, ReadOnlyDb> {
         Ok(Self {
             db: Arc::new(ReadOnlyDb::new(db)),
             pending: Arc::default(),
+            diagnostic_append_lock: Arc::new(Mutex::new(())),
             _addr: PhantomData,
             options: db_options,
             memory_budget,
@@ -231,6 +234,10 @@ impl<TAddr, DB> RocksDbStateStore<TAddr, DB> {
     /// store is really holding.
     pub fn memory_budget(&self) -> &RocksDbMemoryBudget {
         &self.memory_budget
+    }
+
+    pub(crate) fn diagnostic_append_lock(&self) -> &Arc<Mutex<()>> {
+        &self.diagnostic_append_lock
     }
 }
 
@@ -312,6 +319,21 @@ impl<TAddr, DB> fmt::Debug for RocksDbStateStore<TAddr, DB> {
 
 impl<TAddr: NodeAddressable> RocksDbStateStore<TAddr, TransactionDB> {
     fn begin_write_tx(&self, sync: bool) -> RocksDbStateStoreWriteTransaction<'_, TAddr> {
+        self.begin_write_tx_opt(sync, None)
+    }
+
+    pub(crate) fn begin_write_tx_with_lock_timeout(
+        &self,
+        lock_timeout_ms: i64,
+    ) -> RocksDbStateStoreWriteTransaction<'_, TAddr> {
+        self.begin_write_tx_opt(false, Some(lock_timeout_ms))
+    }
+
+    fn begin_write_tx_opt(
+        &self,
+        sync: bool,
+        lock_timeout_ms: Option<i64>,
+    ) -> RocksDbStateStoreWriteTransaction<'_, TAddr> {
         let timer = Instant::now();
         let mut write_opts = WriteOptions::default();
         // A synced commit fsyncs the WAL before returning, which also makes every earlier commit durable.
@@ -320,6 +342,9 @@ impl<TAddr: NodeAddressable> RocksDbStateStore<TAddr, TransactionDB> {
         // Consensus and the GC tasks write concurrently. A lock-order cycle between them fails the transaction that
         // closes it with `Busy` as soon as the cycle forms.
         tx_opts.set_deadlock_detect(true);
+        if let Some(timeout_ms) = lock_timeout_ms {
+            tx_opts.set_lock_timeout(timeout_ms);
+        }
         let tx = self.db.transaction_opt(&write_opts, &tx_opts);
         let tx = RocksDbStateStoreWriteTransaction::new(&self.db, tx, &self.pending, &self.options);
         let elapsed = timer.elapsed();
@@ -368,6 +393,7 @@ impl<TAddr, DB> Clone for RocksDbStateStore<TAddr, DB> {
         Self {
             db: self.db.clone(),
             pending: self.pending.clone(),
+            diagnostic_append_lock: self.diagnostic_append_lock.clone(),
             _addr: PhantomData,
             options: self.options.clone(),
             memory_budget: self.memory_budget.clone(),

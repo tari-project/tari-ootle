@@ -44,14 +44,16 @@ impl BlockLocks {
     }
 
     pub fn from_record(record: BlockLockSet) -> Self {
+        let mut substates = IndexMap::<SubstateId, Vec<SubstateLock>>::new();
+        for grants in record.substates {
+            if !grants.locks.is_empty() {
+                substates.entry(grants.substate_id).or_default().extend(grants.locks);
+            }
+        }
         Self {
             epoch: record.block_epoch,
             height: record.block_height,
-            substates: record
-                .substates
-                .into_iter()
-                .map(|grants| (grants.substate_id, grants.locks))
-                .collect(),
+            substates,
         }
     }
 }
@@ -115,8 +117,12 @@ impl LockTable {
     }
 
     /// Sets the locks `block_id` holds, replacing any it held before.
-    pub fn insert_block(&mut self, block_id: BlockId, locks: BlockLocks) {
+    pub fn insert_block(&mut self, block_id: BlockId, mut locks: BlockLocks) {
         self.remove_block(&block_id);
+        locks.substates.retain(|_, substate_locks| !substate_locks.is_empty());
+        if locks.substates.is_empty() {
+            return;
+        }
         for (substate_id, substate_locks) in &locks.substates {
             push_unique(self.by_substate.entry(substate_id.clone()).or_default(), block_id);
             for lock in substate_locks {
@@ -191,5 +197,53 @@ where
         if entries.is_empty() {
             index.remove(key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_ootle_common_types::{SubstateLockType, SubstateVersion};
+    use tari_template_lib_types::{ComponentAddress, ObjectKey};
+
+    use super::*;
+
+    fn substate_id(seed: u8) -> SubstateId {
+        SubstateId::Component(ComponentAddress::from_array([seed; ObjectKey::LENGTH]))
+    }
+
+    #[test]
+    fn insert_block_drops_empty_grants_and_does_not_retain_empty_blocks() {
+        let mut table = LockTable::default();
+        let block_id = BlockId::new([1u8; 32]);
+        let s1 = substate_id(1);
+        let s2 = substate_id(2);
+        let tx_id = TransactionId::new([9u8; 32]);
+
+        table.insert_block(block_id, BlockLocks {
+            epoch: Epoch(1),
+            height: NodeHeight(5),
+            substates: IndexMap::new(),
+        });
+        assert!(table.block(&block_id).is_none());
+
+        table.insert_block(block_id, BlockLocks {
+            epoch: Epoch(1),
+            height: NodeHeight(5),
+            substates: IndexMap::from([(s1.clone(), Vec::new())]),
+        });
+        assert!(table.block(&block_id).is_none());
+        assert!(table.blocks_locking_substate(&s1).next().is_none());
+
+        // Mixed empty + non-empty grants: only the non-empty grant is indexed, and releasing it removes the block.
+        let lock = SubstateLock::new(tx_id, SubstateVersion::ZERO, SubstateLockType::Write, false);
+        table.insert_block(block_id, BlockLocks {
+            epoch: Epoch(1),
+            height: NodeHeight(5),
+            substates: IndexMap::from([(s1.clone(), Vec::new()), (s2.clone(), vec![lock])]),
+        });
+        assert!(table.blocks_locking_substate(&s1).next().is_none());
+        assert_eq!(table.blocks_locking_substate(&s2).count(), 1);
+        assert_eq!(table.release([&tx_id]), vec![block_id]);
+        assert!(table.block(&block_id).is_none());
     }
 }

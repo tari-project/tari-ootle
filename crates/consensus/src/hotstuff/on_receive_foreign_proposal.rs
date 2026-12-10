@@ -346,6 +346,9 @@ where TConsensusSpec: ConsensusSpec
                     let Some(block) = Block::get(tx, &block_id).optional()? else {
                         return Ok(None);
                     };
+                    if !block.is_committed() || block.is_dummy() || block.is_genesis() {
+                        return Ok(None);
+                    }
                     let commit_qc = block.get_commit_qc(tx)?;
                     let block_pledge = block.get_block_pledge(tx, for_shard_group)?;
 
@@ -361,7 +364,7 @@ where TConsensusSpec: ConsensusSpec
                 else {
                     warn!(
                         target: LOG_TARGET,
-                        "FOREIGN PROPOSAL[{}]: Requested block {} not found. Ignoring.",
+                        "FOREIGN PROPOSAL[{}]: Requested block {} not found or not committed. Ignoring.",
                         for_shard_group,
                         block_id,
                     );
@@ -566,7 +569,7 @@ where
     Ok(())
 }
 
-fn validate_foreign_proposal(
+pub(super) fn validate_foreign_proposal(
     proposal: &ForeignProposal,
     local_committee_info: &CommitteeInfo,
 ) -> Result<(), ProposalValidationError> {
@@ -574,7 +577,7 @@ fn validate_foreign_proposal(
     // TODO: these should be in the validator helper module.
     let epoch = local_committee_info.epoch();
     let window = Epoch(FOREIGN_PROPOSAL_EPOCH_WINDOW);
-    let epoch_range = epoch.saturating_sub(window)..=epoch + window;
+    let epoch_range = epoch.saturating_sub(window)..=epoch.saturating_add(window);
 
     if !epoch_range.contains(&proposal.epoch()) {
         warn!(
@@ -1514,6 +1517,399 @@ mod tests {
             let (is_recorded, stored) = record(self_proposal);
             assert!(!is_recorded);
             assert!(stored.is_none(), "{stored:?}");
+        }
+
+        mod request_serving {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            };
+
+            use tari_consensus_types::{
+                ProposalCertificate,
+                ShardGroupAccumulatedData,
+                ToSignatureMessage,
+                ValidatorSchnorrSignature,
+            };
+            use tari_crypto::ristretto::RistrettoPublicKey;
+            use tari_engine_types::{creation_check::CreationCheck, substate::Substate};
+            use tari_epoch_manager::{EpochManagerError, EpochManagerEvent, PendingActivation};
+            use tari_ootle_common_types::{
+                ExtraData,
+                NodeHeight,
+                ProtocolVersion,
+                SubstateAddress,
+                SubstateRequirement,
+                ValidatorSetHash,
+            };
+            use tari_ootle_storage::{
+                StorageError,
+                consensus_models::{BlockCommands, BlockHeader, LockedEpoch, TransactionExecution},
+                global::models::ValidatorNode,
+            };
+            use tari_ootle_transaction::{Network, Transaction};
+            use tari_sidechain::QuorumDecision;
+            use tari_state_tree::ValidatorSetCommitteeProof;
+            use tari_template_lib_types::crypto::{RistrettoPublicKeyBytes, SchnorrSignatureBytes};
+            use tokio::sync::broadcast;
+
+            use super::*;
+            use crate::{
+                leader_selection::SmoothWeightedRoundRobin,
+                traits::{
+                    BlockTransactionExecutor,
+                    BlockTransactionExecutorError,
+                    BlockTransactionValidator,
+                    CertificateStore,
+                    InboundMessaging,
+                    InboundMessagingError,
+                    OutboundMessagingError,
+                    PresyncStatus,
+                    SyncManager,
+                    SyncStatus,
+                    UncommittedChainTemplates,
+                    ValidatorSignatureVerifierService,
+                    ValidatorSignerService,
+                    hooks::NoopHooks,
+                },
+            };
+
+            type TestAddr = RistrettoPublicKeyBytes;
+            type TestStore = RocksDbStateStore<TestAddr>;
+
+            #[derive(Clone)]
+            struct CountingOutbound(Arc<AtomicUsize>);
+
+            impl OutboundMessaging for CountingOutbound {
+                type Addr = TestAddr;
+
+                fn encoded_len(&self, _message: &HotstuffMessage) -> usize {
+                    0
+                }
+
+                async fn send_self<T: Into<HotstuffMessage> + Send>(
+                    &mut self,
+                    _message: T,
+                ) -> Result<(), OutboundMessagingError> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+
+                async fn send<T: Into<HotstuffMessage> + Send>(
+                    &mut self,
+                    _to: Self::Addr,
+                    _message: T,
+                ) -> Result<(), OutboundMessagingError> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+
+                async fn multicast<T, I>(&mut self, _addresses: I, _message: T) -> Result<(), OutboundMessagingError>
+                where
+                    I: IntoIterator<Item = Self::Addr> + Send,
+                    T: Into<HotstuffMessage> + Send,
+                {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+
+                async fn broadcast<T>(&mut self, _message: T) -> Result<(), OutboundMessagingError>
+                where T: Into<HotstuffMessage> + Send {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            }
+
+            #[derive(Clone)]
+            struct Stub;
+
+            impl BlockTransactionExecutor<TestStore> for Stub {
+                fn execute(
+                    &self,
+                    _transaction: &Transaction,
+                    _locked_epoch: LockedEpoch,
+                    _input_fanout: u32,
+                    _resolved_inputs: &HashMap<SubstateRequirement, Substate>,
+                    _templates: &UncommittedChainTemplates,
+                    _creation_check: &dyn CreationCheck,
+                ) -> Result<TransactionExecution, BlockTransactionExecutorError> {
+                    unimplemented!()
+                }
+            }
+            impl BlockTransactionValidator for Stub {
+                type Error = ProposalValidationError;
+
+                fn validate_full(&self, _epoch: Epoch, _tx: &Transaction) -> Result<(), Self::Error> {
+                    unimplemented!()
+                }
+
+                fn validate_epoch(&self, _epoch: Epoch, _tx: &Transaction) -> Result<(), Self::Error> {
+                    unimplemented!()
+                }
+            }
+            impl ValidatorSignatureVerifierService for Stub {}
+            impl ValidatorSignerService for Stub {
+                fn sign<M: ToSignatureMessage>(&self, _message: &M) -> ValidatorSchnorrSignature {
+                    unimplemented!()
+                }
+
+                fn public_key(&self) -> &RistrettoPublicKey {
+                    unimplemented!()
+                }
+            }
+            impl SyncManager for Stub {
+                type Error = HotStuffError;
+
+                async fn check_sync(&self) -> Result<SyncStatus, Self::Error> {
+                    unimplemented!()
+                }
+
+                async fn sync(&mut self, _target_epoch: Option<Epoch>) -> Result<(), Self::Error> {
+                    unimplemented!()
+                }
+
+                async fn presync(&mut self, _sg: ShardGroup, _epoch: Epoch) -> Result<PresyncStatus, Self::Error> {
+                    unimplemented!()
+                }
+            }
+            impl InboundMessaging for Stub {
+                type Addr = TestAddr;
+
+                async fn next_message(
+                    &mut self,
+                ) -> Option<Result<(Self::Addr, HotstuffMessage), InboundMessagingError>> {
+                    unimplemented!()
+                }
+            }
+            impl EpochManagerReader for Stub {
+                type Addr = TestAddr;
+
+                fn subscribe(&self) -> broadcast::Receiver<EpochManagerEvent> {
+                    unimplemented!()
+                }
+
+                async fn wait_for_initial_scanning_to_complete(&self) -> Result<(), EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_all_validator_nodes(
+                    &self,
+                    _epoch: Epoch,
+                ) -> Result<Vec<ValidatorNode<Self::Addr>>, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_committee_info_by_validator_address(
+                    &self,
+                    _epoch: Epoch,
+                    _addr: &Self::Addr,
+                ) -> Result<CommitteeInfo, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_committee_for_substate(
+                    &self,
+                    _epoch: Epoch,
+                    _sub: SubstateAddress,
+                ) -> Result<Arc<tari_ootle_common_types::committee::Committee<Self::Addr>>, EpochManagerError>
+                {
+                    unimplemented!()
+                }
+
+                async fn get_validator_node_by_public_key(
+                    &self,
+                    _epoch: Epoch,
+                    _pk: RistrettoPublicKeyBytes,
+                ) -> Result<ValidatorNode<Self::Addr>, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_our_validator_node(
+                    &self,
+                    _epoch: Epoch,
+                ) -> Result<ValidatorNode<Self::Addr>, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_local_committee_info(&self, _epoch: Epoch) -> Result<CommitteeInfo, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_committee_info(
+                    &self,
+                    _epoch: Epoch,
+                    _sg: ShardGroup,
+                ) -> Result<CommitteeInfo, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_committee_info_for_substate(
+                    &self,
+                    _epoch: Epoch,
+                    _sub: SubstateAddress,
+                ) -> Result<CommitteeInfo, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn current_epoch(&self) -> Result<Epoch, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_current_epoch_hash(&self) -> Result<FixedHash, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_epoch_hash(&self, _epoch: Epoch) -> Result<FixedHash, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_validator_set_hash(&self, _epoch: Epoch) -> Result<ValidatorSetHash, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_validator_set_committee_proof(
+                    &self,
+                    _epoch: Epoch,
+                    _sg: ShardGroup,
+                ) -> Result<ValidatorSetCommitteeProof, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_num_committees(&self, _epoch: Epoch) -> Result<u32, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_committee_by_shard_group(
+                    &self,
+                    _epoch: Epoch,
+                    _sg: ShardGroup,
+                ) -> Result<Arc<tari_ootle_common_types::committee::Committee<Self::Addr>>, EpochManagerError>
+                {
+                    unimplemented!()
+                }
+
+                async fn get_committees_overlapping_shard_group(
+                    &self,
+                    _epoch: Epoch,
+                    _sg: ShardGroup,
+                ) -> Result<
+                    HashMap<ShardGroup, tari_ootle_common_types::committee::Committee<Self::Addr>>,
+                    EpochManagerError,
+                > {
+                    unimplemented!()
+                }
+
+                async fn get_random_committee_member(
+                    &self,
+                    _epoch: Epoch,
+                    _sg: Option<ShardGroup>,
+                    _excl: HashSet<Self::Addr>,
+                ) -> Result<ValidatorNode<Self::Addr>, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn lock_epoch(&self, _epoch: Epoch) -> Result<(), EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_observed_epoch_hash(&self, _epoch: Epoch) -> Result<Option<FixedHash>, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_birthday_epoch(&self) -> Result<Option<Epoch>, EpochManagerError> {
+                    unimplemented!()
+                }
+
+                async fn get_pending_activation(&self) -> Result<Option<PendingActivation>, EpochManagerError> {
+                    unimplemented!()
+                }
+            }
+
+            #[derive(Clone)]
+            struct ReqSpec;
+
+            impl ConsensusSpec for ReqSpec {
+                type Addr = TestAddr;
+                type EpochManager = Stub;
+                type Hooks = NoopHooks;
+                type InboundMessaging = Stub;
+                type LeaderStrategy = SmoothWeightedRoundRobin;
+                type OutboundMessaging = CountingOutbound;
+                type SignerService = Stub;
+                type StateStore = TestStore;
+                type SyncManager = Stub;
+                type TransactionExecutor = Stub;
+                type TransactionValidator = Stub;
+            }
+
+            #[tokio::test]
+            async fn handle_requested_task_ignores_uncommitted_stored_block_without_error() {
+                let tmp = tempfile::tempdir().unwrap();
+                let store = TestStore::open(tmp.path(), DatabaseOptions::default()).unwrap();
+                let zero = Block::zero_block(Network::LocalNet, NumPreshards::P64);
+                let justify = ProposalCertificate::new(
+                    *zero.id().hash(),
+                    *zero.id(),
+                    zero.height(),
+                    zero.epoch(),
+                    ShardGroup::new(0, 31),
+                    ProposalCertificate::genesis_signatures(),
+                    QuorumDecision::Accept,
+                );
+                let mut header = BlockHeader::create_unsigned(
+                    Network::LocalNet,
+                    ProtocolVersion::V0,
+                    *zero.id(),
+                    justify.calculate_id(),
+                    None,
+                    NodeHeight(1),
+                    Epoch::zero(),
+                    ShardGroup::new(0, 31),
+                    RistrettoPublicKeyBytes::default(),
+                    FixedHash::zero(),
+                    &BlockCommands::empty(),
+                    0,
+                    0,
+                    FixedHash::zero(),
+                    ShardGroupAccumulatedData::default(),
+                    ExtraData::new(),
+                )
+                .unwrap();
+                header.set_signature(SchnorrSignatureBytes::zero());
+                let uncommitted = Block::new(header, justify, BlockCommands::empty(), None);
+                let uncommitted_id = *uncommitted.id();
+
+                store
+                    .with_write_tx(|tx| {
+                        zero.justify().save(tx)?;
+                        zero.insert(tx)?;
+                        uncommitted.justify().save(tx)?;
+                        uncommitted.insert(tx)?;
+                        Ok::<_, StorageError>(())
+                    })
+                    .unwrap();
+
+                let sent = Arc::new(AtomicUsize::new(0));
+                let outbound = CountingOutbound(sent.clone());
+                let res = OnReceiveForeignProposalHandler::<ReqSpec>::handle_requested_task(
+                    store,
+                    outbound,
+                    RistrettoPublicKeyBytes::default(),
+                    ForeignProposalRequestMessage::ByBlockId {
+                        block_id: uncommitted_id,
+                        for_shard_group: foreign_shard_group(),
+                        epoch: Epoch::zero(),
+                    },
+                )
+                .await;
+
+                assert!(
+                    res.is_ok(),
+                    "requesting an uncommitted block must be ignored cleanly rather than failing with StorageError: \
+                     {res:?}"
+                );
+                assert_eq!(sent.load(Ordering::SeqCst), 0);
+            }
         }
     }
 }

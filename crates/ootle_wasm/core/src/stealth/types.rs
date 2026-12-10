@@ -174,6 +174,9 @@ pub(crate) fn decode_public_key(hex_str: &str, field: &'static str) -> Result<Ri
 }
 
 fn decode_fixed_hex<const N: usize>(hex_str: &str, field: &'static str) -> Result<[u8; N], OotleWasmError> {
+    if !hex_str.len().is_multiple_of(2) {
+        return Err(OotleWasmError::InvalidHex(hex::FromHexError::OddLength));
+    }
     if hex_str.len() != N * 2 {
         return Err(OotleWasmError::InvalidByteLength {
             field,
@@ -184,4 +187,37 @@ fn decode_fixed_hex<const N: usize>(hex_str: &str, field: &'static str) -> Resul
     let mut out = [0u8; N];
     hex::decode_to_slice(hex_str, &mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_fixed_hex_rejects_odd_length_as_invalid_hex() {
+        let odd_65 = "0".repeat(65);
+        let err = decode_fixed_hex::<32>(&odd_65, "mask").unwrap_err();
+        assert!(
+            matches!(err, OotleWasmError::InvalidHex(hex::FromHexError::OddLength)),
+            "expected InvalidHex(OddLength), got {err:?}"
+        );
+
+        let odd_3 = "abc";
+        let err = decode_fixed_hex::<32>(odd_3, "mask").unwrap_err();
+        assert!(
+            matches!(err, OotleWasmError::InvalidHex(hex::FromHexError::OddLength)),
+            "expected InvalidHex(OddLength), got {err:?}"
+        );
+
+        let short_even = "00".repeat(31);
+        let err = decode_fixed_hex::<32>(&short_even, "mask").unwrap_err();
+        assert!(
+            matches!(err, OotleWasmError::InvalidByteLength {
+                field: "mask",
+                expected: 32,
+                got: 31
+            }),
+            "expected InvalidByteLength 31, got {err:?}"
+        );
+    }
 }

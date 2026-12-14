@@ -15,6 +15,8 @@ use tari_common_types::types::PrivateKey;
 use tari_consensus_types::{Decision, PcId, ProposalCertificate, ShardGroupAccumulatedData};
 use tari_crypto::{ristretto::RistrettoPublicKey, tari_utilities::epoch_time::EpochTime};
 use tari_engine_types::{
+    ValidatorFeePool,
+    ValidatorFeeWithdrawal,
     commit_result::{AbortReason, ExecuteResult, FeeIntentFallback, FinalizeResult, RejectReason, TransactionResult},
     component::{Component, ComponentBody, ComponentHeader},
     creation_check::CreationCheck,
@@ -36,8 +38,10 @@ use tari_ootle_common_types::{
     VersionedSubstateId,
     VotePower,
     committee::CommitteeInfo,
+    derive_fee_pool_address,
 };
 use tari_ootle_storage::{
+    EpochCleanupStep,
     StateStore,
     StateStoreReadTransaction,
     StateStoreWriteTransaction,
@@ -86,6 +90,7 @@ use tempfile::TempDir;
 use super::LocalCommandValidator;
 use crate::{
     hotstuff::{
+        apply_leader_fee_to_substate_store,
         block_change_set::ProposedBlockChangeSet,
         command_derivation::pin_new_transaction,
         command_sequencer::{BlockTotals, CommandSequencer, Sequencing},
@@ -103,6 +108,8 @@ use crate::{
 const NETWORK: Network = Network::LocalNet;
 const NUM_PRESHARDS: NumPreshards = NumPreshards::P256;
 const FEE: u64 = 1_900;
+/// What a scripted fee claim withdraws from each validator fee pool it writes.
+const FEE_CLAIM: u64 = 500;
 
 type TestStore = RocksDbStateStore<String>;
 
@@ -187,12 +194,24 @@ impl BlockTransactionExecutor<TestStore> for ScriptedExecutor {
         let receipt = SubstateId::TransactionReceipt(TransactionReceiptAddress::from(id));
         let mut diff = SubstateDiff::new();
         let mut outputs = Vec::new();
+        let mut fee_withdrawals = Vec::new();
         for input in inputs.iter().filter(|input| input.lock_type().is_write()) {
             let id = input.versioned_substate_id();
+            // A fee claim withdraws from the pool in place, as the engine's claim does
+            if let SubstateId::ValidatorFeePool(address) = id.substate_id() {
+                fee_withdrawals.push(ValidatorFeeWithdrawal {
+                    address: *address,
+                    amount: FEE_CLAIM,
+                });
+                continue;
+            }
             diff.down(id.substate_id().clone(), id.version());
             let next = id.to_next_version();
             diff.up(next.substate_id().clone(), component(next.version()));
             outputs.push(next);
+        }
+        if !fee_withdrawals.is_empty() {
+            diff.set_once_fee_withdrawals(fee_withdrawals);
         }
         for id in script.extra_downs {
             diff.down(id.substate_id().clone(), id.version());
@@ -369,6 +388,70 @@ impl Replica {
             version: SubstateVersion::ZERO,
             substate_or_hash: component_value().into(),
         });
+        self.store
+            .with_write_tx(|tx| SubstateRecord::commit_batch(tx, batch))
+            .unwrap();
+    }
+
+    /// Commits version zero of the validator fee pool of `claim_key` at the start of this replica's shard group,
+    /// where the leader fees of its blocks are deposited, holding `amount`.
+    fn add_fee_pool(&self, claim_key: &RistrettoPublicKeyBytes, amount: u64) -> SubstateId {
+        let shard = self.committee.shard_group().start();
+        let id = SubstateId::from(derive_fee_pool_address(claim_key, NUM_PRESHARDS, shard).unwrap());
+        let mut batch = SubstateUpdateBatch::new(NETWORK, Epoch::zero());
+        batch.with_transition(shard, 0).push(SubstateTransition::Up {
+            id: id.clone(),
+            version: SubstateVersion::ZERO,
+            substate_or_hash: SubstateValue::from(ValidatorFeePool::new(*claim_key, amount)).into(),
+        });
+        self.store
+            .with_write_tx(|tx| SubstateRecord::commit_batch(tx, batch))
+            .unwrap();
+        id
+    }
+
+    /// Stores the deposit of `leader_fee` into the fee pool of `claim_key` as a change the parent block made, as the
+    /// leader of a fee-paying block does when the block ends.
+    fn deposit_leader_fee_in_parent(&self, claim_key: &RistrettoPublicKeyBytes, leader_fee: u64) {
+        let parent = self.parent.as_leaf();
+        let shard = self.committee.shard_group().start();
+        self.store
+            .with_write_tx(|tx| {
+                let mut substate_store = PendingSubstateStore::init(&**tx, parent, NUM_PRESHARDS)?;
+                apply_leader_fee_to_substate_store(&mut substate_store, claim_key, NUM_PRESHARDS, shard, leader_fee)
+                    .unwrap();
+                let (changes, _) = substate_store.into_parts();
+                tx.block_diffs_insert(parent.block_id(), &changes)
+            })
+            .unwrap();
+    }
+
+    /// Commits the deposit of `leader_fee` into the fee pool of `claim_key`, as a committed block that deposited it
+    /// would.
+    fn commit_leader_fee_deposit(&self, claim_key: &RistrettoPublicKeyBytes, leader_fee: u64) {
+        let shard = self.committee.shard_group().start();
+        let changes = self
+            .store
+            .with_read_tx(|tx| {
+                let mut substate_store = PendingSubstateStore::init(tx, self.parent.as_leaf(), NUM_PRESHARDS)?;
+                apply_leader_fee_to_substate_store(&mut substate_store, claim_key, NUM_PRESHARDS, shard, leader_fee)
+                    .unwrap();
+                let (changes, _) = substate_store.into_parts();
+                Ok::<_, StorageError>(changes)
+            })
+            .unwrap();
+        let mut batch = SubstateUpdateBatch::new(NETWORK, Epoch::zero());
+        let transitions = batch.with_transition(shard, 1);
+        for change in changes {
+            transitions.push(match change {
+                SubstateChange::Down { id, .. } => SubstateTransition::Down { id },
+                SubstateChange::Up { id, substate, .. } => SubstateTransition::Up {
+                    id,
+                    version: substate.version(),
+                    substate_or_hash: substate.into_substate_value().into(),
+                },
+            });
+        }
         self.store
             .with_write_tx(|tx| SubstateRecord::commit_batch(tx, batch))
             .unwrap();
@@ -2734,6 +2817,88 @@ mod local_accept_from_local_prepared {
         assert_eq!(proposal.pledge_bytes, 0);
         assert!(proposal.new_locks.is_empty(), "{:?}", proposal.new_locks);
     }
+
+    /// A leader fee deposit updates a validator fee pool in place without regard to its locks, so the version a
+    /// cross-shard fee claim locked when it prepared may be DOWN by the time the claim is accepted. The accept pledges
+    /// the version the claim locked, at its size.
+    #[test]
+    fn an_accept_whose_locked_fee_pool_was_updated_in_place_is_proposed_and_voted_for() {
+        assert_fee_claim_accepted_after(|replica, claim_key| {
+            replica.deposit_leader_fee_in_parent(claim_key, 2_000);
+        });
+    }
+
+    /// A claim can wait for its foreign pledges for longer than downed values are retained. The value of the version
+    /// it locked outlives the epoch cleanup that follows the deposit.
+    #[test]
+    fn an_accept_whose_locked_fee_pool_was_updated_in_place_and_garbage_collected_is_proposed_and_voted_for() {
+        assert_fee_claim_accepted_after(|replica, claim_key| {
+            replica.commit_leader_fee_deposit(claim_key, 2_000);
+            replica
+                .store
+                .with_write_tx(|tx| {
+                    tx.epoch_cleanup_step(Epoch(1_000), EpochCleanupStep::DownedSubstateValues, usize::MAX)
+                })
+                .unwrap();
+        });
+    }
+
+    /// Prepares a cross-shard claim on the replica's validator fee pool, has `supersede` replace the version it locked,
+    /// then checks a proposer accepts the claim as a commit that pledges the locked version and a validator votes for
+    /// it.
+    fn assert_fee_claim_accepted_after(supersede: impl FnOnce(&Replica, &RistrettoPublicKeyBytes)) {
+        let (local, foreign) = local_and_foreign_halves();
+        let replica = Replica::in_committee(local, 2);
+        let claim_key = RistrettoPublicKeyBytes::default();
+        let pool = replica.add_fee_pool(&claim_key, 1_000);
+        let foreign_input = component_id_in(foreign);
+        let id = replica.pool_transaction(1, &[&pool, &foreign_input], commits());
+        let prepare = multishard_atom(&replica.honest_new_multishard_command(&id));
+        replica.prepare_in_parent(&prepare);
+        let locked = VersionedSubstateId::new(pool.clone(), SubstateVersion::ZERO);
+        assert!(
+            prepare
+                .evidence
+                .get(&local)
+                .unwrap()
+                .all_pledged_inputs_iter()
+                .any(|(input, lock)| *input == pool && lock.version == locked.version()),
+            "the claim locks the pool's first version"
+        );
+        supersede(&replica, &claim_key);
+        replica.receive_input_pledges(&id, foreign, &[&foreign_input]);
+
+        let mut ready_rec = replica.pending_record(&id);
+        ready_rec
+            .evidence_mut()
+            .add_shard_group(foreign)
+            .set_prepare_qc(PcId::zero());
+        ready_rec.set_ready(true);
+
+        // The pool at the version the claim locked, and the fee resource every transaction reads
+        let pledged_bytes = tari_bor::encoded_len(&pool) +
+            tari_bor::encoded_len(&Substate::new(
+                SubstateVersion::ZERO,
+                ValidatorFeePool::new(claim_key, 1_000),
+            )) +
+            tari_bor::encoded_len(&tari_token()) +
+            tari_bor::encoded_len(&component(SubstateVersion::ZERO));
+        let proposal = propose_local_accept(&replica, ready_rec.clone(), usize::MAX);
+        let proposed = proposal.command.expect("proposes the LocalAccept");
+        assert!(
+            proposed.local_accept().is_some_and(|atom| atom.decision.is_commit()),
+            "{proposed}"
+        );
+        assert_eq!(proposal.pledge_bytes, pledged_bytes);
+
+        let evaluation = replica.evaluate_after(&[proposed], |change_set| {
+            change_set.set_next_transaction_update(ready_rec).unwrap();
+        });
+
+        assert_voted(&evaluation, TransactionPoolStage::LocalAccepted, true);
+        assert_eq!(evaluation.decisions, vec![Decision::Commit]);
+        assert_eq!(evaluation.pledge_bytes, proposal.pledge_bytes);
+    }
 }
 
 mod pending_execution_reuse {
@@ -3158,6 +3323,22 @@ mod locked_epoch {
 }
 
 mod some_accept {
+    use tari_ootle_storage::consensus_models::{
+        BlockHeaderMetadata,
+        BlockPledge,
+        CommandOrHash,
+        CommandsCommitProof,
+        ForeignProposal,
+    };
+    use tari_sidechain::{
+        CommitProofElement,
+        QcSignatures,
+        QuorumCertificate,
+        SidechainBlockCommitProof,
+        SidechainBlockHeader,
+        SignerBitmap,
+    };
+
     use super::*;
 
     fn aborted_after_local_accept() -> (Replica, TransactionPoolRecord) {
@@ -3323,6 +3504,153 @@ mod some_accept {
             "{:?}",
             evaluation.no_vote
         );
+    }
+
+    /// A foreign proposal from `foreign` whose only command is a LocalAccept of `atom`.
+    fn foreign_local_accept_proposal(foreign: ShardGroup, atom: MultiShardAtom) -> ForeignProposal {
+        let metadata = BlockHeaderMetadata {
+            total_leader_fee: 0,
+            timestamp: 0,
+            extra_data: ExtraData::new(),
+            timeout_certificate_id: None,
+            is_dummy: false,
+        };
+        let header = SidechainBlockHeader {
+            network: NETWORK.as_byte(),
+            protocol_version: 0,
+            parent_id: Default::default(),
+            justify_id: Default::default(),
+            height: 1,
+            epoch: 0,
+            epoch_hash: Default::default(),
+            shard_group: tari_sidechain::ShardGroup {
+                start: foreign.start().as_u32(),
+                end_inclusive: foreign.end().as_u32(),
+            },
+            proposed_by: Default::default(),
+            state_merkle_root: Default::default(),
+            command_merkle_root: Default::default(),
+            transaction_merkle_root: Default::default(),
+            signature: Default::default(),
+            accumulated_data: Default::default(),
+            metadata_hash: metadata.calculate_hash(),
+        };
+        let proof_elements = vec![CommitProofElement::QuorumCertificate(QuorumCertificate {
+            header_hash: header.calculate_hash(),
+            parent_id: header.parent_id,
+            protocol_version: header.protocol_version,
+            epoch: header.epoch,
+            height: header.height,
+            signatures: QcSignatures::Schnorr {
+                signers: SignerBitmap::from_indices(1, [0]).unwrap(),
+                signatures: vec![],
+            },
+            decision: QuorumDecision::Accept,
+        })];
+        let commit_proof = CommandsCommitProof::new_latest(
+            vec![CommandOrHash::Command(Command::LocalAccept(atom))],
+            SidechainBlockCommitProof { header, proof_elements },
+        );
+        ForeignProposal::new(commit_proof, BlockPledge::default(), metadata)
+    }
+
+    #[test]
+    fn a_some_accept_in_the_block_of_a_foreign_local_accept_commit_is_voted_for() {
+        let (mut replica, rec, abort) = prepared_cross_shard_creating_an_existing_output();
+        let id = *rec.id();
+        let prepared_evidence = rec.evidence().clone();
+        let (_, foreign) = local_and_foreign_halves();
+        let foreign_input = component_id_in(foreign);
+
+        replica
+            .store
+            .with_write_tx(|tx| {
+                tx.transaction_pool_add_pending_update(
+                    &replica.parent.as_leaf(),
+                    &TransactionPoolStatusUpdate::new(rec, true),
+                )
+            })
+            .unwrap();
+        replica.extend();
+        replica.accept_in_parent(&abort);
+
+        let mut foreign_evidence = prepared_evidence;
+        let foreign_sg_ev = foreign_evidence.add_shard_group(foreign);
+        foreign_sg_ev.insert_from_lock_intent(
+            VersionedSubstateIdLockIntent::write(
+                VersionedSubstateId::new(foreign_input.clone(), SubstateVersion::ZERO),
+                true,
+            )
+            .with_pledged_value(&component_value()),
+        );
+        foreign_sg_ev.insert_output(foreign_input, SubstateVersion::from(1));
+        let involved = NonZeroU64::new(foreign_evidence.num_shard_groups() as u64).unwrap();
+        let foreign_proposal = foreign_local_accept_proposal(foreign, MultiShardAtom {
+            id,
+            decision: Decision::Commit,
+            evidence: foreign_evidence,
+            transaction_fee: FEE,
+            leader_fee: Some(calculate_leader_fee(FEE, exhaust_burn(), involved)),
+            fee_intent_only: false,
+            locked_epoch: abort.locked_epoch.clone(),
+        });
+
+        let block = &replica.candidate;
+        let mut proposer_rec = replica.pending_record(&id);
+        let (proposed, replica_rec, no_vote) = replica
+            .store
+            .with_read_tx(|tx| {
+                // The proposer derives its SomeAccept from the stored record with the foreign proposal's update
+                // applied.
+                let mut substate_store = PendingSubstateStore::init(tx, block.as_leaf(), NUM_PRESHARDS)?;
+                let mut change_set = ProposedBlockChangeSet::new(block.as_leaf());
+                crate::hotstuff::foreign_proposal_processor::process_foreign_block(
+                    tx,
+                    &foreign_proposal,
+                    &replica.committee,
+                    &mut substate_store,
+                    &mut change_set,
+                )
+                .unwrap();
+                change_set.apply_transaction_update(&mut proposer_rec);
+                let proposed = proposer_rec.get_current_multi_shard_atom().unwrap();
+
+                // A replica reads the record from the change set the same foreign proposal updated.
+                let validator = LocalCommandValidator::new(&replica.manager, &replica.public_key);
+                let mut substate_store = PendingSubstateStore::init(tx, block.as_leaf(), NUM_PRESHARDS)?;
+                let mut change_set = ProposedBlockChangeSet::new(block.as_leaf());
+                crate::hotstuff::foreign_proposal_processor::process_foreign_block(
+                    tx,
+                    &foreign_proposal,
+                    &replica.committee,
+                    &mut substate_store,
+                    &mut change_set,
+                )
+                .unwrap();
+                let replica_rec = change_set
+                    .get_transaction_pool_record(tx, substate_store.parent_chain(), &id)
+                    .unwrap();
+                let no_vote = validator
+                    .evaluate_some_accept_command(
+                        tx,
+                        block,
+                        &proposed,
+                        &replica.committee,
+                        &mut substate_store,
+                        &mut change_set,
+                        &mut BlockTotals::default(),
+                    )
+                    .unwrap();
+                Ok::<_, StorageError>((proposed, replica_rec, no_vote))
+            })
+            .unwrap();
+
+        assert_eq!(proposed.decision, Decision::Abort(AbortReason::LockOutputsFailed));
+        assert!(no_vote.is_none(), "{no_vote:?}");
+        let foreign_ev = replica_rec.evidence().get(&foreign).unwrap();
+        assert!(foreign_ev.inputs().values().all(Option::is_none), "{foreign_ev:?}");
+        assert!(foreign_ev.outputs().is_empty(), "{foreign_ev:?}");
+        assert_eq!(*replica_rec.evidence(), proposed.evidence);
     }
 }
 

@@ -87,6 +87,7 @@ use tari_template_lib::{
         ProofRef,
         RecallResourceArg,
         ResourceAction,
+        ResourceDiscriminator,
         ResourceGetNonFungibleArg,
         ResourceRef,
         ResourceUpdateNonFungibleDataArg,
@@ -165,7 +166,7 @@ use super::{
     Runtime,
     RuntimeEvent,
     spend_script_execution::{SpendScriptExecution, StatementSpendView},
-    working_state::{WorkingState, reject_transient_values_in},
+    working_state::{AdmittedStealthTransfer, WorkingState, reject_transient_values_in},
 };
 use crate::{
     intrinsics,
@@ -178,7 +179,7 @@ use crate::{
         error::{ArgumentValidationError, LimitError},
         locking::{LockError, LockedSubstate},
         pay_fee::PayFee,
-        scope::{FrameWriteMode, PushCallFrame},
+        scope::{FrameWriteMode, HookFrame, PushCallFrame},
         tracker::{ComputeAllowance, FinalizedState, StateTracker},
     },
     state_store::StateReader,
@@ -697,7 +698,8 @@ impl<TStore: StateReader + Clone + 'static, TTemplateProvider: TemplateProvider<
         .into_iter()
         .collect();
 
-        if let Some(component) = auth_caller.component().copied() {
+        let acting_component = auth_caller.component().copied();
+        if let Some(component) = acting_component {
             self.invoke_modules_on_runtime_call("load_component")?;
             self.charge_component_load(component)?;
             let state = self.tracker.write_with(|state_mut| {
@@ -723,13 +725,18 @@ impl<TStore: StateReader + Clone + 'static, TTemplateProvider: TemplateProvider<
         })?;
 
         // The acting component never chose the hook code, so the hook's frame is confined to its own component
-        // state: it cannot act on any vault or resource it was handed, nor call out to a frame that could.
+        // state: it cannot act on any vault or resource it was handed, nor call out to a frame that could. It may
+        // read the vaults the acting component owns, which `check_component_scope` resolves through the scope of the
+        // acting component's frame, directly below the hook's.
         let ret = self.invoke_component_method(
             auth_hook.component_address,
             &auth_hook.method,
             args,
             Some(FrameWriteMode::OwnComponent),
-            Some(hook_arg_scope),
+            Some(HookFrame {
+                arg_scope: hook_arg_scope,
+                acting_component,
+            }),
         );
         if !resource_was_in_scope {
             self.tracker.write_with(|state_mut| {
@@ -826,15 +833,15 @@ impl<TStore: StateReader + Clone + 'static, TTemplateProvider: TemplateProvider<
         Runtime::new(Rc::new(self.clone()))
     }
 
-    /// Calls `method` on `component_address`. `arg_scope`, when given, is the callee frame's argument scope in
-    /// place of the one derived from `args`.
+    /// Calls `method` on `component_address`. `hook_frame`, when given, pushes the callee as a resource auth hook's
+    /// frame, with its argument scope in place of the one derived from `args`.
     fn invoke_component_method(
         &self,
         component_address: ComponentAddress,
         method: &str,
         args: Vec<Bytes>,
         restrict_frame_to: Option<FrameWriteMode>,
-        arg_scope: Option<IndexedWellKnownTypes>,
+        hook_frame: Option<HookFrame>,
     ) -> Result<IndexedValue, RuntimeError> {
         let call_runtime = self.for_nested_call();
 
@@ -845,7 +852,7 @@ impl<TStore: StateReader + Clone + 'static, TTemplateProvider: TemplateProvider<
             method,
             args.into_iter().map(InstructionArg::Literal).collect(),
             restrict_frame_to,
-            arg_scope,
+            hook_frame,
         )
         .map_err(|e| RuntimeError::CrossTemplateCallMethodError {
             component_address,
@@ -1095,16 +1102,18 @@ impl<TStore: StateReader + Clone + 'static, TTemplateProvider: TemplateProvider<
     /// - **script path** — the revealed leaf must be included under the output's committed `condition_root` (the
     ///   inclusion proof is verified exactly once, here), then the leaf is evaluated: an `AccessRule` leaf natively, a
     ///   `TemplateFunction` leaf as a read-only WASM predicate.
+    ///
+    /// Taking an [`AdmittedStealthTransfer`] means admission has run first: covenant predicates look claims up by
+    /// partition, and admission has already checked that each claim names a distinct input.
     fn verify_input_authorizations(
         &self,
         resource_address: ResourceAddressRef,
-        statement: &StealthTransferStatement,
+        transfer: &AdmittedStealthTransfer,
     ) -> Result<(), RuntimeError> {
+        let statement = transfer.statement();
         if statement.inputs_statement.inputs.is_empty() {
             return Ok(());
         }
-        // Covenant predicates look claims up by partition, so the claim list is bounded before any predicate runs.
-        stealth::validate_covenant_claims(statement)?;
         let resolved = self
             .tracker
             .read_with(|state| state.resolve_resource_address_ref(resource_address))?;
@@ -1392,19 +1401,33 @@ impl<TStore: StateReader + Clone + 'static, TTemplateProvider: TemplateProvider<
             .map_err(|e| RuntimeError::SpendScriptRejected { details: Box::new(e) })
     }
 
-    /// Charges for `ids` non-fungible ids an engine call moved from one container to another. The
-    /// count is read off the container that moved, so the charge follows the move it pays for, and
-    /// a transaction that cannot cover it fails out of compute having made that one move.
-    fn charge_non_fungible_ids_moved(&self, ids: usize) -> Result<(), RuntimeError> {
+    /// Charges for `items` discrete items (non-fungible ids or confidential commitments, see
+    /// [`ResourceContainer::discrete_items_held`]) an engine call is about to move from one container
+    /// to another. It must be charged before the move, with the count read off the arguments or the
+    /// container the move takes from, so a transaction that cannot cover it fails out of compute
+    /// having moved nothing. A fee intent that fails collects no fee, so any work it runs past its
+    /// credit goes unpaid, and the same transaction can be submitted again.
+    fn charge_discrete_items_moved(&self, items: usize) -> Result<(), RuntimeError> {
         self.tracker
-            .charge_native_execution(tari_engine_types::limits::non_fungible_move_points(ids as u64))
+            .charge_native_execution(tari_engine_types::limits::non_fungible_move_points(items as u64))
     }
 
-    /// Charges for `ids` non-fungible ids an engine call locked into a new proof. They move twice:
-    /// into the proof now, and back when the proof is dropped, explicitly or with its frame. Both
-    /// moves are charged here, since a frame's proofs can be dropped where no engine call is made.
-    fn charge_non_fungible_ids_locked(&self, ids: usize) -> Result<(), RuntimeError> {
-        self.charge_non_fungible_ids_moved(ids.saturating_mul(2))
+    /// Charges for `items` discrete items an engine call is about to lock into a new proof. They move
+    /// twice: into the proof now, and back when the proof is dropped, explicitly or with its frame.
+    /// Both moves are charged here, since a frame's proofs can be dropped where no engine call is made.
+    fn charge_discrete_items_locked(&self, items: usize) -> Result<(), RuntimeError> {
+        self.charge_discrete_items_moved(items.saturating_mul(2))
+    }
+
+    /// Reads a count off the vault `vault_id`, such as the discrete items a move out of it is about to
+    /// carry, so the move can be charged before it runs.
+    fn read_vault_with<T>(&self, vault_id: VaultId, f: impl FnOnce(&Vault) -> T) -> Result<T, RuntimeError> {
+        self.tracker.write_with(|state| {
+            let vault_lock = state.read_lock_substate(SubstateId::Vault(vault_id))?;
+            let value = f(state.get_vault(&vault_lock)?);
+            state.unlock_substate(vault_lock)?;
+            Ok(value)
+        })
     }
 
     /// Charges [`Self::charge_engine_arg`] for an argument's CBOR, then decodes it into the `Value`
@@ -2186,7 +2209,18 @@ where
                     self.invoke_resource_access_hook(auth_hook, auth_caller, ResourceAuthAction::Recall)?;
                 }
 
-                let (result, moved) = self.tracker.write_with(|state_mut| {
+                // Only public fungible and stealth vaults recall an amount, which carries no discrete item.
+                let moved = match &arg.resource {
+                    ResourceDiscriminator::Everything => {
+                        self.read_vault_with(arg.vault_id, Vault::discrete_items_held)?
+                    },
+                    ResourceDiscriminator::Fungible { .. } => 0,
+                    ResourceDiscriminator::NonFungible { tokens } => tokens.len(),
+                    ResourceDiscriminator::Confidential { commitments, .. } => commitments.len(),
+                };
+                self.charge_discrete_items_moved(moved)?;
+
+                self.tracker.write_with(|state_mut| {
                     let vault_lock = state_mut.write_lock_substate(arg.vault_id.into())?;
 
                     // The recall rule that authorized this action belongs to `resource_address`, so it may only
@@ -2208,18 +2242,14 @@ where
                     )?;
                     Self::emit_std_event("resource", "recall", resource_address, payload, state_mut)?;
 
-                    let moved = resource.non_fungible_token_ids().len();
                     let bucket_id = state_mut.id_provider()?.new_bucket_id()?;
                     state_mut.new_bucket(bucket_id, resource)?;
 
                     state_mut.unlock_substate(vault_lock)?;
 
                     let bucket = tari_template_lib::models::Bucket::from_id(bucket_id);
-                    Ok::<_, RuntimeError>((InvokeResult::encode(&bucket)?, moved))
-                })?;
-                self.charge_non_fungible_ids_moved(moved)?;
-
-                Ok(result)
+                    Ok(InvokeResult::encode(&bucket)?)
+                })
             },
             ResourceAction::GetNonFungible => {
                 let resource_address =
@@ -2581,11 +2611,24 @@ where
                 })?;
 
                 self.tracker.write_with(|state_mut| {
+                    let op = if arg.freeze {
+                        "FreezeStealthUtxo"
+                    } else {
+                        "UnfreezeStealthUtxo"
+                    };
                     for utxo in arg.utxos {
                         let id = SubstateId::Utxo(UtxoAddress::new(resource_address, utxo));
                         let locked = state_mut.write_lock_substate(id.clone())?;
 
                         let utxo_mut = state_mut.get_utxo_mut(&locked)?;
+                        if utxo_mut.is_burnt() {
+                            state_mut.unlock_substate(locked)?;
+                            return Err(RuntimeError::InvalidOpStealthUtxoBurnt {
+                                op,
+                                resource_address,
+                                utxo_id: utxo,
+                            });
+                        }
 
                         // Freeze is idempotent.
                         if arg.freeze {
@@ -2776,9 +2819,7 @@ where
         trace!(target: LOG_TARGET, "Vault invoke: {} {:?}", vault_ref, action,);
 
         // Check vault ownership if referencing an ID
-        if action.requires_write_access() &&
-            let Some(vault_id) = vault_ref.vault_id()
-        {
+        if let Some(vault_id) = vault_ref.vault_id() {
             self.tracker
                 .read_with(|state| state.check_component_scope(&vault_id.into(), action))?;
         }
@@ -2848,7 +2889,12 @@ where
 
                 self.authorize_vault_action(vault_id, ResourceAuthAction::Deposit, VaultFreezeFlag::Deposits)?;
 
-                let moved = self.tracker.write_with(move |state_mut| {
+                let moved = self
+                    .tracker
+                    .read_with(|state| Ok::<_, RuntimeError>(state.get_bucket(bucket_id)?.discrete_items_held()))?;
+                self.charge_discrete_items_moved(moved)?;
+
+                self.tracker.write_with(move |state_mut| {
                     let vault_lock = state_mut.write_lock_substate(SubstateId::Vault(vault_id))?;
                     let bucket = state_mut.take_bucket(bucket_id)?;
                     Self::check_bucket_is_unlocked("deposit", bucket_id, &bucket)?;
@@ -2859,15 +2905,12 @@ where
                     Self::emit_std_event("vault", "deposit", vault_id, payload, state_mut)?;
 
                     let vault_mut = state_mut.get_vault_mut(&vault_lock)?;
-
-                    let moved = bucket.non_fungible_ids().len();
                     vault_mut.deposit(bucket)?;
 
                     state_mut.unlock_substate(vault_lock)?;
 
-                    Ok::<_, RuntimeError>(moved)
+                    Ok::<_, RuntimeError>(())
                 })?;
-                self.charge_non_fungible_ids_moved(moved)?;
 
                 Ok(InvokeResult::unit())
             },
@@ -2923,7 +2966,17 @@ where
                         None
                     };
 
-                let (result, moved) = self.tracker.write_with(|state| {
+                // A confidential withdraw's container holds only the proof's output commitment, if it has one.
+                let moved = match &arg {
+                    VaultWithdrawArg::Fungible { amount } | VaultWithdrawArg::Stealth { amount } => {
+                        self.read_vault_with(vault_id, |vault| vault.discrete_items_in_amount(*amount))?
+                    },
+                    VaultWithdrawArg::NonFungible { ids } => ids.len(),
+                    VaultWithdrawArg::Confidential { proof } => usize::from(proof.output_proof.output.is_some()),
+                };
+                self.charge_discrete_items_moved(moved)?;
+
+                self.tracker.write_with(|state| {
                     let vault_lock = state.write_lock_substate(SubstateId::Vault(vault_id))?;
 
                     let vault_mut = state.get_vault_mut(&vault_lock)?;
@@ -2956,18 +3009,14 @@ where
 
                     Self::emit_std_event("vault", "withdraw", vault_id, payload, state)?;
 
-                    let moved = resource_container.non_fungible_token_ids().len();
                     let bucket_id = state.id_provider()?.new_bucket_id()?;
                     state.new_bucket(bucket_id, resource_container)?;
 
                     state.unlock_substate(vault_lock)?;
 
                     let bucket = tari_template_lib::models::Bucket::from_id(bucket_id);
-                    Ok::<_, RuntimeError>((InvokeResult::encode(&bucket)?, moved))
-                })?;
-                self.charge_non_fungible_ids_moved(moved)?;
-
-                Ok(result)
+                    Ok(InvokeResult::encode(&bucket)?)
+                })
             },
             VaultAction::GetBalance => {
                 let vault_id = vault_ref.vault_id().ok_or_else(|| RuntimeError::InvalidArgument {
@@ -3068,7 +3117,7 @@ where
                         // TARI has no view key, so the viewable-balance surcharge never applies to a fee payment.
                         self.tracker
                             .charge_native_execution(stealth::transfer_native_points(admitted.statement(), false))?;
-                        self.verify_input_authorizations(TARI_TOKEN.into(), admitted.statement())?;
+                        self.verify_input_authorizations(TARI_TOKEN.into(), &admitted)?;
                         Some(admitted)
                     },
                     None => None,
@@ -3147,21 +3196,20 @@ where
 
                 self.authorize_vault_action(vault_id, ResourceAuthAction::Withdraw, VaultFreezeFlag::Withdrawals)?;
 
-                let (result, locked) = self.tracker.write_with(|state| {
+                let locked = self.read_vault_with(vault_id, Vault::discrete_items_held)?;
+                self.charge_discrete_items_locked(locked)?;
+
+                self.tracker.write_with(|state| {
                     let vault_lock = state.write_lock_substate(SubstateId::Vault(vault_id))?;
                     let proof_id = state.id_provider()?.new_proof_id()?;
                     let vault_mut = state.get_vault_mut(&vault_lock)?;
                     let locked_funds = vault_mut.lock_all(vault_id)?;
-                    let locked = locked_funds.non_fungible_token_ids().len();
                     state.new_proof(proof_id, locked_funds)?;
 
                     state.unlock_substate(vault_lock)?;
 
-                    Ok::<_, RuntimeError>((InvokeResult::encode(&proof_id)?, locked))
-                })?;
-                self.charge_non_fungible_ids_locked(locked)?;
-
-                Ok(result)
+                    Ok(InvokeResult::encode(&proof_id)?)
+                })
             },
             VaultAction::CreateProofByFungibleAmount => {
                 let vault_id = vault_ref.vault_id().ok_or_else(|| RuntimeError::InvalidArgument {
@@ -3172,21 +3220,20 @@ where
 
                 self.authorize_vault_action(vault_id, ResourceAuthAction::Withdraw, VaultFreezeFlag::Withdrawals)?;
 
-                let (result, locked) = self.tracker.write_with(|state| {
+                let locked = self.read_vault_with(vault_id, |vault| vault.discrete_items_in_amount(arg.amount))?;
+                self.charge_discrete_items_locked(locked)?;
+
+                self.tracker.write_with(|state| {
                     let vault_lock = state.write_lock_substate(SubstateId::Vault(vault_id))?;
                     let proof_id = state.id_provider()?.new_proof_id()?;
                     let vault_mut = state.get_vault_mut(&vault_lock)?;
                     let locked_funds = vault_mut.lock_by_amount(vault_id, arg.amount)?;
-                    let locked = locked_funds.non_fungible_token_ids().len();
                     state.new_proof(proof_id, locked_funds)?;
 
                     state.unlock_substate(vault_lock)?;
 
-                    Ok::<_, RuntimeError>((InvokeResult::encode(&proof_id)?, locked))
-                })?;
-                self.charge_non_fungible_ids_locked(locked)?;
-
-                Ok(result)
+                    Ok(InvokeResult::encode(&proof_id)?)
+                })
             },
             VaultAction::CreateProofByNonFungibles => {
                 let vault_id = vault_ref.vault_id().ok_or_else(|| RuntimeError::InvalidArgument {
@@ -3197,21 +3244,19 @@ where
 
                 self.authorize_vault_action(vault_id, ResourceAuthAction::Withdraw, VaultFreezeFlag::Withdrawals)?;
 
-                let (result, locked) = self.tracker.write_with(|state| {
+                self.charge_discrete_items_locked(arg.ids.len())?;
+
+                self.tracker.write_with(|state| {
                     let vault_lock = state.write_lock_substate(SubstateId::Vault(vault_id))?;
                     let proof_id = state.id_provider()?.new_proof_id()?;
                     let vault_mut = state.get_vault_mut(&vault_lock)?;
                     let locked_funds = vault_mut.lock_by_non_fungible_ids(vault_id, arg.ids)?;
-                    let locked = locked_funds.non_fungible_token_ids().len();
                     state.new_proof(proof_id, locked_funds)?;
 
                     state.unlock_substate(vault_lock)?;
 
-                    Ok::<_, RuntimeError>((InvokeResult::encode(&proof_id)?, locked))
-                })?;
-                self.charge_non_fungible_ids_locked(locked)?;
-
-                Ok(result)
+                    Ok(InvokeResult::encode(&proof_id)?)
+                })
             },
             VaultAction::CreateProofByConfidentialResource => Err(RuntimeError::NotSupported {
                 details: "CreateProofByConfidentialResource not implemented".to_string(),
@@ -3320,19 +3365,20 @@ where
                     argument: "bucket_ref",
                     reason: "Take bucket action requires a bucket id".to_string(),
                 })?;
-                let amount = args.assert_one_arg()?;
+                let amount: Amount = args.assert_one_arg()?;
 
-                let (result, moved) = self.tracker.write_with(|state| {
+                let moved = self.tracker.read_with(|state| {
+                    Ok::<_, RuntimeError>(state.get_bucket(bucket_id)?.discrete_items_in_amount(amount))
+                })?;
+                self.charge_discrete_items_moved(moved)?;
+
+                self.tracker.write_with(|state| {
                     let bucket = state.get_bucket_mut(bucket_id)?;
                     let resource = bucket.take(amount)?;
-                    let moved = resource.non_fungible_token_ids().len();
                     let bucket_id = state.new_bucket_id()?;
                     state.new_bucket(bucket_id, resource)?;
-                    Ok::<_, RuntimeError>((InvokeResult::encode(&bucket_id)?, moved))
-                })?;
-                self.charge_non_fungible_ids_moved(moved)?;
-
-                Ok(result)
+                    Ok(InvokeResult::encode(&bucket_id)?)
+                })
             },
             BucketAction::TakeConfidential => {
                 let bucket_id = bucket_ref.bucket_id().ok_or_else(|| RuntimeError::InvalidArgument {
@@ -3394,19 +3440,20 @@ where
                     argument: "bucket_ref",
                     reason: "Join bucket action requires a bucket id".to_string(),
                 })?;
-                let other_bucket_id = args.assert_one_arg()?;
+                let other_bucket_id: BucketId = args.assert_one_arg()?;
 
-                let (result, moved) = self.tracker.write_with(|state| {
+                let moved = self.tracker.read_with(|state| {
+                    Ok::<_, RuntimeError>(state.get_bucket(other_bucket_id)?.discrete_items_held())
+                })?;
+                self.charge_discrete_items_moved(moved)?;
+
+                self.tracker.write_with(|state| {
                     let other_bucket = state.take_bucket(other_bucket_id)?;
                     Self::check_bucket_is_unlocked("join", other_bucket_id, &other_bucket)?;
-                    let moved = other_bucket.non_fungible_ids().len();
                     let bucket = state.get_bucket_mut(bucket_id)?;
                     bucket.join(other_bucket)?;
-                    Ok::<_, RuntimeError>((InvokeResult::encode(&bucket_id)?, moved))
-                })?;
-                self.charge_non_fungible_ids_moved(moved)?;
-
-                Ok(result)
+                    Ok(InvokeResult::encode(&bucket_id)?)
+                })
             },
             BucketAction::Burn => {
                 let bucket_id = bucket_ref.bucket_id().ok_or_else(|| RuntimeError::InvalidArgument {
@@ -3518,18 +3565,19 @@ where
                     self.invoke_resource_access_hook(auth_hook, auth_caller, ResourceAuthAction::Withdraw)?;
                 }
 
-                let (result, locked) = self.tracker.write_with(|state| {
+                let locked = self
+                    .tracker
+                    .read_with(|state| Ok::<_, RuntimeError>(state.get_bucket(bucket_id)?.discrete_items_held()))?;
+                self.charge_discrete_items_locked(locked)?;
+
+                self.tracker.write_with(|state| {
                     let locked_funds = state.get_bucket_mut(bucket_id)?.lock_all()?;
-                    let locked = locked_funds.non_fungible_token_ids().len();
 
                     let proof_id = state.id_provider()?.new_proof_id()?;
                     state.new_proof(proof_id, locked_funds)?;
 
-                    Ok::<_, RuntimeError>((InvokeResult::encode(&proof_id)?, locked))
-                })?;
-                self.charge_non_fungible_ids_locked(locked)?;
-
-                Ok(result)
+                    Ok(InvokeResult::encode(&proof_id)?)
+                })
             },
             BucketAction::GetNonFungibleIds => {
                 let bucket_id = bucket_ref.bucket_id().ok_or_else(|| RuntimeError::InvalidArgument {
@@ -4496,7 +4544,7 @@ where
         // their values to be in range; `execute_stealth_transfer` below range-proofs those same `statement` outputs.
         // Both run pre-commit in this one atomic call, so the two MUST stay coupled — decoupling them would reopen a
         // wraparound forgery in the covenant check.
-        self.verify_input_authorizations(resource_address.clone(), admitted.statement())?;
+        self.verify_input_authorizations(resource_address.clone(), &admitted)?;
 
         self.tracker.write_with_authorization(|state_mut| {
             let Some(container) =
@@ -4790,10 +4838,21 @@ fn validate_component_access_rule_methods(
     template_def: &TemplateDef,
 ) -> Result<(), RuntimeError> {
     for (name, _) in access_rules.method_access_rules_iter() {
-        if template_def.functions().iter().all(|f| f.name != *name) {
+        if template_def
+            .functions()
+            .iter()
+            .all(|f| !f.has_receiver() || f.name != *name)
+        {
+            let details = match template_def.functions().iter().find(|f| f.name == *name) {
+                Some(f) if f.is_migration() => {
+                    format!("'{name}' is a migration function; method access rules apply to component methods")
+                },
+                Some(_) => format!("'{name}' is a static function; method access rules apply to component methods"),
+                None => format!("No method '{name}' found in template"),
+            };
             return Err(RuntimeError::InvalidMethodAccessRule {
                 template_name: template_def.template_name().to_string(),
-                details: format!("No method '{}' found in template", name),
+                details,
             });
         }
     }
@@ -4832,7 +4891,7 @@ mod tests {
 
         fn get_template(&self, id: &TemplateAddress) -> Result<Option<Self::Template>, Self::Error> {
             Ok(tari_template_builtin::try_get_template_builtin(id)
-                .map(|code| crate::wasm::WasmModule::load_template_from_code(code).unwrap()))
+                .map(|code| crate::wasm::WasmModule::load(code).unwrap()))
         }
     }
 
@@ -5140,6 +5199,78 @@ mod tests {
     }
 
     #[test]
+    fn set_stealth_utxos_freeze_rejects_burnt_utxo() {
+        use tari_engine_types::{Utxo, resource::Resource};
+        use tari_template_lib::{args::SetFreezeStealthUtxosArg, types::UtxoId};
+
+        let runtime = runtime_with_blobs(Blobs::default());
+        let resource_address = ResourceAddress::new([21u8; 32].into());
+        let burnt_utxo_id = UtxoId::from_array([22u8; UtxoId::LENGTH]);
+        let burnt_address = UtxoAddress::new(resource_address, burnt_utxo_id);
+
+        let resource = Resource::new(
+            ResourceType::Stealth,
+            SubstateOwnerRule::None,
+            ResourceAccessRules::new().freezable(AccessRule::AllowAll, UpdateRule::Locked),
+            Metadata::new(),
+            None,
+            None,
+            0,
+            false,
+        );
+
+        runtime
+            .push_call_frame(
+                PushCallFrame::Static {
+                    template_address: TemplateAddress::default(),
+                    module_name: "Test".to_string(),
+                    arg_scope: IndexedWellKnownTypes::new(),
+                    entity_id: EntityId::default(),
+                },
+                None,
+            )
+            .unwrap();
+        runtime.tracker.write_with(|state| {
+            state.new_substate(resource_address, resource).unwrap();
+            state
+                .new_substate(burnt_address.clone(), Utxo {
+                    output: None,
+                    is_frozen: false,
+                })
+                .unwrap();
+        });
+
+        for (freeze, expected_op) in [(true, "FreezeStealthUtxo"), (false, "UnfreezeStealthUtxo")] {
+            let arg = EngineArgs::from(vec![
+                tari_bor::encode(&SetFreezeStealthUtxosArg {
+                    utxos: vec![burnt_utxo_id],
+                    freeze,
+                })
+                .unwrap()
+                .into(),
+            ]);
+            let err = runtime
+                .resource_invoke(
+                    ResourceRef::Ref(resource_address),
+                    ResourceAction::SetStealthUtxosFreeze,
+                    arg,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RuntimeError::InvalidOpStealthUtxoBurnt {
+                        op,
+                        resource_address: actual_res,
+                        utxo_id: actual_id,
+                    } if op == expected_op && actual_res == resource_address && actual_id == burnt_utxo_id
+                ),
+                "freeze={freeze} returned unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn confidential_withdraw_and_take_confidential_enforce_limits_before_substate_reads_and_auth() {
         let valid_proof = ConfidentialWithdrawProof::revealed_withdraw(Amount::new(1));
         let mut too_many_inputs = valid_proof.clone();
@@ -5270,6 +5401,125 @@ mod tests {
         });
 
         (runtime, vault_id, bucket_id)
+    }
+
+    /// A runtime whose current frame owns a confidential vault holding `count` commitments and a bucket holding `count`
+    /// others, enough that moving either set charges more than the fee intent's credit.
+    fn runtime_with_large_confidential_containers(
+        count: u32,
+    ) -> (
+        RuntimeInterfaceImpl<MemoryStateStore, DummyTemplateProvider>,
+        tari_template_lib::types::VaultId,
+        BucketId,
+    ) {
+        use tari_engine_types::{resource::Resource, vault::Vault};
+
+        let runtime = runtime_with_blobs(Blobs::default());
+        let resource_address = ResourceAddress::new([4u8; 32].into());
+        let vault_id = tari_template_lib::types::VaultId::new([5u8; 32].into());
+        let resource = Resource::new(
+            ResourceType::Confidential,
+            SubstateOwnerRule::None,
+            ResourceAccessRules::new(),
+            Metadata::new(),
+            None,
+            None,
+            0,
+            false,
+        );
+        let container = |seeds: std::ops::Range<u32>| {
+            let commitments = seeds.map(|i| {
+                let mut bytes = [0u8; 32];
+                bytes[..4].copy_from_slice(&i.to_le_bytes());
+                PedersenCommitmentBytes::from_array(bytes)
+            });
+            ResourceContainer::confidential(resource_address, commitments, Amount::zero())
+        };
+
+        runtime
+            .push_call_frame(
+                PushCallFrame::Static {
+                    template_address: TemplateAddress::default(),
+                    module_name: "Test".to_string(),
+                    arg_scope: IndexedWellKnownTypes::new(),
+                    entity_id: EntityId::default(),
+                },
+                None,
+            )
+            .unwrap();
+        let bucket_id = runtime.tracker.write_with(|state| {
+            state.new_substate(resource_address, resource).unwrap();
+            state.new_substate(vault_id, Vault::new(container(0..count))).unwrap();
+            let bucket_id = state.id_provider().unwrap().new_bucket_id().unwrap();
+            state.new_bucket(bucket_id, container(count..2 * count)).unwrap();
+            bucket_id
+        });
+
+        (runtime, vault_id, bucket_id)
+    }
+
+    /// The vault's discrete items held, and whether it has anything locked.
+    fn vault_items_and_locks(
+        runtime: &RuntimeInterfaceImpl<MemoryStateStore, DummyTemplateProvider>,
+        vault_id: tari_template_lib::types::VaultId,
+    ) -> (usize, bool) {
+        runtime
+            .read_vault_with(vault_id, |vault| {
+                (vault.discrete_items_held(), vault.has_locked_funds())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_proof_the_fee_intent_cannot_pay_for_locks_nothing() {
+        let count = 10_000;
+        let (runtime, vault_id, _) = runtime_with_large_confidential_containers(count);
+        assert!(
+            2 * limits::non_fungible_move_points(u64::from(count)) > limits::FREE_COMPUTE_GRACE_POINTS,
+            "the lock must cost more than the fee intent's credit"
+        );
+
+        let err = runtime
+            .vault_invoke(
+                VaultRef::Ref(vault_id),
+                VaultAction::CreateProofByResource,
+                EngineArgs::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::FeeIntentComputeExceeded { .. }),
+            "expected FeeIntentComputeExceeded, got {err:?}"
+        );
+        assert_eq!(
+            vault_items_and_locks(&runtime, vault_id),
+            (count as usize, false),
+            "a refused charge must leave every commitment in the vault unlocked"
+        );
+    }
+
+    #[test]
+    fn a_deposit_the_fee_intent_cannot_pay_for_moves_nothing() {
+        let count = 10_000;
+        let (runtime, vault_id, bucket_id) = runtime_with_large_confidential_containers(count);
+        assert!(
+            limits::non_fungible_move_points(u64::from(count)) > limits::FREE_COMPUTE_GRACE_POINTS,
+            "the deposit must cost more than the fee intent's credit"
+        );
+
+        let deposit_args = EngineArgs::from(vec![tari_bor::encode(&bucket_id).unwrap().into()]);
+        let err = runtime
+            .vault_invoke(VaultRef::Ref(vault_id), VaultAction::Deposit, deposit_args)
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::FeeIntentComputeExceeded { .. }),
+            "expected FeeIntentComputeExceeded, got {err:?}"
+        );
+        assert_eq!(vault_items_and_locks(&runtime, vault_id), (count as usize, false));
+        let bucket_items = runtime
+            .tracker
+            .read_with(|state| state.get_bucket(bucket_id).map(|bucket| bucket.discrete_items_held()))
+            .expect("a refused charge must leave the bucket in place");
+        assert_eq!(bucket_items, count as usize);
     }
 
     #[test]
@@ -5549,6 +5799,7 @@ mod tests {
                     component_lock,
                     arg_scope: Box::new(arg_scope),
                     entity_id,
+                    acting_component: None,
                 },
                 None,
             )
@@ -5614,6 +5865,518 @@ mod tests {
         runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
     }
 
+    const VAULT_READ_ACTIONS: [VaultAction; 6] = [
+        VaultAction::GetBalance,
+        VaultAction::GetLockedBalance,
+        VaultAction::GetResourceAddress,
+        VaultAction::GetNonFungibleIds,
+        VaultAction::GetCommitmentCount,
+        VaultAction::GetNonFungibles,
+    ];
+
+    struct VaultScopeFixture {
+        runtime: RuntimeInterfaceImpl<MemoryStateStore, DummyTemplateProvider>,
+        template_address: TemplateAddress,
+        resource_address: ResourceAddress,
+        vault_id: tari_template_lib::types::VaultId,
+        owner_entity: EntityId,
+        other_entity: EntityId,
+        owner_component: ComponentAddress,
+        owner_component_scope: IndexedWellKnownTypes,
+        other_component: ComponentAddress,
+    }
+
+    fn setup_vault_scope_fixture() -> VaultScopeFixture {
+        use tari_engine_types::{resource::Resource, vault::Vault};
+
+        let runtime = runtime_with_blobs(Blobs::default());
+        let template_address = TemplateAddress::from_array([12u8; 32]);
+        let resource_address = ResourceAddress::new([13u8; 32].into());
+        let vault_id = tari_template_lib::types::VaultId::new([14u8; 32].into());
+        let owner_entity = EntityId::default();
+        let other_entity = EntityId::new([3u8; EntityId::LENGTH]);
+        let other_component = create_test_component(&runtime, template_address, "Other", other_entity);
+
+        runtime
+            .push_call_frame(
+                PushCallFrame::Static {
+                    template_address,
+                    module_name: "Owner".to_string(),
+                    arg_scope: IndexedWellKnownTypes::new(),
+                    entity_id: owner_entity,
+                },
+                None,
+            )
+            .unwrap();
+        runtime.tracker.write_with(|state| {
+            let resource = Resource::new(
+                ResourceType::Fungible,
+                SubstateOwnerRule::None,
+                ResourceAccessRules::new(),
+                Metadata::new(),
+                None,
+                None,
+                6,
+                true,
+            );
+            state.new_substate(resource_address, resource).unwrap();
+            state
+                .new_substate(
+                    vault_id,
+                    Vault::new(ResourceContainer::public_fungible(resource_address, Amount::new(42))),
+                )
+                .unwrap();
+        });
+        let owner_state = tari_bor::to_value(&(vault_id, resource_address)).unwrap();
+        let owner_component_scope = IndexedWellKnownTypes::from_value(&owner_state).unwrap();
+        let owner_component = runtime
+            .tracker
+            .new_component(
+                owner_state,
+                SubstateOwnerRule::None,
+                ComponentAccessRules::new(),
+                None,
+                UpdateRule::Locked,
+                RulesUpdater::Locked,
+            )
+            .unwrap();
+        runtime
+            .pop_call_frame(&IndexedWellKnownTypes::from_value(&tari_bor::to_value(&owner_component).unwrap()).unwrap())
+            .unwrap();
+
+        VaultScopeFixture {
+            runtime,
+            template_address,
+            resource_address,
+            vault_id,
+            owner_entity,
+            other_entity,
+            owner_component,
+            owner_component_scope,
+            other_component,
+        }
+    }
+
+    #[test]
+    fn vault_read_actions_reject_out_of_scope_callers() {
+        let f = setup_vault_scope_fixture();
+
+        // 1. Static frame (including read-only context) without the vault in scope must fail with
+        //    NotInComponentContext.
+        for write_mode in [None, Some(FrameWriteMode::ReadOnly)] {
+            f.runtime
+                .push_call_frame(
+                    PushCallFrame::Static {
+                        template_address: f.template_address,
+                        module_name: "Attacker".to_string(),
+                        arg_scope: IndexedWellKnownTypes::new(),
+                        entity_id: f.other_entity,
+                    },
+                    write_mode,
+                )
+                .unwrap();
+            for action in VAULT_READ_ACTIONS {
+                let err = f
+                    .runtime
+                    .vault_invoke(VaultRef::Ref(f.vault_id), action, EngineArgs::default())
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        RuntimeError::NotInComponentContext {
+                            action: ActionIdent::Native(NativeAction::Vault(actual))
+                        } if std::mem::discriminant(&actual) == std::mem::discriminant(&action)
+                    ),
+                    "expected NotInComponentContext for {action:?} in mode {write_mode:?}, got {err:?}"
+                );
+            }
+            f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+        }
+
+        // 2. Non-owning component frame must fail with SubstateNotOwned.
+        let other_lock = f.runtime.lock_component(f.other_component, LockFlag::Read).unwrap();
+        f.runtime
+            .push_call_frame(
+                PushCallFrame::ForComponent {
+                    template_address: f.template_address,
+                    module_name: "Other".to_string(),
+                    component_scope: IndexedWellKnownTypes::new(),
+                    component_lock: other_lock,
+                    arg_scope: Box::new(IndexedWellKnownTypes::new()),
+                    entity_id: f.other_entity,
+                    acting_component: None,
+                },
+                None,
+            )
+            .unwrap();
+        let expected_id = SubstateId::Vault(f.vault_id);
+        let expected_owner = SubstateId::Component(f.other_component);
+        for action in VAULT_READ_ACTIONS {
+            let err = f
+                .runtime
+                .vault_invoke(VaultRef::Ref(f.vault_id), action, EngineArgs::default())
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RuntimeError::SubstateNotOwned { ref id, ref requested_owner }
+                        if *id == expected_id && **requested_owner == expected_owner
+                ),
+                "expected SubstateNotOwned for {action:?}, got {err:?}"
+            );
+        }
+        f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+    }
+
+    #[test]
+    fn vault_read_actions_succeed_for_owning_component() {
+        use tari_template_lib::{models::NonFungible, types::NonFungibleId};
+
+        let f = setup_vault_scope_fixture();
+        let owner_lock = f.runtime.lock_component(f.owner_component, LockFlag::Read).unwrap();
+        f.runtime
+            .push_call_frame(
+                PushCallFrame::ForComponent {
+                    template_address: f.template_address,
+                    module_name: "Owner".to_string(),
+                    component_scope: f.owner_component_scope,
+                    component_lock: owner_lock,
+                    arg_scope: Box::new(IndexedWellKnownTypes::new()),
+                    entity_id: f.owner_entity,
+                    acting_component: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        let balance: Amount = f
+            .runtime
+            .vault_invoke(
+                VaultRef::Ref(f.vault_id),
+                VaultAction::GetBalance,
+                EngineArgs::default(),
+            )
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(balance, Amount::new(42));
+        let locked_balance: Amount = f
+            .runtime
+            .vault_invoke(
+                VaultRef::Ref(f.vault_id),
+                VaultAction::GetLockedBalance,
+                EngineArgs::default(),
+            )
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(locked_balance, Amount::zero());
+        let actual_resource: ResourceAddress = f
+            .runtime
+            .vault_invoke(
+                VaultRef::Ref(f.vault_id),
+                VaultAction::GetResourceAddress,
+                EngineArgs::default(),
+            )
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(actual_resource, f.resource_address);
+        let nft_ids: std::collections::BTreeSet<NonFungibleId> = f
+            .runtime
+            .vault_invoke(
+                VaultRef::Ref(f.vault_id),
+                VaultAction::GetNonFungibleIds,
+                EngineArgs::default(),
+            )
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert!(nft_ids.is_empty());
+        let commitment_count: u64 = f
+            .runtime
+            .vault_invoke(
+                VaultRef::Ref(f.vault_id),
+                VaultAction::GetCommitmentCount,
+                EngineArgs::default(),
+            )
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(commitment_count, 0);
+        let nfts: Vec<NonFungible> = f
+            .runtime
+            .vault_invoke(
+                VaultRef::Ref(f.vault_id),
+                VaultAction::GetNonFungibles,
+                EngineArgs::default(),
+            )
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert!(nfts.is_empty());
+        f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+    }
+
+    /// Pushes a frame on `component`, scoped from its current state, as the method whose vault action triggers a
+    /// resource auth hook runs in. Returns the frame's component lock.
+    fn push_acting_frame(f: &VaultScopeFixture, component: ComponentAddress, lock_flag: LockFlag) -> LockedSubstate {
+        let component_scope = f.runtime.tracker.write_with(|state| {
+            IndexedWellKnownTypes::from_value(state.load_and_cache_component(component).unwrap().state()).unwrap()
+        });
+        let lock = f.runtime.lock_component(component, lock_flag).unwrap();
+        f.runtime
+            .push_call_frame(
+                PushCallFrame::ForComponent {
+                    template_address: f.template_address,
+                    module_name: "Acting".to_string(),
+                    component_scope,
+                    component_lock: lock.clone(),
+                    arg_scope: Box::new(IndexedWellKnownTypes::new()),
+                    entity_id: f.owner_entity,
+                    acting_component: None,
+                },
+                None,
+            )
+            .unwrap();
+        lock
+    }
+
+    /// Pushes a resource auth hook frame on `hook_component`, marked as triggered by `acting_component`.
+    fn push_hook_frame(f: &VaultScopeFixture, hook_component: ComponentAddress, acting_component: ComponentAddress) {
+        let hook_lock = f.runtime.lock_component(hook_component, LockFlag::Read).unwrap();
+        f.runtime
+            .push_call_frame(
+                PushCallFrame::ForComponent {
+                    template_address: f.template_address,
+                    module_name: "Hook".to_string(),
+                    component_scope: IndexedWellKnownTypes::new(),
+                    component_lock: hook_lock,
+                    arg_scope: Box::new(IndexedWellKnownTypes::new()),
+                    entity_id: f.other_entity,
+                    acting_component: Some(acting_component),
+                },
+                Some(FrameWriteMode::OwnComponent),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn hook_frame_reads_vaults_of_the_acting_component() {
+        let f = setup_vault_scope_fixture();
+        push_acting_frame(&f, f.owner_component, LockFlag::Read);
+        push_hook_frame(&f, f.other_component, f.owner_component);
+
+        for action in VAULT_READ_ACTIONS {
+            f.runtime
+                .vault_invoke(VaultRef::Ref(f.vault_id), action, EngineArgs::default())
+                .unwrap_or_else(|err| panic!("hook read {action:?} of the acting component's vault failed: {err:?}"));
+        }
+        let balance: Amount = f
+            .runtime
+            .vault_invoke(
+                VaultRef::Ref(f.vault_id),
+                VaultAction::GetBalance,
+                EngineArgs::default(),
+            )
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(balance, Amount::new(42));
+        f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+        f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+    }
+
+    /// A hook vault read resolves against the acting frame's scope, indexed from the acting component's state when
+    /// that frame was pushed, and never reads the acting component's state again: the read is the same cost however
+    /// large that state is. Clearing the state behind the frames' backs makes any per-read state access fail the
+    /// read.
+    #[test]
+    fn hook_frame_reads_acting_vaults_without_reading_the_acting_state() {
+        let f = setup_vault_scope_fixture();
+        let owner_write_lock = push_acting_frame(&f, f.owner_component, LockFlag::Write);
+        push_hook_frame(&f, f.other_component, f.owner_component);
+
+        f.runtime.tracker.write_with(|state| {
+            state
+                .store_mut()
+                .mutate_locked_substate_with(owner_write_lock.lock_id(), |_, substate| {
+                    substate.component_mut().unwrap().body.state = tari_bor::Value::Null;
+                    Ok(Some(()))
+                })
+                .unwrap();
+        });
+
+        for action in VAULT_READ_ACTIONS {
+            f.runtime
+                .vault_invoke(VaultRef::Ref(f.vault_id), action, EngineArgs::default())
+                .unwrap_or_else(|err| panic!("hook read {action:?} of the acting component's vault failed: {err:?}"));
+        }
+        f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+        f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+    }
+
+    /// Asserts that every vault read action on `vault_id` from the current hook frame, which runs on
+    /// `f.other_component`, is rejected as out of the hook component's scope.
+    fn assert_hook_reads_rejected(f: &VaultScopeFixture, vault_id: tari_template_lib::types::VaultId) {
+        let expected_id = SubstateId::Vault(vault_id);
+        let expected_owner = SubstateId::Component(f.other_component);
+        for action in VAULT_READ_ACTIONS {
+            let err = f
+                .runtime
+                .vault_invoke(VaultRef::Ref(vault_id), action, EngineArgs::default())
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RuntimeError::SubstateNotOwned { ref id, ref requested_owner }
+                        if *id == expected_id && **requested_owner == expected_owner
+                ),
+                "expected SubstateNotOwned for {action:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_frame_rejects_reads_of_vaults_the_acting_component_does_not_own() {
+        let f = setup_vault_scope_fixture();
+        let third_component = create_test_component(
+            &f.runtime,
+            f.template_address,
+            "Third",
+            EntityId::new([4u8; EntityId::LENGTH]),
+        );
+        push_acting_frame(&f, third_component, LockFlag::Read);
+        push_hook_frame(&f, f.other_component, third_component);
+
+        assert_hook_reads_rejected(&f, f.vault_id);
+        f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+        f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+    }
+
+    /// A hook frame reads vaults through the frame below it only when that frame holds the lock on the component the
+    /// hook frame names as acting.
+    #[test]
+    fn hook_frame_rejects_reads_through_a_frame_on_another_component() {
+        let f = setup_vault_scope_fixture();
+        let third_component = create_test_component(
+            &f.runtime,
+            f.template_address,
+            "Third",
+            EntityId::new([4u8; EntityId::LENGTH]),
+        );
+        push_acting_frame(&f, f.owner_component, LockFlag::Read);
+        push_hook_frame(&f, f.other_component, third_component);
+
+        assert_hook_reads_rejected(&f, f.vault_id);
+        f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+        f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+    }
+
+    /// A vault the acting frame created and has yet to attach to its component's state is the frame's own, and the
+    /// hook may read only the vaults of the acting component.
+    #[test]
+    fn hook_frame_rejects_reads_of_vaults_the_acting_frame_has_not_attached() {
+        use tari_engine_types::vault::Vault;
+
+        let f = setup_vault_scope_fixture();
+        let unattached_vault = tari_template_lib::types::VaultId::new([15u8; 32].into());
+        push_acting_frame(&f, f.owner_component, LockFlag::Read);
+        f.runtime.tracker.write_with(|state| {
+            state
+                .new_substate(
+                    unattached_vault,
+                    Vault::new(ResourceContainer::public_fungible(f.resource_address, Amount::zero())),
+                )
+                .unwrap();
+        });
+        push_hook_frame(&f, f.other_component, f.owner_component);
+
+        assert_hook_reads_rejected(&f, unattached_vault);
+        // The frames are left on the stack: the acting frame cannot be popped while it holds an orphan vault.
+    }
+
+    /// A component the acting frame creates is created on that frame's authority, and the vaults its state holds are
+    /// attached to the acting frame's component-owned scope, so the hook may read them as it reads the acting
+    /// component's own.
+    #[test]
+    fn hook_frame_reads_vaults_of_components_the_acting_frame_created() {
+        use tari_engine_types::vault::Vault;
+
+        let f = setup_vault_scope_fixture();
+        let created_vault = tari_template_lib::types::VaultId::new([15u8; 32].into());
+        push_acting_frame(&f, f.owner_component, LockFlag::Read);
+        f.runtime.tracker.write_with(|state| {
+            state
+                .new_substate(
+                    created_vault,
+                    Vault::new(ResourceContainer::public_fungible(f.resource_address, Amount::new(7))),
+                )
+                .unwrap();
+        });
+        let created_component = f
+            .runtime
+            .tracker
+            .new_component(
+                tari_bor::to_value(&created_vault).unwrap(),
+                SubstateOwnerRule::None,
+                ComponentAccessRules::new(),
+                None,
+                UpdateRule::Locked,
+                RulesUpdater::Locked,
+            )
+            .unwrap();
+        push_hook_frame(&f, f.other_component, f.owner_component);
+
+        let balance: Amount = f
+            .runtime
+            .vault_invoke(
+                VaultRef::Ref(created_vault),
+                VaultAction::GetBalance,
+                EngineArgs::default(),
+            )
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(balance, Amount::new(7));
+        f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+        f.runtime
+            .pop_call_frame(
+                &IndexedWellKnownTypes::from_value(&tari_bor::to_value(&created_component).unwrap()).unwrap(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn hook_frame_rejects_writes_to_vaults_of_the_acting_component() {
+        let f = setup_vault_scope_fixture();
+        push_acting_frame(&f, f.owner_component, LockFlag::Read);
+        push_hook_frame(&f, f.other_component, f.owner_component);
+
+        let expected_id = SubstateId::Vault(f.vault_id);
+        let expected_owner = SubstateId::Component(f.other_component);
+        for action in [
+            VaultAction::Withdraw,
+            VaultAction::Deposit,
+            VaultAction::CreateProofByResource,
+        ] {
+            let err = f
+                .runtime
+                .vault_invoke(VaultRef::Ref(f.vault_id), action, EngineArgs::default())
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RuntimeError::SubstateNotOwned { ref id, ref requested_owner }
+                        if *id == expected_id && **requested_owner == expected_owner
+                ),
+                "expected SubstateNotOwned for {action:?}, got {err:?}"
+            );
+        }
+        f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+        f.runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+    }
+
     #[test]
     fn component_get_state_enforces_call_scope_and_charges_component_load() {
         use tari_engine_types::limits::component_load_points;
@@ -5673,6 +6436,7 @@ mod tests {
                     component_lock: caller_lock,
                     arg_scope: Box::new(IndexedWellKnownTypes::new()),
                     entity_id,
+                    acting_component: None,
                 },
                 None,
             )
@@ -5705,6 +6469,7 @@ mod tests {
                     component_lock: caller_lock,
                     arg_scope: Box::new(arg_scope),
                     entity_id,
+                    acting_component: None,
                 },
                 None,
             )
@@ -5750,6 +6515,7 @@ mod tests {
                     component_lock: caller_lock,
                     arg_scope: Box::new(IndexedWellKnownTypes::new()),
                     entity_id,
+                    acting_component: None,
                 },
                 None,
             )
@@ -5821,6 +6587,7 @@ mod tests {
                     component_lock: caller_lock,
                     arg_scope: Box::new(arg_scope),
                     entity_id,
+                    acting_component: None,
                 },
                 None,
             )
@@ -5949,5 +6716,59 @@ mod tests {
             })
             .unwrap();
         runtime.pop_call_frame(&IndexedWellKnownTypes::new()).unwrap();
+    }
+
+    #[test]
+    fn validate_component_access_rule_methods_rejects_static_and_migration_functions() {
+        use tari_template_abi::{FunctionDef, FunctionKind, Receiver, TemplateDefV2, Type};
+
+        let template_def = TemplateDef::V2(TemplateDefV2 {
+            template_name: "TestTemplate".to_string(),
+            abi_version: tari_template_abi::version::LATEST_TEMPLATE_VERSION,
+            functions: vec![
+                FunctionDef {
+                    name: "new".to_string(),
+                    kind: FunctionKind::Function,
+                    arguments: vec![],
+                    output: Type::Unit,
+                },
+                FunctionDef {
+                    name: "withdraw".to_string(),
+                    kind: FunctionKind::Method(Receiver::RefMut),
+                    arguments: vec![],
+                    output: Type::Unit,
+                },
+                FunctionDef {
+                    name: "migrate_v2".to_string(),
+                    kind: FunctionKind::Migration { from: Type::Unit },
+                    arguments: vec![],
+                    output: Type::Unit,
+                },
+            ],
+        });
+
+        let valid = ComponentAccessRules::new().add_method_rule("withdraw", AccessRule::AllowAll);
+        assert!(validate_component_access_rule_methods(&valid, &template_def).is_ok());
+
+        let static_fn = ComponentAccessRules::new().add_method_rule("new", AccessRule::AllowAll);
+        let err = validate_component_access_rule_methods(&static_fn, &template_def).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::InvalidMethodAccessRule { ref details, .. } if details.contains("'new' is a static function")),
+            "unexpected error for static function: {err:?}"
+        );
+
+        let migration_fn = ComponentAccessRules::new().add_method_rule("migrate_v2", AccessRule::AllowAll);
+        let err = validate_component_access_rule_methods(&migration_fn, &template_def).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::InvalidMethodAccessRule { ref details, .. } if details.contains("'migrate_v2' is a migration function")),
+            "unexpected error for migration function: {err:?}"
+        );
+
+        let missing = ComponentAccessRules::new().add_method_rule("deposit", AccessRule::AllowAll);
+        let err = validate_component_access_rule_methods(&missing, &template_def).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::InvalidMethodAccessRule { ref details, .. } if details.contains("No method 'deposit' found")),
+            "unexpected error for missing method: {err:?}"
+        );
     }
 }

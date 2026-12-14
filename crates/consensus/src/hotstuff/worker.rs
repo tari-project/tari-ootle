@@ -35,6 +35,7 @@ use tari_ootle_common_types::{
 };
 use tari_ootle_storage::{
     StateStore,
+    StateStoreReadTransaction,
     consensus_models::{
         Block,
         BookkeepingEpochAgnosticRead,
@@ -63,6 +64,7 @@ use super::{
     calculate_last_dummy_block,
     config::HotstuffConfig,
     get_highest_seen_justified_view,
+    get_justified_heights,
     on_receive_new_transaction::OnReceiveNewTransaction,
 };
 use crate::{
@@ -77,7 +79,7 @@ use crate::{
         on_catch_up_sync::OnCatchUpSync,
         on_catch_up_sync_request::OnSyncRequest,
         on_inbound_message::{InboundMessage, OnInboundMessage},
-        on_message_validate::{MessageValidationResult, OnMessageValidate},
+        on_message_validate::{MessageValidationResult, OnMessageValidate, decode_named_transactions},
         on_next_sync_view::OnNextSyncViewHandler,
         on_propose::OnPropose,
         on_receive_foreign_proposal::OnReceiveForeignProposalHandler,
@@ -92,7 +94,7 @@ use crate::{
         transaction_manager::{ConsensusTransactionManager, UncommittedTemplateStore},
         vote_collector::{ProposalVoteCollector, TimeoutVoteCollector},
     },
-    messages::{HotstuffMessage, ProposalMessage},
+    messages::{CatchUpPageMessage, EncodedTransaction, HotstuffMessage, ProposalMessage},
     tracing::TraceTimer,
     traits::{CertificateStore, ConsensusSpec, PeriodicTask, hooks::ConsensusHooks},
 };
@@ -200,6 +202,7 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
         );
         let uncommitted_templates = transaction_manager.uncommitted_templates().clone();
 
+        let catch_up_page_bytes = config.catch_up_page_bytes;
         Self {
             local_validator_addr: local_validator_addr.clone(),
 
@@ -261,6 +264,7 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
                 leader_strategy.clone(),
                 proposal_vote_collector,
                 timeout_vote_collector,
+                outbound_messaging.clone(),
             ),
             on_receive_request_missing_txs: OnReceiveRequestMissingTransactions::new(
                 state_store.clone(),
@@ -282,7 +286,7 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
                 outbound_messaging.clone(),
             ),
 
-            on_sync_request: OnSyncRequest::new(state_store.clone(), outbound_messaging.clone()),
+            on_sync_request: OnSyncRequest::new(state_store.clone(), outbound_messaging.clone(), catch_up_page_bytes),
             on_catch_up_sync: OnCatchUpSync::new(state_store.clone(), outbound_messaging),
             worker_state: WorkerState::default(),
 
@@ -374,7 +378,15 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
         Ok(())
     }
 
+    /// Runs consensus until shutdown or an error. The pacemaker is stopped on every exit, so the next `start` resumes
+    /// with fresh timers.
     pub async fn start(&mut self) -> Result<WorkerExitReason, HotStuffError> {
+        let result = self.start_and_run().await;
+        self.pacemaker.stop();
+        result
+    }
+
+    async fn start_and_run(&mut self) -> Result<WorkerExitReason, HotStuffError> {
         let (current_epoch, current_epoch_hash) = self.get_starting_epoch().await?;
         let local_committee_info = self.epoch_manager.get_local_committee_info(current_epoch).await?;
 
@@ -388,15 +400,18 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
             Ok::<_, HotStuffError>(())
         })?;
         // Resume pacemaker from the last epoch/height
-        let (current_height, leaf_height) = self.state_store.with_read_tx(|tx| {
-            let height = get_highest_seen_justified_view(tx, current_epoch)?;
+        let (justified_heights, leaf_height) = self.state_store.with_read_tx(|tx| {
+            let justified_heights = get_justified_heights(tx, current_epoch)?;
             let leaf_block = LeafBlock::get(tx, current_epoch)?;
-            Ok::<_, HotStuffError>((height, leaf_block.height()))
+            Ok::<_, HotStuffError>((justified_heights, leaf_block.height()))
         })?;
+        let current_height = justified_heights.highest();
 
         self.worker_state.has_processed_first_block = !leaf_height.is_zero();
 
-        self.pacemaker.start(current_epoch, current_height, current_height);
+        // The leader timeout backs off from the high PC, so a restart during a run of timeouts keeps its backoff.
+        self.pacemaker
+            .start(current_epoch, current_height, justified_heights.high_pc);
 
         info!(target: LOG_TARGET, "🚀 Pacemaker started at epoch {}, height: {}", current_epoch, current_height);
 
@@ -452,9 +467,13 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
             .await?
             .fee_claim_public_key;
 
-        // Assume we need to catch up at startup. If we're already at the latest height, validators will not return
-        // blocks.
-        self.request_catch_up_sync(&epoch_state).await?;
+        // Assume we need to catch up at startup. A validator at the same height answers with an empty page, which
+        // ends the catch-up.
+        if let Some(to) = self.choose_catch_up_peer(&epoch_state) {
+            let current_height = self.pacemaker.current_height();
+            self.start_catch_up(&epoch_state, current_height, current_height, to, None)
+                .await?;
+        }
 
         let mut periodic_tasks = time::interval(Duration::from_secs(10));
         periodic_tasks.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
@@ -467,6 +486,15 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
             // Need to update epoch state if the epoch has changed
             if epoch_state.epoch != current_epoch {
                 self.worker_state.has_processed_first_block = false;
+                // Heights restart in each epoch, so a catch-up holds only for the epoch it started in.
+                if self
+                    .worker_state
+                    .catch_up
+                    .as_ref()
+                    .is_some_and(|catch_up| catch_up.epoch != current_epoch)
+                {
+                    self.worker_state.catch_up = None;
+                }
                 let exhaust_burn_rate = self.epoch_exhaust_burn_rate(current_epoch)?;
                 epoch_state
                     .update_from_epoch_manager(&self.epoch_manager, current_epoch, exhaust_burn_rate)
@@ -505,7 +533,7 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
                 .worker_state
                 .catch_up
                 .as_ref()
-                .filter(|catch_up| !catch_up.has_timed_out())
+                .filter(|catch_up| catch_up.is_awaiting_page() || catch_up.is_behind_target())
                 .map(|catch_up| catch_up.stall_deadline(self.config.catch_up_request_timeout));
 
             tokio::select! {
@@ -600,7 +628,6 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
         }
 
         self.on_inbound_message.clear_buffer();
-        self.pacemaker.stop();
 
         Ok(exit_reason)
     }
@@ -620,7 +647,7 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
             },
         };
 
-        match self
+        let result = self
             .on_message_validate
             .handle(
                 self.pacemaker.current_epoch(),
@@ -631,8 +658,28 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
                 &self.on_receive_new_transaction,
                 &mut self.on_receive_foreign_proposal,
             )
-            .await?
+            .await?;
+        if let MessageValidationResult::Ready {
+            from,
+            message: HotstuffMessage::CatchUpPage(page),
+        } = result
         {
+            return self.on_catch_up_page(epoch_state, from, *page).await;
+        }
+        self.on_validation_result(epoch_state, current_height, from, result)
+            .await
+    }
+
+    /// Acts on a validated message: dispatches it when ready, requests what a parked block is missing, and hands
+    /// invalid messages to error handling.
+    async fn on_validation_result(
+        &mut self,
+        epoch_state: &EpochState<TConsensusSpec::Addr>,
+        current_height: NodeHeight,
+        from: TConsensusSpec::Addr,
+        result: MessageValidationResult<TConsensusSpec::Addr>,
+    ) -> Result<(), HotStuffError> {
+        match result {
             MessageValidationResult::Ready { from, message: msg } => {
                 if let Err(e) = self
                     .dispatch_hotstuff_message(epoch_state, current_height, from, msg)
@@ -958,8 +1005,26 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
         from: TConsensusSpec::Addr,
         justify: &ProposalCertificate,
     ) -> Result<(), HotStuffError> {
-        if self.worker_state.is_active_catch_up() || from == self.local_validator_addr {
+        if from == self.local_validator_addr {
             return Ok(());
+        }
+        if let Some(catch_up) = self.worker_state.active_catch_up_mut() {
+            if justify.epoch() != catch_up.epoch {
+                return Ok(());
+            }
+            // The page on its way may reach the justified block, so the proposer is asked only once it is in.
+            if catch_up.is_awaiting_page() || justify.height() <= catch_up.remote_height {
+                catch_up.raise_target(justify.height(), Some(from));
+                return Ok(());
+            }
+            catch_up.raise_target(justify.height(), Some(from.clone()));
+            info!(
+                target: LOG_TARGET,
+                "⏩ {from} proposed on certified block {}/{} beyond this catch-up's pages. Asking {from}.",
+                justify.epoch(),
+                justify.height(),
+            );
+            return self.request_catch_up_page(epoch_state, from).await;
         }
         // A certified block we already hold, e.g. one parked on missing transactions, is not fetched by catching
         // up.
@@ -977,63 +1042,343 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
             justify.epoch(),
             justify.height(),
         );
-        self.on_catch_up_sync
-            .request_sync(self.pacemaker.current_view(), epoch_state.epoch(), from.clone())
-            .await?;
-        self.worker_state.catch_up = Some(CatchUp::new(
-            justify.height(),
-            current_height,
-            self.config.catch_up_request_timeout,
-            from,
-        ));
-        Ok(())
+        self.start_catch_up(epoch_state, current_height, justify.height(), from.clone(), Some(from))
+            .await
     }
 
+    /// Starts a catch-up up to `remote_height` with a page request to `to`. `target_from` is the proposer known to
+    /// hold the blocks up to the target.
+    async fn start_catch_up(
+        &mut self,
+        epoch_state: &EpochState<TConsensusSpec::Addr>,
+        current_height: NodeHeight,
+        remote_height: NodeHeight,
+        to: TConsensusSpec::Addr,
+        target_from: Option<TConsensusSpec::Addr>,
+    ) -> Result<(), HotStuffError> {
+        let mut catch_up = CatchUp::new(
+            epoch_state.epoch(),
+            remote_height,
+            current_height,
+            self.config.catch_up_request_timeout,
+            to.clone(),
+        );
+        catch_up.target_from = target_from;
+        self.worker_state.catch_up = Some(catch_up);
+        self.request_catch_up_page(epoch_state, to).await
+    }
+
+    /// Asks `to` for the catch-up's next page. The page starts where the last one said to continue, or at this node's
+    /// highest certified block.
+    async fn request_catch_up_page(
+        &mut self,
+        epoch_state: &EpochState<TConsensusSpec::Addr>,
+        to: TConsensusSpec::Addr,
+    ) -> Result<(), HotStuffError> {
+        let request_id = self.worker_state.next_catch_up_request_id();
+        let Some(catch_up) = self.worker_state.catch_up.as_mut() else {
+            return Ok(());
+        };
+        catch_up.requested(to.clone(), request_id);
+        let from_height = catch_up.next_height;
+        let skip = catch_up.next_skip;
+        self.on_catch_up_sync
+            .request_page(
+                self.pacemaker.current_view(),
+                epoch_state.epoch(),
+                to,
+                request_id,
+                from_height,
+                skip,
+            )
+            .await
+    }
+
+    /// Imports a page that answers the catch-up's outstanding request: its transactions first, so that its blocks find
+    /// them, then its blocks in height order, then its leaf as a live proposal. It then asks for the next page, or
+    /// another peer for the rest, or finishes.
+    async fn on_catch_up_page(
+        &mut self,
+        epoch_state: &EpochState<TConsensusSpec::Addr>,
+        from: TConsensusSpec::Addr,
+        page: CatchUpPageMessage,
+    ) -> Result<(), HotStuffError> {
+        let Some(catch_up) = self
+            .worker_state
+            .active_catch_up_mut()
+            .filter(|catch_up| catch_up.epoch == page.epoch)
+        else {
+            debug!(target: LOG_TARGET, "Ignoring catch-up page {} from {from}: no catch-up in {}", page.request_id, page.epoch);
+            return Ok(());
+        };
+        if !catch_up.take_page(page.request_id, &from) {
+            debug!(target: LOG_TARGET, "Ignoring catch-up page {} from {from}, which this node is not awaiting", page.request_id);
+            return Ok(());
+        }
+
+        let CatchUpPageMessage {
+            epoch,
+            blocks,
+            leaf,
+            transactions,
+            next_height,
+            next_skip,
+            ..
+        } = page;
+        info!(
+            target: LOG_TARGET,
+            "🌐 Catch-up page from {from}: {} block(s), leaf: {}, {} transaction(s), next: {}",
+            blocks.len(),
+            leaf.is_some(),
+            transactions.len(),
+            next_height.display(),
+        );
+
+        let imported = self
+            .import_page(epoch_state, &from, epoch, blocks, leaf, transactions)
+            .await;
+        if let Some(catch_up) = self.worker_state.catch_up.as_mut() {
+            catch_up.importing_page = false;
+        }
+        let imported = imported?;
+        self.continue_catch_up(epoch_state, from, next_height, next_skip, imported)
+            .await
+    }
+
+    /// Imports a page's transactions, then its blocks. A page whose transactions are not admitted imports no blocks.
+    async fn import_page(
+        &mut self,
+        epoch_state: &EpochState<TConsensusSpec::Addr>,
+        from: &TConsensusSpec::Addr,
+        epoch: Epoch,
+        blocks: Vec<ProposalMessage>,
+        leaf: Option<ProposalMessage>,
+        transactions: Vec<EncodedTransaction>,
+    ) -> Result<ImportedPage, HotStuffError> {
+        if !self
+            .import_page_transactions(epoch_state, from, epoch, &blocks, leaf.as_ref(), transactions)
+            .await?
+        {
+            return Ok(ImportedPage::default());
+        }
+        self.import_page_blocks(epoch_state, from, blocks, leaf).await
+    }
+
+    /// Stores the transactions a page carries, and returns whether the page is admitted: each transaction must be one
+    /// its blocks name.
+    async fn import_page_transactions(
+        &mut self,
+        epoch_state: &EpochState<TConsensusSpec::Addr>,
+        from: &TConsensusSpec::Addr,
+        epoch: Epoch,
+        blocks: &[ProposalMessage],
+        leaf: Option<&ProposalMessage>,
+        transactions: Vec<EncodedTransaction>,
+    ) -> Result<bool, HotStuffError> {
+        if transactions.is_empty() {
+            return Ok(true);
+        }
+        let named = blocks
+            .iter()
+            .chain(leaf)
+            .flat_map(|proposal| proposal.block.all_transaction_ids().copied())
+            .collect::<HashSet<_>>();
+        let transactions = match decode_named_transactions(
+            &named,
+            transactions,
+            self.config.consensus_constants.max_transaction_size_bytes,
+        ) {
+            Ok(transactions) => transactions,
+            Err(err) => {
+                warn!(
+                    target: LOG_TARGET,
+                    "⚠️ {from} sent a catch-up page with transactions its blocks do not name: {err}. Discarding the \
+                     page"
+                );
+                return Ok(false);
+            },
+        };
+        let block_id = blocks
+            .first()
+            .or(leaf)
+            .map(|proposal| *proposal.block.id())
+            .unwrap_or_else(BlockId::zero);
+        self.on_receive_new_transaction
+            .process_requested(
+                epoch,
+                from.clone(),
+                block_id,
+                transactions,
+                epoch_state.local_committee_info(),
+            )
+            .await?;
+        Ok(true)
+    }
+
+    /// Imports a page's certified blocks in height order, then admits its leaf as a live proposal by the view rule an
+    /// inbound proposal follows.
+    async fn import_page_blocks(
+        &mut self,
+        epoch_state: &EpochState<TConsensusSpec::Addr>,
+        from: &TConsensusSpec::Addr,
+        blocks: Vec<ProposalMessage>,
+        leaf: Option<ProposalMessage>,
+    ) -> Result<ImportedPage, HotStuffError> {
+        let mut imported = ImportedPage::default();
+        for proposal in blocks {
+            let height = proposal.block.height();
+            let block_id = *proposal.block.id();
+            let was_held = self.is_block_held(&block_id)?;
+            let result = self
+                .on_message_validate
+                .validate_catch_up_block(
+                    self.pacemaker.current_epoch(),
+                    from.clone(),
+                    epoch_state,
+                    proposal,
+                    &self.on_receive_new_transaction,
+                )
+                .await?;
+            let is_validated = result.is_ready_or_parked();
+            if is_validated {
+                imported.end_height = imported.end_height.max(Some(height));
+            }
+            self.on_validation_result(epoch_state, self.pacemaker.current_height(), from.clone(), result)
+                .await?;
+            if is_validated && self.is_block_held(&block_id)? {
+                imported.held_end_height = imported.held_end_height.max(Some(height));
+                if !was_held {
+                    imported.new_end_height = imported.new_end_height.max(Some(height));
+                }
+            }
+        }
+
+        let Some(leaf) = leaf else {
+            return Ok(imported);
+        };
+        let leaf_height = leaf.block.height();
+        let current_height = self.pacemaker.current_height();
+        let Some(message) = self.on_inbound_message.admit(
+            epoch_state,
+            current_height,
+            self.worker_state.has_processed_first_block,
+            from.clone(),
+            HotstuffMessage::new_proposal(leaf),
+        ) else {
+            return Ok(imported);
+        };
+        let result = self
+            .on_message_validate
+            .handle(
+                self.pacemaker.current_epoch(),
+                current_height,
+                epoch_state,
+                from.clone(),
+                message,
+                &self.on_receive_new_transaction,
+                &mut self.on_receive_foreign_proposal,
+            )
+            .await?;
+        if result.is_ready_or_parked() {
+            imported.end_height = imported.end_height.max(Some(leaf_height));
+        }
+        self.on_validation_result(epoch_state, current_height, from.clone(), result)
+            .await?;
+        Ok(imported)
+    }
+
+    /// Whether this node holds the block, stored or parked on missing transactions.
+    fn is_block_held(&self, block_id: &BlockId) -> Result<bool, HotStuffError> {
+        self.state_store.with_read_tx(|tx| {
+            Ok::<_, HotStuffError>(Block::record_exists(tx, block_id)? || tx.parked_block_exists(block_id)?)
+        })
+    }
+
+    /// Decides what follows the `imported` page from `from` that continues at `next_height`, past `next_skip` of its
+    /// blocks.
+    async fn continue_catch_up(
+        &mut self,
+        epoch_state: &EpochState<TConsensusSpec::Addr>,
+        from: TConsensusSpec::Addr,
+        next_height: Option<NodeHeight>,
+        next_skip: u32,
+        imported: ImportedPage,
+    ) -> Result<(), HotStuffError> {
+        let current_height = self.pacemaker.current_height();
+        let Some(catch_up) = self.worker_state.catch_up.as_mut() else {
+            return Ok(());
+        };
+        let end_height = imported.end_height;
+        match catch_up.after_page(&from, next_height, next_skip, imported, current_height) {
+            AfterPage::Finished => {
+                info!(
+                    target: LOG_TARGET,
+                    "✅ Finished catch up at height {current_height}. Resuming normal operation.",
+                );
+                self.worker_state.catch_up = None;
+                Ok(())
+            },
+            AfterPage::Importing => {
+                debug!(
+                    target: LOG_TARGET,
+                    "⏳ Catch-up from {from} reached {} (expected up to {}). Importing its blocks.",
+                    end_height.display(),
+                    catch_up.remote_height,
+                );
+                Ok(())
+            },
+            AfterPage::AwaitStall => {
+                debug!(
+                    target: LOG_TARGET,
+                    "⏳ {from} has no blocks beyond {} (expected up to {}). Waiting to ask another peer.",
+                    end_height.display(),
+                    catch_up.remote_height,
+                );
+                Ok(())
+            },
+            AfterPage::RequestFrom(to) => self.request_catch_up_page(epoch_state, to).await,
+        }
+    }
+
+    /// Asks another peer for the page that did not arrive, or for the blocks a catch-up has not advanced through.
     async fn on_catch_up_stalled(
         &mut self,
         epoch_state: &EpochState<TConsensusSpec::Addr>,
         current_height: NodeHeight,
     ) -> Result<(), HotStuffError> {
-        let Some(catch_up) = self.worker_state.catch_up.as_mut() else {
+        let Some(catch_up) = self.worker_state.catch_up.as_ref() else {
             return Ok(());
         };
-        catch_up.restart_stall_window();
         let from = catch_up.from.clone();
+        let remote_height = catch_up.remote_height;
+        let to = match &catch_up.target_from {
+            Some(proposer) if *proposer != from => Some(proposer.clone()),
+            _ => self.choose_catch_up_peer(epoch_state),
+        };
+        let Some(to) = to else {
+            return Ok(());
+        };
         info!(
             target: LOG_TARGET,
-            "⏳ Catch-up from {} has not advanced past height {} (expected up to {}). Requesting the rest of the range.",
-            from,
-            current_height,
-            catch_up.remote_height,
+            "⏳ Catch-up from {from} has not advanced past height {current_height} (expected up to {remote_height}). \
+             Asking {to}.",
         );
-        self.on_catch_up_sync
-            .request_sync(self.pacemaker.current_view(), epoch_state.epoch(), from)
-            .await
+        self.request_catch_up_page(epoch_state, to).await
     }
 
-    async fn request_catch_up_sync(
-        &mut self,
-        epoch_state: &EpochState<TConsensusSpec::Addr>,
-    ) -> Result<Option<TConsensusSpec::Addr>, HotStuffError> {
-        let current_addr = self.worker_state.catch_up.as_ref().map(|c| c.from.clone());
+    /// A committee member to catch up from: any but this node and, in a committee of more than two, the peer the
+    /// current catch-up last asked.
+    fn choose_catch_up_peer(&self, epoch_state: &EpochState<TConsensusSpec::Addr>) -> Option<TConsensusSpec::Addr> {
+        let current_addr = self.worker_state.catch_up.as_ref().map(|c| &c.from);
         let committee_size = epoch_state.local_committee().len();
-        for member in epoch_state.local_committee().shuffled() {
-            // Exclude self and, if there are more than 2 committee members, exclude the current sync peer
-            if member.address != self.local_validator_addr &&
-                (committee_size <= 2 || Some(&member.address) != current_addr.as_ref())
-            {
-                self.on_catch_up_sync
-                    .request_sync(
-                        self.pacemaker.current_view(),
-                        epoch_state.epoch(),
-                        member.address.clone(),
-                    )
-                    .await?;
-                return Ok(Some(member.address.clone()));
-            }
-        }
-        // We're the only committee member
-        Ok(None)
+        epoch_state
+            .local_committee()
+            .shuffled()
+            .find(|member| {
+                member.address != self.local_validator_addr &&
+                    (committee_size <= 2 || Some(&member.address) != current_addr)
+            })
+            .map(|member| member.address.clone())
     }
 
     async fn on_failure(&mut self, context: &str, err: &HotStuffError) {
@@ -1086,9 +1431,16 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
             current_height,
             num_timeouts.display(),
         );
-        self.on_next_sync_view
-            .handle(epoch_state.epoch(), current_height, epoch_state.local_committee())
+        let timeout_height = self
+            .on_next_sync_view
+            .handle(
+                epoch_state.epoch(),
+                current_height,
+                self.pacemaker.timeout_floor(),
+                epoch_state.local_committee(),
+            )
             .await?;
+        self.pacemaker.record_timeout_sent(timeout_height);
 
         self.publish_event(HotstuffEvent::LeaderTimeout { height: current_height });
 
@@ -1100,7 +1452,7 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
                 self.local_validator_addr,
                 num_timeouts.display()
             );
-            let Some(sync_req_from) = self.request_catch_up_sync(epoch_state).await? else {
+            let Some(to) = self.choose_catch_up_peer(epoch_state) else {
                 warn!(
                     target: LOG_TARGET,
                     "⚠️ {} Cannot request catch up sync as there are no other committee members.",
@@ -1108,9 +1460,15 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
                 );
                 return Ok(());
             };
-            if let Some(ref mut catch_up) = self.worker_state.catch_up {
-                catch_up.reset_timeout(self.config.catch_up_request_timeout);
-                catch_up.from = sync_req_from;
+            match self.worker_state.catch_up {
+                Some(ref mut catch_up) if catch_up.epoch == epoch_state.epoch() && !catch_up.has_timed_out() => {
+                    catch_up.reset_timeout(self.config.catch_up_request_timeout);
+                    self.request_catch_up_page(epoch_state, to).await?;
+                },
+                _ => {
+                    self.start_catch_up(epoch_state, current_height, current_height, to, None)
+                        .await?;
+                },
             }
         }
 
@@ -1661,10 +2019,32 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
             HotstuffMessage::NewView(message) => {
                 let result = self
                     .on_receive_new_view
-                    .handle(&mut self.pacemaker_actions, epoch_state, current_height, from, *message)
+                    .handle(
+                        &mut self.pacemaker_actions,
+                        epoch_state,
+                        current_height,
+                        self.pacemaker.timeout_floor(),
+                        from,
+                        *message,
+                    )
                     .await;
                 self.pacemaker.apply(&mut self.pacemaker_actions);
                 log_err("on_receive_new_view", result)
+            },
+            HotstuffMessage::TimeoutVote(vote) => {
+                let result = self
+                    .on_receive_new_view
+                    .handle_timeout_vote(
+                        &mut self.pacemaker_actions,
+                        epoch_state,
+                        current_height,
+                        self.pacemaker.timeout_floor(),
+                        from,
+                        vote,
+                    )
+                    .await;
+                self.pacemaker.apply(&mut self.pacemaker_actions);
+                log_err("on_receive_timeout_vote", result)
             },
             HotstuffMessage::Proposal(msg) => log_err(
                 "on_receive_local_proposal",
@@ -1723,6 +2103,11 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
                 self.on_proposal_message(epoch_state, current_height, *msg, ProposalOrigin::CatchUp)
                     .await,
             ),
+            // Pages are imported by `on_catch_up_page` before dispatch.
+            HotstuffMessage::CatchUpPage(page) => {
+                warn!(target: LOG_TARGET, "Ignoring catch-up page {} from {from} at dispatch", page.request_id);
+                Ok(())
+            },
         }
     }
 
@@ -1878,12 +2263,24 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
             return Err(err);
         }
 
-        if self.worker_state.is_active_catch_up() {
-            debug!(
-                target: LOG_TARGET,
-                "⏳ Already catching up. Ignoring additional catch up to {remote_epoch}/{remote_height}."
-            );
-            return Ok(());
+        let mut extends_catch_up = false;
+        if let Some(catch_up) = self.worker_state.active_catch_up_mut() {
+            let same_epoch = remote_epoch == catch_up.epoch;
+            if !same_epoch || catch_up.is_awaiting_page() || remote_height <= catch_up.remote_height {
+                if same_epoch {
+                    catch_up.raise_target(remote_height, None);
+                }
+                debug!(
+                    target: LOG_TARGET,
+                    "⏳ Already catching up from {} (expected up to {}). Not requesting {remote_epoch}/{remote_height} \
+                     separately.",
+                    catch_up.from,
+                    catch_up.remote_height,
+                );
+                return Ok(());
+            }
+            catch_up.raise_target(remote_height, None);
+            extends_catch_up = true;
         }
 
         // Otherwise, catch up
@@ -1909,22 +2306,11 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
             "⚠️This node has fallen behind due to a missing justified block: {err}. Catching up"
         );
 
-        self.on_catch_up_sync
-            .request_sync(
-                self.pacemaker.current_view(),
-                local_epoch_state.epoch(),
-                vn.address.clone(),
-            )
-            .await?;
-
-        self.worker_state.catch_up = Some(CatchUp::new(
-            remote_height,
-            current_height,
-            self.config.catch_up_request_timeout,
-            vn.address,
-        ));
-
-        Ok(())
+        if extends_catch_up {
+            return self.request_catch_up_page(local_epoch_state, vn.address).await;
+        }
+        self.start_catch_up(local_epoch_state, current_height, remote_height, vn.address, None)
+            .await
     }
 
     /// The exhaust burn rate `epoch` runs at, read off the genesis block that opened it.
@@ -2021,20 +2407,34 @@ fn log_err<T>(context: &'static str, result: Result<T, HotStuffError>) -> Result
 
 #[derive(Debug)]
 struct WorkerState<TAddr> {
-    /// Keeps track of the active catch up. This can be None even if a catch-up request was sent. It tracks the
-    /// catch-up's progress towards the remote height, its timeout, and when a stalled catch-up requests the rest of
-    /// the range again.
+    /// The catch-up in progress: its target, the page request it awaits, and when a stalled catch-up asks another
+    /// peer.
     pub catch_up: Option<CatchUp<TAddr>>,
     pub has_processed_first_block: bool,
     /// Last (epoch, local_hash, remote_hash) we raised an epoch-hash divergence alarm for, used to
     /// emit a single loud alarm per distinct divergence instead of once per rejected proposal.
     pub last_epoch_hash_alarm: Option<(Epoch, FixedHash, FixedHash)>,
     pub last_protocol_version_alarm: Option<(Epoch, ProtocolVersion, ProtocolVersion)>,
+    /// The id of the next catch-up page request.
+    pub next_catch_up_request_id: u32,
 }
 
 impl<TAddr> WorkerState<TAddr> {
+    /// Whether this node is importing blocks up to a catch-up target above its height. Proposing waits for the
+    /// catch-up to reach its target.
     pub fn is_active_catch_up(&self) -> bool {
-        self.catch_up.as_ref().is_some_and(|c| !c.has_timed_out())
+        self.catch_up.as_ref().is_some_and(|c| c.is_behind_target())
+    }
+
+    /// The catch-up that has not timed out.
+    pub fn active_catch_up_mut(&mut self) -> Option<&mut CatchUp<TAddr>> {
+        self.catch_up.as_mut().filter(|c| !c.has_timed_out())
+    }
+
+    pub fn next_catch_up_request_id(&mut self) -> u32 {
+        let request_id = self.next_catch_up_request_id;
+        self.next_catch_up_request_id = self.next_catch_up_request_id.wrapping_add(1);
+        request_id
     }
 }
 
@@ -2045,75 +2445,239 @@ impl<TAddr> Default for WorkerState<TAddr> {
             has_processed_first_block: false,
             last_epoch_hash_alarm: None,
             last_protocol_version_alarm: None,
+            next_catch_up_request_id: 0,
         }
     }
 }
 
+/// What importing a catch-up page did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ImportedPage {
+    /// The height of the highest block that passed validation, whether it is ready or parked on missing transactions.
+    pub end_height: Option<NodeHeight>,
+    /// The height of the highest of the page's certified blocks that passed validation and that this node holds,
+    /// stored or parked, once the page is imported.
+    pub held_end_height: Option<NodeHeight>,
+    /// The height of the highest of those blocks that this node did not hold before the page.
+    pub new_end_height: Option<NodeHeight>,
+}
+
+/// What a catch-up does once a page has been imported.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterPage<TAddr> {
+    /// This node has reached the target.
+    Finished,
+    /// The pages reached the target. Their blocks are importing, or waiting on transactions.
+    Importing,
+    /// Ask this peer for the next page.
+    RequestFrom(TAddr),
+    /// The peer has no blocks beyond the page and no other peer is known to hold more. The stall deadline asks
+    /// another.
+    AwaitStall,
+}
+
 #[derive(Debug)]
 struct CatchUp<TAddr> {
+    /// Heights restart in each epoch, so a catch-up holds only for the epoch it started in.
+    pub epoch: Epoch,
+    /// The height to catch up to: the highest height backed by a quorum certificate that this node has seen ahead of
+    /// it.
     pub remote_height: NodeHeight,
     pub last_progress_height: NodeHeight,
-    pub timeout_at: Instant,
-    /// Start of the window after which a catch-up that has not advanced requests the rest of the range again.
-    pub stall_window_start: Instant,
+    pub timeout_at: time::Instant,
+    /// When the outstanding page was requested, or the catch-up last advanced. A page that has not arrived, or a
+    /// catch-up that has not advanced, by `stall_deadline` asks another peer.
+    pub stall_window_start: time::Instant,
+    /// The peer the last page request went to.
     pub from: TAddr,
+    /// The page request awaiting its reply.
+    pub pending_request: Option<u32>,
+    /// Whether the blocks of the page that answered the last request are being imported. Their imports keep the
+    /// catch-up open until the page's continuation is decided.
+    pub importing_page: bool,
+    /// Whether the last page continued past blocks that passed validation, so the catch-up pages on until a page
+    /// reaches its responder's leaf.
+    pub paging: bool,
+    /// Where the next page starts, as the last page from `from` said. `None` starts at this node's highest certified
+    /// block.
+    pub next_height: Option<NodeHeight>,
+    /// The blocks at `next_height` the next page skips, which an earlier page carried.
+    pub next_skip: u32,
+    /// The proposer whose proposal set `remote_height`, which holds the blocks up to it.
+    pub target_from: Option<TAddr>,
 }
 
 impl<TAddr> CatchUp<TAddr> {
-    pub fn new(remote_height: NodeHeight, current_height: NodeHeight, timeout: Duration, from: TAddr) -> Self {
-        let now = Instant::now();
+    pub fn new(
+        epoch: Epoch,
+        remote_height: NodeHeight,
+        current_height: NodeHeight,
+        timeout: Duration,
+        from: TAddr,
+    ) -> Self {
+        let now = time::Instant::now();
         Self {
+            epoch,
             remote_height,
             last_progress_height: current_height,
             timeout_at: now + timeout,
             stall_window_start: now,
             from,
+            pending_request: None,
+            importing_page: false,
+            paging: false,
+            next_height: None,
+            next_skip: 0,
+            target_from: None,
         }
     }
 
-    /// Updates catch-up progress to `current_height`, refreshing the timeout when the view advances, and returns
-    /// whether catch-up is still in progress (`current_height < self.remote_height`).
-    pub fn record_progress(&mut self, current_height: NodeHeight, timeout: Duration) -> bool {
+    /// Records a page request to `from`. The timeout stays as it is, so a catch-up that makes no progress still times
+    /// out however often it asks again. A cursor is a position in the last responder's chain, so a request to another
+    /// peer starts at this node's highest certified block; a block received twice is imported once.
+    pub fn requested(&mut self, from: TAddr, request_id: u32)
+    where TAddr: PartialEq {
+        if self.from != from {
+            self.next_height = None;
+            self.next_skip = 0;
+        }
+        self.from = from;
+        self.pending_request = Some(request_id);
+        self.restart_stall_window();
+    }
+
+    /// Takes the outstanding request when `request_id` from `from` answers it, and starts importing its page.
+    pub fn take_page(&mut self, request_id: u32, from: &TAddr) -> bool
+    where TAddr: PartialEq {
+        if self.pending_request != Some(request_id) || self.from != *from {
+            return false;
+        }
+        self.pending_request = None;
+        self.importing_page = true;
+        true
+    }
+
+    /// Whether a page request is outstanding.
+    pub fn is_awaiting_page(&self) -> bool {
+        self.pending_request.is_some() && !self.has_timed_out()
+    }
+
+    /// Raises the target to `remote_height` when that is higher, remembering `proposer` as the peer that holds it.
+    pub fn raise_target(&mut self, remote_height: NodeHeight, proposer: Option<TAddr>) {
+        if remote_height > self.remote_height {
+            self.remote_height = remote_height;
+            if proposer.is_some() {
+                self.target_from = proposer;
+            }
+        }
+    }
+
+    /// Whether this node is below its target or paging through a responder's blocks, so it does not propose.
+    pub fn is_behind_target(&self) -> bool {
+        !self.has_timed_out() && (self.last_progress_height < self.remote_height || self.paging)
+    }
+
+    /// Decides what follows the `imported` page from `from` that continues at `next_height`, past `next_skip` of its
+    /// blocks, with this node at `current_height`.
+    ///
+    /// The continuation is followed only when it lies at or beyond the page's highest validated block, it is past the
+    /// requested cursor, and the page advanced this node: either the continuation moves to a greater height and this
+    /// node holds a block from the page at or above the cursor height, or the page brought a block this node did not
+    /// hold at or above that height. A page without a cursor starts at this node's highest certified block, so any
+    /// block it holds from the page counts. A responder starts a page at the cursor and continues it past the last
+    /// block it carried, so any other page is treated as the end of the responder's blocks. A page that only repeats
+    /// blocks this node holds must move the continuation to a greater height, so such pages end at the highest block
+    /// this node holds.
+    pub fn after_page(
+        &mut self,
+        from: &TAddr,
+        next_height: Option<NodeHeight>,
+        next_skip: u32,
+        imported: ImportedPage,
+        current_height: NodeHeight,
+    ) -> AfterPage<TAddr>
+    where
+        TAddr: Clone + PartialEq,
+    {
+        let end_height = imported.end_height;
+        let cursor = self.next_height.map(|height| (height, self.next_skip));
+        let continuation = next_height.filter(|&next| {
+            let advanced = match cursor {
+                None => imported.held_end_height.is_some(),
+                Some((cursor_height, _)) => {
+                    (next > cursor_height && imported.held_end_height.is_some_and(|held| held >= cursor_height)) ||
+                        imported.new_end_height.is_some_and(|new| new >= cursor_height)
+                },
+            };
+            advanced &&
+                end_height.is_some_and(|end| next >= end) &&
+                cursor.is_none_or(|cursor| (next, next_skip) > cursor)
+        });
+        self.paging = continuation.is_some();
+        self.next_height = continuation;
+        self.next_skip = if continuation.is_some() { next_skip } else { 0 };
+        if continuation.is_some() {
+            return AfterPage::RequestFrom(from.clone());
+        }
         if current_height >= self.remote_height {
+            return AfterPage::Finished;
+        }
+        if end_height.is_some_and(|end| end >= self.remote_height) {
+            return AfterPage::Importing;
+        }
+        match &self.target_from {
+            Some(proposer) if proposer != from => AfterPage::RequestFrom(proposer.clone()),
+            _ => AfterPage::AwaitStall,
+        }
+    }
+
+    /// Updates catch-up progress to `current_height` and returns whether catch-up is still in progress: below its
+    /// target, paging, importing a page, or with a page outstanding. A timed-out catch-up has ended. Only progress
+    /// toward the certified target refreshes the timeout, so paging that a responder keeps going lasts at most one
+    /// timeout beyond the target.
+    pub fn record_progress(&mut self, current_height: NodeHeight, timeout: Duration) -> bool {
+        if self.has_timed_out() {
             return false;
         }
         if current_height > self.last_progress_height {
             self.last_progress_height = current_height;
-            self.reset_timeout(timeout);
+            if current_height < self.remote_height {
+                self.reset_timeout(timeout);
+            }
         }
-        true
+        current_height < self.remote_height || self.paging || self.importing_page || self.is_awaiting_page()
     }
 
     pub fn reset_timeout(&mut self, timeout: Duration) {
-        let now = Instant::now();
+        let now = time::Instant::now();
         self.timeout_at = now + timeout;
         self.stall_window_start = now;
     }
 
-    /// When this catch-up, if it has not advanced, requests the rest of the range again. A responder stops streaming
-    /// when its task deadline passes or a send fails, so a re-request resumes the range well before `timeout` ends
-    /// the catch-up.
-    pub fn stall_deadline(&self, timeout: Duration) -> Instant {
+    /// When this catch-up asks another peer if its page has not arrived or it has not advanced. A peer may drop a
+    /// request it has no slot for, or fail to send its page, so asking again resumes well before `timeout` ends the
+    /// catch-up.
+    pub fn stall_deadline(&self, timeout: Duration) -> time::Instant {
         self.stall_window_start + timeout / CATCH_UP_STALL_WINDOWS_PER_TIMEOUT
     }
 
     pub fn restart_stall_window(&mut self) {
-        self.stall_window_start = Instant::now();
+        self.stall_window_start = time::Instant::now();
     }
 
     pub fn has_timed_out(&self) -> bool {
-        Instant::now() >= self.timeout_at
+        time::Instant::now() >= self.timeout_at
     }
 }
 
-/// A catch-up that has not advanced requests the rest of its range again this many times within
-/// `catch_up_request_timeout` before the catch-up times out.
+/// A catch-up that has not advanced asks for its page again this many times within `catch_up_request_timeout` before
+/// the catch-up times out.
 const CATCH_UP_STALL_WINDOWS_PER_TIMEOUT: u32 = 4;
 
 /// Completes at `deadline`, or never when there is none.
-async fn sleep_until_deadline(deadline: Option<Instant>) {
+async fn sleep_until_deadline(deadline: Option<time::Instant>) {
     match deadline {
-        Some(deadline) => time::sleep_until(deadline.into()).await,
+        Some(deadline) => time::sleep_until(deadline).await,
         None => std::future::pending().await,
     }
 }
@@ -2238,10 +2802,28 @@ mod tests {
     mod catch_up {
         use super::*;
 
+        /// A page whose blocks up to `end` passed validation, at least one of them new to this node.
+        fn new_blocks(end: u64) -> ImportedPage {
+            ImportedPage {
+                end_height: Some(NodeHeight(end)),
+                held_end_height: Some(NodeHeight(end)),
+                new_end_height: Some(NodeHeight(end)),
+            }
+        }
+
+        /// A page whose blocks up to `end` passed validation, all of them already held by this node.
+        fn held_blocks(end: u64) -> ImportedPage {
+            ImportedPage {
+                end_height: Some(NodeHeight(end)),
+                held_end_height: Some(NodeHeight(end)),
+                new_end_height: None,
+            }
+        }
+
         #[test]
         fn catch_up_stays_active_across_batch_boundaries_until_remote_height_is_reached() {
             let timeout = Duration::from_secs(15);
-            let mut catch_up = CatchUp::new(NodeHeight(250), NodeHeight(0), timeout, "peer-a");
+            let mut catch_up = CatchUp::new(Epoch(1), NodeHeight(250), NodeHeight(0), timeout, "peer-a");
 
             for height in [1, 99, 100, 150, 198, 249] {
                 assert!(
@@ -2257,7 +2839,7 @@ mod tests {
         #[test]
         fn a_stalled_catch_up_requests_the_rest_of_the_range_before_it_times_out() {
             let timeout = Duration::from_secs(20);
-            let mut catch_up = CatchUp::new(NodeHeight(250), NodeHeight(0), timeout, "peer-a");
+            let mut catch_up = CatchUp::new(Epoch(1), NodeHeight(250), NodeHeight(0), timeout, "peer-a");
             assert!(catch_up.stall_deadline(timeout) < catch_up.timeout_at);
 
             let timeout_at = catch_up.timeout_at;
@@ -2275,6 +2857,345 @@ mod tests {
             assert!(catch_up.record_progress(NodeHeight(10), timeout));
             assert!(catch_up.stall_window_start >= stall_window_start);
             assert!(catch_up.timeout_at >= timeout_at);
+        }
+
+        #[test]
+        fn a_page_answers_only_the_outstanding_request_from_its_peer() {
+            let mut catch_up = CatchUp::new(
+                Epoch(1),
+                NodeHeight(20),
+                NodeHeight(10),
+                Duration::from_secs(15),
+                "peer-a",
+            );
+            catch_up.requested("peer-a", 5);
+            assert!(!catch_up.take_page(4, &"peer-a"), "a stale request id");
+            assert!(!catch_up.take_page(5, &"peer-b"), "a peer that was not asked");
+            assert!(catch_up.take_page(5, &"peer-a"));
+            assert!(!catch_up.take_page(5, &"peer-a"), "a page is taken once");
+        }
+
+        #[test]
+        fn an_empty_startup_page_finishes_the_catch_up() {
+            let mut catch_up = CatchUp::new(
+                Epoch(1),
+                NodeHeight(0),
+                NodeHeight(0),
+                Duration::from_secs(15),
+                "peer-a",
+            );
+            catch_up.requested("peer-a", 0);
+            assert!(catch_up.take_page(0, &"peer-a"));
+            assert_eq!(
+                catch_up.after_page(&"peer-a", None, 0, ImportedPage::default(), NodeHeight(0)),
+                AfterPage::Finished
+            );
+        }
+
+        #[test]
+        fn a_page_that_continues_asks_the_same_peer_for_the_next() {
+            let mut catch_up = CatchUp::new(
+                Epoch(1),
+                NodeHeight(50),
+                NodeHeight(10),
+                Duration::from_secs(15),
+                "peer-a",
+            );
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(30)), 0, new_blocks(29), NodeHeight(20)),
+                AfterPage::RequestFrom("peer-a")
+            );
+            assert_eq!(catch_up.next_height, Some(NodeHeight(30)));
+        }
+
+        #[test]
+        fn a_request_to_another_peer_skips_no_forks() {
+            let mut catch_up = CatchUp::new(
+                Epoch(1),
+                NodeHeight(50),
+                NodeHeight(10),
+                Duration::from_secs(15),
+                "peer-a",
+            );
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(30)), 2, new_blocks(30), NodeHeight(20)),
+                AfterPage::RequestFrom("peer-a")
+            );
+            catch_up.requested("peer-a", 1);
+            assert_eq!(catch_up.next_skip, 2, "the same peer resumes past the forks it sent");
+            catch_up.requested("peer-b", 2);
+            assert_eq!(catch_up.next_skip, 0);
+            assert_eq!(
+                catch_up.next_height, None,
+                "another peer's page starts at this node's certified block"
+            );
+        }
+
+        #[test]
+        fn a_continuation_without_validated_blocks_is_not_followed() {
+            let timeout = Duration::from_secs(20);
+            let mut catch_up = CatchUp::new(Epoch(1), NodeHeight(10), NodeHeight(10), timeout, "peer-a");
+            catch_up.requested("peer-a", 0);
+            assert!(catch_up.take_page(0, &"peer-a"));
+            assert_eq!(
+                catch_up.after_page(
+                    &"peer-a",
+                    Some(NodeHeight(u64::MAX)),
+                    0,
+                    ImportedPage::default(),
+                    NodeHeight(10)
+                ),
+                AfterPage::Finished
+            );
+            assert_eq!(catch_up.remote_height, NodeHeight(10));
+            assert_eq!(catch_up.next_height, None);
+            assert!(!catch_up.is_behind_target());
+        }
+
+        #[test]
+        fn a_continuation_whose_blocks_fall_short_of_the_cursor_is_not_followed() {
+            let timeout = Duration::from_secs(20);
+            let mut catch_up = CatchUp::new(Epoch(1), NodeHeight(10), NodeHeight(10), timeout, "peer-a");
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(30)), 0, new_blocks(29), NodeHeight(29)),
+                AfterPage::RequestFrom("peer-a")
+            );
+            catch_up.requested("peer-a", 1);
+            assert!(catch_up.take_page(1, &"peer-a"));
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(u64::MAX)), 0, new_blocks(12), NodeHeight(29)),
+                AfterPage::Finished,
+                "a page answering from height 30 carried no validated block at or above it"
+            );
+            assert!(!catch_up.paging);
+            assert!(!catch_up.is_behind_target());
+        }
+
+        #[test]
+        fn a_continuation_must_advance_past_the_cursor() {
+            let timeout = Duration::from_secs(20);
+            let mut catch_up = CatchUp::new(Epoch(1), NodeHeight(10), NodeHeight(10), timeout, "peer-a");
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(30)), 2, new_blocks(30), NodeHeight(29)),
+                AfterPage::RequestFrom("peer-a")
+            );
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(30)), 2, new_blocks(30), NodeHeight(29)),
+                AfterPage::Finished,
+                "a page that repeats its cursor makes no progress"
+            );
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(30)), 3, new_blocks(30), NodeHeight(29)),
+                AfterPage::RequestFrom("peer-a"),
+                "a page from the certified block may continue at any height its blocks reach"
+            );
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(30)), 4, new_blocks(30), NodeHeight(29)),
+                AfterPage::RequestFrom("peer-a"),
+                "a page past a fork at the cursor height continues"
+            );
+        }
+
+        #[test]
+        fn pages_of_held_blocks_continue_only_to_greater_heights() {
+            let timeout = Duration::from_secs(20);
+            let mut catch_up = CatchUp::new(Epoch(1), NodeHeight(15), NodeHeight(8), timeout, "peer-a");
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(9)), 0, held_blocks(8), NodeHeight(8)),
+                AfterPage::RequestFrom("peer-a"),
+                "the first page starts at a block this node holds"
+            );
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(10)), 0, held_blocks(9), NodeHeight(8)),
+                AfterPage::RequestFrom("peer-a"),
+                "a held block above this node's certified block moves the cursor up"
+            );
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(10)), 1, held_blocks(10), NodeHeight(8)),
+                AfterPage::AwaitStall,
+                "a page that stays at the cursor height must bring a new block"
+            );
+        }
+
+        #[test]
+        fn a_page_of_blocks_this_node_holds_ends_the_paging() {
+            let timeout = Duration::from_secs(20);
+            let mut catch_up = CatchUp::new(Epoch(1), NodeHeight(30), NodeHeight(30), timeout, "peer-a");
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(30)), 1, new_blocks(30), NodeHeight(30)),
+                AfterPage::RequestFrom("peer-a")
+            );
+            catch_up.requested("peer-a", 1);
+            assert!(catch_up.take_page(1, &"peer-a"));
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(30)), 2, held_blocks(30), NodeHeight(30)),
+                AfterPage::Finished,
+                "a page that brings no new block does not continue, whatever its cursor"
+            );
+            assert!(!catch_up.paging);
+            assert_eq!(catch_up.next_height, None);
+            assert!(!catch_up.is_behind_target());
+        }
+
+        #[test]
+        fn honest_paging_holds_back_proposals_until_the_last_page() {
+            let timeout = Duration::from_secs(20);
+            let mut catch_up = CatchUp::new(Epoch(1), NodeHeight(10), NodeHeight(10), timeout, "peer-a");
+            catch_up.requested("peer-a", 0);
+            assert!(catch_up.take_page(0, &"peer-a"));
+            for height in 11..=60 {
+                assert!(
+                    catch_up.record_progress(NodeHeight(height), timeout),
+                    "a page's blocks keep the catch-up open at height {height}"
+                );
+            }
+            catch_up.importing_page = false;
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(61)), 0, new_blocks(60), NodeHeight(60)),
+                AfterPage::RequestFrom("peer-a")
+            );
+            catch_up.requested("peer-a", 1);
+            assert!(catch_up.is_behind_target(), "no proposal while paging");
+
+            assert!(catch_up.take_page(1, &"peer-a"));
+            for height in 61..=100 {
+                assert!(catch_up.record_progress(NodeHeight(height), timeout));
+            }
+            catch_up.importing_page = false;
+            assert_eq!(
+                catch_up.after_page(&"peer-a", None, 0, new_blocks(100), NodeHeight(100)),
+                AfterPage::Finished
+            );
+            assert!(!catch_up.is_behind_target());
+        }
+
+        #[test]
+        fn live_blocks_do_not_extend_a_paging_catch_up() {
+            let timeout = Duration::from_secs(20);
+            let mut catch_up = CatchUp::new(Epoch(1), NodeHeight(10), NodeHeight(10), timeout, "peer-a");
+            assert_eq!(
+                catch_up.after_page(&"peer-a", Some(NodeHeight(1_000)), 0, new_blocks(11), NodeHeight(11)),
+                AfterPage::RequestFrom("peer-a")
+            );
+            catch_up.requested("peer-a", 1);
+            let timeout_at = catch_up.timeout_at;
+            for height in 12..100 {
+                assert!(catch_up.record_progress(NodeHeight(height), timeout));
+            }
+            assert_eq!(
+                catch_up.timeout_at, timeout_at,
+                "only blocks a page imports, or progress toward a certified target, extend the catch-up"
+            );
+
+            catch_up.timeout_at = time::Instant::now();
+            assert!(!catch_up.is_behind_target());
+            assert!(!catch_up.record_progress(NodeHeight(100), timeout));
+        }
+
+        #[test]
+        fn blocks_a_page_imports_past_the_target_do_not_extend_the_catch_up() {
+            let timeout = Duration::from_secs(20);
+            let mut catch_up = CatchUp::new(Epoch(1), NodeHeight(10), NodeHeight(10), timeout, "peer-a");
+            catch_up.requested("peer-a", 0);
+            assert!(catch_up.take_page(0, &"peer-a"));
+            let timeout_at = catch_up.timeout_at;
+            for height in 11..=60 {
+                assert!(catch_up.record_progress(NodeHeight(height), timeout));
+            }
+            assert_eq!(
+                catch_up.timeout_at, timeout_at,
+                "only progress toward a certified target extends the catch-up"
+            );
+        }
+
+        #[test]
+        fn a_timed_out_catch_up_is_not_revived() {
+            let timeout = Duration::from_secs(20);
+            let mut catch_up = CatchUp::new(Epoch(1), NodeHeight(50), NodeHeight(10), timeout, "peer-a");
+            catch_up.timeout_at = time::Instant::now();
+            assert!(!catch_up.record_progress(NodeHeight(11), timeout));
+            assert!(catch_up.has_timed_out());
+            assert!(!catch_up.is_behind_target());
+        }
+
+        #[test]
+        fn a_peer_without_blocks_up_to_the_target_hands_over_to_the_proposer() {
+            let timeout = Duration::from_secs(15);
+            let mut catch_up = CatchUp::new(Epoch(1), NodeHeight(50), NodeHeight(10), timeout, "peer-a");
+            catch_up.raise_target(NodeHeight(60), Some("peer-b"));
+            assert_eq!(
+                catch_up.after_page(&"peer-a", None, 0, new_blocks(40), NodeHeight(40)),
+                AfterPage::RequestFrom("peer-b")
+            );
+            assert_eq!(
+                catch_up.next_height, None,
+                "the proposer's page starts at this node's certified block"
+            );
+
+            assert_eq!(
+                catch_up.after_page(&"peer-b", None, 0, new_blocks(45), NodeHeight(45)),
+                AfterPage::AwaitStall,
+                "the proposer itself is not asked again at once"
+            );
+        }
+
+        #[test]
+        fn a_page_that_reached_the_target_imports_its_blocks() {
+            let mut catch_up = CatchUp::new(
+                Epoch(1),
+                NodeHeight(50),
+                NodeHeight(10),
+                Duration::from_secs(15),
+                "peer-a",
+            );
+            assert_eq!(
+                catch_up.after_page(&"peer-a", None, 0, new_blocks(55), NodeHeight(40)),
+                AfterPage::Importing
+            );
+            assert!(
+                catch_up.is_behind_target(),
+                "proposing waits until the blocks are imported"
+            );
+        }
+
+        #[test]
+        fn a_catch_up_at_its_target_stays_open_while_its_page_is_outstanding() {
+            let timeout = Duration::from_secs(15);
+            let mut state = WorkerState {
+                catch_up: Some(CatchUp::new(
+                    Epoch(1),
+                    NodeHeight(10),
+                    NodeHeight(10),
+                    timeout,
+                    "peer-a",
+                )),
+                ..WorkerState::default()
+            };
+            state.catch_up.as_mut().unwrap().requested("peer-a", 0);
+            assert!(
+                !state.is_active_catch_up(),
+                "a catch-up at its target holds back no proposal"
+            );
+
+            let catch_up = state.active_catch_up_mut().unwrap();
+            assert!(
+                catch_up.record_progress(NodeHeight(11), timeout),
+                "an imported block keeps a catch-up whose page is outstanding"
+            );
+            catch_up.raise_target(NodeHeight(40), Some("peer-b"));
+            assert!(state.is_active_catch_up());
+            let catch_up = state.active_catch_up_mut().unwrap();
+            catch_up.raise_target(NodeHeight(20), Some("peer-c"));
+            assert_eq!(catch_up.remote_height, NodeHeight(40), "a target is never lowered");
+            assert_eq!(catch_up.target_from, Some("peer-b"));
+        }
+
+        #[test]
+        fn a_catch_up_at_its_target_lapses_with_its_page() {
+            let mut catch_up = CatchUp::new(Epoch(1), NodeHeight(10), NodeHeight(10), Duration::ZERO, "peer-a");
+            catch_up.requested("peer-a", 0);
+            assert!(!catch_up.is_awaiting_page());
+            assert!(!catch_up.record_progress(NodeHeight(11), Duration::ZERO));
         }
 
         #[test]

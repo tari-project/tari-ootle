@@ -72,6 +72,7 @@ use tari_ootle_storage::{
         BlockDiff,
         BlockTransactionExecution,
         EpochCheckpoint,
+        FinalizedTransactionInclusion,
         ForeignProposalRecord,
         LivenessCounters,
         LockedSubstateValue,
@@ -135,9 +136,10 @@ use crate::{
         foreign_substate_pledge,
         foreign_substate_pledge::ForeignSubstatePledgeCf,
         lock_conflict,
+        missing_transactions,
         parked_block,
         pending_state_tree_diff::ShardStateTreeDiff,
-        state_sync_rewind_point::{StateSyncMissingValueCf, StateSyncRewindPointCf},
+        state_sync_rewind_point::{StateSyncMissingValueByShardQuery, StateSyncRewindPointCf},
         state_transition,
         state_transition::StateTransitionType,
         state_tree,
@@ -520,6 +522,23 @@ impl<'a, TAddr: NodeAddressable + Serialize + DeserializeOwned + 'a, R: RocksRea
         last_change.cloned()
     }
 
+    /// The UP of `version` of `substate_id` on the branch ending at the chain's leaf, including one the branch has
+    /// since put DOWN, or `None` if no block of the branch put that version UP. A version is put UP at most once on a
+    /// branch, so at most one block can hold it.
+    fn block_diffs_select_up(
+        &self,
+        chain: &PendingChain,
+        substate_id: &SubstateId,
+        version: SubstateVersion,
+    ) -> Option<SubstateChange> {
+        let pending = self.pending_state();
+        chain
+            .ancestry()
+            .iter()
+            .find_map(|block_id| pending.block_diffs.get(block_id)?.version_up(substate_id, version))
+            .cloned()
+    }
+
     /// Fails with a query error if the chain's leaf block does not exist. A leaf in the pending-chain index always
     /// does, so only an empty chain needs the lookup.
     fn require_leaf_block_exists(&self, chain: &PendingChain, operation: &str) -> Result<(), StorageError> {
@@ -821,6 +840,19 @@ impl<'tx, TAddr: NodeAddressable + Serialize + DeserializeOwned + 'tx, R: RocksR
         Ok(data.finalized_at)
     }
 
+    fn finalized_transaction_inclusion_get(
+        &self,
+        tx_id: &TransactionId,
+    ) -> Result<Option<FinalizedTransactionInclusion>, StorageError> {
+        const OPERATION: &str = "finalized_transaction_inclusion_get";
+        let link = self
+            .db()
+            .cf(FinalizedTransactionLinkCf)?
+            .get(tx_id, OPERATION)
+            .optional()?;
+        Ok(link.and_then(|link| link.inclusion).map(Into::into))
+    }
+
     fn block_transaction_executions_get_pending_for_block(
         &self,
         transaction_id: &TransactionId,
@@ -1009,6 +1041,14 @@ impl<'tx, TAddr: NodeAddressable + Serialize + DeserializeOwned + 'tx, R: RocksR
     fn blocks_exists(&self, block_id: &BlockId) -> Result<bool, StorageError> {
         let exists = self.db().cf(BlockCf)?.exists(block_id, "blocks_exists")?;
         Ok(exists)
+    }
+
+    fn blocks_is_executed(&self, block_id: &BlockId) -> Result<bool, StorageError> {
+        let executed = self
+            .db()
+            .cf(block::ExecutedBlockIndex)?
+            .exists(block_id, "blocks_is_executed")?;
+        Ok(executed)
     }
 
     fn blocks_is_pending_ancestor(&self, descendant: &BlockId, ancestor: &BlockId) -> Result<bool, StorageError> {
@@ -1219,6 +1259,24 @@ impl<'tx, TAddr: NodeAddressable + Serialize + DeserializeOwned + 'tx, R: RocksR
             .ok_or_else(|| StorageError::NotFound {
                 item: "SubstateChange",
                 key: format!("{versioned} in {}", chain.leaf()),
+            })
+    }
+
+    fn block_diffs_get_up_for_versioned_substate_in_chain<'a, T: Into<VersionedSubstateIdRef<'a>>>(
+        &self,
+        chain: &PendingChain,
+        substate_id: T,
+    ) -> Result<SubstateChange, StorageError> {
+        const OPERATION: &str = "block_diffs_get_up_for_versioned_substate";
+        self.debug_assert_chain_is_current(chain)?;
+        self.require_leaf_block_exists(chain, OPERATION)?;
+
+        let versioned = substate_id.into();
+
+        self.block_diffs_select_up(chain, versioned.substate_id(), versioned.version())
+            .ok_or_else(|| StorageError::NotFound {
+                item: "SubstateChange",
+                key: format!("UP of {versioned} in {}", chain.leaf()),
             })
     }
 
@@ -1621,14 +1679,10 @@ impl<'tx, TAddr: NodeAddressable + Serialize + DeserializeOwned + 'tx, R: RocksR
         let substates_cf = self.db().cf(SubstateCf)?;
         let mut locked_substates = Vec::with_capacity(held.len());
         for (_, substate_id, lock) in held {
-            let pending_value = scope.ancestry().iter().find_map(|block_id| {
-                pending
-                    .block_diffs
-                    .get(block_id)?
-                    .version_up(substate_id, lock.version())?
-                    .up_substate()
-                    .map(|s| s.substate_value().clone())
-            });
+            let pending_value = self
+                .block_diffs_select_up(&scope, substate_id, lock.version())
+                .and_then(SubstateChange::into_up)
+                .map(Substate::into_substate_value);
             let value = match pending_value {
                 Some(value) => Some(value),
                 None => substates_cf
@@ -1786,10 +1840,7 @@ impl<'tx, TAddr: NodeAddressable + Serialize + DeserializeOwned + 'tx, R: RocksR
         const OPERATION: &str = "state_transitions_get_n_after";
 
         let query = self.db().cf(state_transition::ByShardAndStateVersionQuery)?;
-        let mut iter = query.query_range_iterator(
-            Ordering::Ascending,
-            (req_shard, state_version)..(Shard::max(), Version::MAX),
-        );
+        let mut iter = query.query_start_range_iterator(Ordering::Ascending, &(req_shard, state_version));
         let substate_cf = self.db().cf(SubstateCf)?;
 
         // NOTE: The state version may not have any transitions
@@ -1985,11 +2036,9 @@ impl<'tx, TAddr: NodeAddressable + Serialize + DeserializeOwned + 'tx, R: RocksR
         shard: Shard,
         from: Version,
     ) -> Result<Option<(SubstateAddress, Version)>, StorageError> {
-        let cf = self.db().cf(StateSyncMissingValueCf)?;
-        let start = cf.encode_key(&(shard, SubstateAddress::zero()));
-        let end = cf.encode_key(&(shard, SubstateAddress::max()));
+        let query = self.db().cf(StateSyncMissingValueByShardQuery)?;
         let mut earliest = None::<(SubstateAddress, Version)>;
-        for entry in cf.range_iterator(Ordering::Ascending, start..end) {
+        for entry in query.query_prefix_range_iterator(Ordering::Ascending, &shard) {
             let ((_, address), created_at) = entry?;
             if created_at >= from && earliest.is_none_or(|(_, version)| created_at < version) {
                 earliest = Some((address, created_at));
@@ -2141,6 +2190,14 @@ impl<'tx, TAddr: NodeAddressable + Serialize + DeserializeOwned + 'tx, R: RocksR
         const OPERATION: &str = "parked_block_exists";
         let exists = self.db().cf(parked_block::ParkedBlockCf)?.exists(block_id, OPERATION)?;
         Ok(exists)
+    }
+
+    fn parked_block_missing_transactions(&self, block_id: &BlockId) -> Result<Vec<TransactionId>, StorageError> {
+        let keys = self
+            .db()
+            .cf(missing_transactions::ByBlockIdQuery)?
+            .query_prefix_range_keys(Ordering::default(), block_id)?;
+        Ok(keys.into_iter().map(|(_, transaction_id)| transaction_id).collect())
     }
 
     fn parked_blocks_count_by_proposer(

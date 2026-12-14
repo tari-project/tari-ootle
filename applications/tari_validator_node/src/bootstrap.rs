@@ -83,6 +83,7 @@ use tari_ootle_transaction_validation::{
     BasicValidations,
     BlobReferenceValidator,
     EpochRangeValidator,
+    FeePoolInputSignerValidator,
     InputLimitValidator,
     InputsAreDeclarableValidator,
     InstructionLimitValidator,
@@ -507,6 +508,7 @@ pub async fn spawn_services(
         consensus_handle.clone(),
         consensus_constants.max_transaction_size_bytes,
         epoch_history_length,
+        load_served_epoch_oracle_config(&config).await?,
     )
     .await?;
     handles.push(join_handle);
@@ -589,6 +591,7 @@ async fn spawn_p2p_rpc<TStateStore: StateStore + Clone + Send + Sync + 'static>(
     consensus: ConsensusHandle,
     max_transaction_size_bytes: usize,
     epoch_history_length: u64,
+    epoch_oracle_config_json: Option<Arc<str>>,
 ) -> anyhow::Result<JoinHandle<Result<(), anyhow::Error>>> {
     let rpc_server = RpcServer::builder()
         .with_maximum_simultaneous_sessions(config.validator_node.rpc.max_simultaneous_sessions)
@@ -601,6 +604,7 @@ async fn spawn_p2p_rpc<TStateStore: StateStore + Clone + Send + Sync + 'static>(
             consensus,
             max_transaction_size_bytes,
             epoch_history_length,
+            epoch_oracle_config_json,
         ));
 
     let (notify_tx, notify_rx) = mpsc::unbounded_channel();
@@ -649,13 +653,14 @@ pub fn create_node_transaction_validator<TProvider: TemplateProvider>(
 }
 
 /// Builds the validations applied when a transaction is admitted to this node's mempool: the node-local chain
-/// plus the two epoch-window rules and the ingress-only input check.
+/// plus the two epoch-window rules and the ingress-only input checks.
 ///
-/// [`InputsAreDeclarableValidator`] is deliberately here rather than in [`create_node_transaction_validator`], which
-/// also backs `TariBlockTransactionValidator`. A rejection rule in block validation is a consensus rule: an
-/// upgraded validator would refuse a block that a non-upgraded one accepts. Refusing at ingress costs the
-/// sender and nothing else, and a block carrying such a transaction is still sound to execute: a virtual input
-/// aborts at input resolution, and an output-only one is locked and pledged without changing.
+/// [`InputsAreDeclarableValidator`] and [`FeePoolInputSignerValidator`] are deliberately here rather than in
+/// [`create_node_transaction_validator`], which also backs `TariBlockTransactionValidator`. A rejection rule in block
+/// validation is a consensus rule: an upgraded validator would refuse a block that a non-upgraded one accepts.
+/// Refusing at ingress costs the sender and nothing else, and a block carrying such a transaction is still sound to
+/// execute: a virtual input aborts at input resolution, an output-only one is locked and pledged without changing,
+/// and a fee pool whose claim key did not sign is locked until the claim fails its ownership check.
 pub fn create_mempool_transaction_validator<TProvider: TemplateProvider>(
     network: Network,
     template_manager: TProvider,
@@ -665,7 +670,8 @@ pub fn create_mempool_transaction_validator<TProvider: TemplateProvider>(
         .map_context(
             |_| (),
             create_node_transaction_validator(network, template_manager, constants)
-                .and_then(InputsAreDeclarableValidator::new()),
+                .and_then(InputsAreDeclarableValidator::new())
+                .and_then(FeePoolInputSignerValidator::new()),
         )
         .and_then(TransactionValidityWindowValidator::new(
             constants.max_transaction_validity_epochs,
@@ -724,6 +730,18 @@ async fn create_epoch_oracle<TStore: EpochOracleStore + BaseLayerBlockHeaderStor
             Ok(EpochOracle::Hybrid(oracle))
         },
     }
+}
+
+/// The JSON of the configured epoch oracle's config this node runs, which it serves so that indexers can follow
+/// changes to the validator set. None when the node runs the base layer oracle alone.
+async fn load_served_epoch_oracle_config(config: &ApplicationConfig) -> anyhow::Result<Option<Arc<str>>> {
+    let oracle_config = config.epoch_oracle.for_network(config.network);
+    if oracle_config.oracle_type == EpochOracleType::BaseLayer {
+        return Ok(None);
+    }
+    let configured = oracle_config.configured.load().await?;
+    let json = serde_json::to_string(&configured).context("Failed to serialize the epoch oracle config")?;
+    Ok(Some(json.into()))
 }
 
 async fn create_base_layer_epoch_oracle<TStore: EpochOracleStore + BaseLayerBlockHeaderStore + Clone + 'static>(

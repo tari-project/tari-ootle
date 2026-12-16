@@ -166,6 +166,7 @@ pub struct SendArgs {
     destination_public_key: FromHex<Vec<u8>>,
     #[clap(flatten)]
     common: CommonSubmitArgs,
+    #[clap(long, short = 'a', alias = "account")]
     source_account_name: Option<ComponentAddressOrName>,
 }
 
@@ -1036,6 +1037,38 @@ mod tests {
         let from_canonical = NewResourceOutput::from_str(&format!("template_{hex}:TKN")).unwrap();
         assert_eq!(from_hex.template_address, from_canonical.template_address);
         assert_eq!(from_canonical.token_symbol, "TKN");
+    }
+
+    #[test]
+    fn send_accepts_source_account_flag_spellings() {
+        use clap::Parser;
+
+        use crate::{cli::Cli, command::Command};
+
+        let resource = "resource_0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let destination = "0a0b0c0d";
+        for flag in ["--source-account-name", "--account", "-a"] {
+            let cli = Cli::try_parse_from([
+                "tari_ootle_wallet_cli",
+                "transactions",
+                "send",
+                "100",
+                resource,
+                destination,
+                "--max-fee",
+                "1000",
+                flag,
+                "my_account",
+            ])
+            .unwrap();
+            let Command::Transactions(TransactionSubcommand::Send(args)) = cli.command else {
+                panic!("expected transactions send");
+            };
+            assert!(
+                matches!(&args.source_account_name, Some(ComponentAddressOrName::Name(name)) if name == "my_account"),
+                "{flag} should set the source account"
+            );
+        }
     }
 
     fn sample_common_args(max_fee: u64) -> CommonSubmitArgs {

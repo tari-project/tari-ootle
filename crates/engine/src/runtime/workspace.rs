@@ -38,7 +38,11 @@ impl Workspace {
             // if the offset is None, we return the whole value
             return Ok(Some(value.value()));
         };
-        match value.value() {
+        let mut inner = value.value();
+        while let Value::Tag(_, tagged) = inner {
+            inner = tagged;
+        }
+        match inner {
             Value::Array(items) => Ok(items.get(offset)),
             Value::Map(items) => Ok(items.get(offset).map(|(_, v)| v)),
             // Unsupported value types
@@ -124,5 +128,57 @@ mod tests {
         let err = workspace.insert(1, with_proof).unwrap_err();
         assert!(matches!(err, WorkspaceError::WorkspaceIdAlreadyExists(1)));
         assert!(workspace.take_all_proofs().is_empty());
+    }
+
+    #[test]
+    fn tagged_array_and_map_items_are_reachable_by_offset() {
+        use tari_template_lib::types::Metadata;
+
+        let mut workspace = Workspace::default();
+        let arr_items = vec![Value::Text("first".to_string()), Value::Integer(7.into())];
+        let tagged_array = IndexedValue::from_value(Value::Tag(42, Box::new(Value::Array(arr_items)))).unwrap();
+        let map_items = vec![(Value::Text("k".to_string()), Value::Text("mapped".to_string()))];
+        let inner_tag = Value::Tag(100, Box::new(Value::Map(map_items)));
+        let tagged_map = IndexedValue::from_value(Value::Tag(99, Box::new(inner_tag))).unwrap();
+        let mut metadata = Metadata::new();
+        metadata.insert("owner", "alice");
+        let encoded_metadata = IndexedValue::from_type(&metadata).unwrap();
+        let tagged_scalar = IndexedValue::from_value(Value::Tag(7, Box::new(Value::Bytes(vec![1, 2, 3])))).unwrap();
+
+        workspace.insert(1, tagged_array.clone()).unwrap();
+        workspace.insert(2, tagged_map).unwrap();
+        workspace.insert(3, encoded_metadata.clone()).unwrap();
+        workspace.insert(4, tagged_scalar).unwrap();
+
+        // Without an offset, the outer Value::Tag wrapper is preserved intact.
+        assert_eq!(
+            workspace.get(WorkspaceOffsetId::new(1)).unwrap(),
+            Some(tagged_array.value())
+        );
+        assert_eq!(
+            workspace.get(WorkspaceOffsetId::new(3)).unwrap(),
+            Some(encoded_metadata.value())
+        );
+
+        // With an offset, single and nested CBOR tags are unwrapped before indexing Array/Map.
+        assert_eq!(
+            workspace.get(WorkspaceOffsetId::new(1).with_offset(0)).unwrap(),
+            Some(&Value::Text("first".to_string()))
+        );
+        assert_eq!(
+            workspace.get(WorkspaceOffsetId::new(1).with_offset(1)).unwrap(),
+            Some(&Value::Integer(7.into()))
+        );
+        assert_eq!(workspace.get(WorkspaceOffsetId::new(1).with_offset(2)).unwrap(), None);
+        assert_eq!(
+            workspace.get(WorkspaceOffsetId::new(2).with_offset(0)).unwrap(),
+            Some(&Value::Text("mapped".to_string()))
+        );
+        assert_eq!(
+            workspace.get(WorkspaceOffsetId::new(3).with_offset(0)).unwrap(),
+            Some(&Value::Text("alice".to_string()))
+        );
+        // A tagged non-collection still returns None on offset lookup.
+        assert_eq!(workspace.get(WorkspaceOffsetId::new(4).with_offset(0)).unwrap(), None);
     }
 }

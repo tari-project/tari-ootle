@@ -29,6 +29,9 @@ pub struct CallScope {
     /// Buckets the caller passed in as arguments. They remain the caller's: this frame may leave them unconsumed,
     /// and the caller keeps them once the frame is popped.
     inherited_buckets: IndexSet<BucketId>,
+    /// Address allocations the caller passed in as arguments. Like inherited buckets, they remain the caller's if
+    /// left unconsumed by this frame.
+    inherited_address_allocations: IndexSet<AddressAllocationId>,
     /// Proofs the caller passed in as arguments. A shown proof proves that the immediate caller holds it and is
     /// read-only here: the frame may inspect its resource, amount and ids, but cannot authorize, pass on, return,
     /// store or drop it.
@@ -54,6 +57,7 @@ impl CallScope {
             referenced: IndexSet::new(),
             proof_scope: IndexSet::new(),
             inherited_buckets: IndexSet::new(),
+            inherited_address_allocations: IndexSet::new(),
             shown_proofs: IndexSet::new(),
             component_lock: None,
             acting_component: None,
@@ -327,6 +331,14 @@ impl CallScope {
         self.proof_scope.iter()
     }
 
+    /// The address allocations this frame must account for before it is popped: those it holds that its caller did not
+    /// lend it.
+    pub fn address_allocations_owed(&self) -> impl Iterator<Item = &AddressAllocationId> {
+        self.address_allocation_scope
+            .iter()
+            .filter(|id| !self.inherited_address_allocations.contains(*id))
+    }
+
     pub fn include_owned_in_scope(&mut self, values: &IndexedWellKnownTypes) {
         for addr in values.referenced_substates() {
             // These are never able to bring these into scope
@@ -358,9 +370,11 @@ impl CallScope {
         }
         for allocation in values.component_address_allocations() {
             self.add_address_allocation_to_scope(allocation.id());
+            self.inherited_address_allocations.insert(allocation.id());
         }
         for allocation in values.resource_address_allocations() {
             self.add_address_allocation_to_scope(allocation.id());
+            self.inherited_address_allocations.insert(allocation.id());
         }
     }
 }
@@ -797,5 +811,25 @@ mod tests {
         comp_scope.add_substate_to_scope(res_id.clone()).unwrap();
         assert!(comp_scope.owned_nodes().contains(&comp_id));
         assert!(comp_scope.orphans().contains(&res_id));
+    }
+
+    #[test]
+    fn inherited_address_allocations_are_not_owed_by_child_scope() {
+        use tari_template_lib::models::{ComponentAddressAllocation, ResourceAddressAllocation};
+
+        let inherited_comp = ComponentAddressAllocation::new(10);
+        let inherited_resx = ResourceAddressAllocation::new(11);
+        let arg_types =
+            IndexedWellKnownTypes::from_value(&tari_bor::to_value(&(inherited_comp, inherited_resx)).unwrap()).unwrap();
+
+        let mut scope = CallScope::new();
+        scope.include_refs_in_scope(&arg_types);
+        scope.add_address_allocation_to_scope(12);
+
+        assert!(scope.is_address_allocation_in_scope(10));
+        assert!(scope.is_address_allocation_in_scope(11));
+        assert!(scope.is_address_allocation_in_scope(12));
+        let owed: Vec<AddressAllocationId> = scope.address_allocations_owed().copied().collect();
+        assert_eq!(owed, vec![12]);
     }
 }

@@ -8,10 +8,7 @@ use tari_template_lib_types::{
 };
 use time::PrimitiveDateTime;
 
-use crate::{
-    schema::confidential_outputs,
-    serialization::{deserialize_json, deserialize_stored_memo},
-};
+use crate::{schema::confidential_outputs, serialization::deserialize_json};
 
 #[derive(Debug, Clone, Identifiable, Queryable)]
 #[diesel(table_name = confidential_outputs)]
@@ -89,7 +86,7 @@ impl ConfidentialOutput {
                     item: "output",
                     details: "Corrupt db: invalid public asset tag".to_string(),
                 })?,
-            memo: deserialize_stored_memo(self.memo_json.as_deref()),
+            memo: self.memo_json.as_ref().map(deserialize_json).transpose()?,
             status: self.status.parse().map_err(|_| WalletStorageError::DecodingError {
                 operation: "try_into_output",
                 item: "output",
@@ -143,20 +140,5 @@ mod tests {
         let (max_val, account, vault) = sample_confidential_output(u64::MAX as i64);
         let model = max_val.try_into_output(&account, &vault).unwrap();
         assert_eq!(model.value, u64::MAX);
-    }
-
-    #[test]
-    fn malformed_stored_memo_json_falls_back_to_none() {
-        use tari_ootle_wallet_sdk::crypto::memo::Memo;
-
-        let (mut output, account, vault) = sample_confidential_output(500);
-        output.memo_json = Some(r#"{"DestinationTagAndBytes":"ff0102"}"#.to_string());
-        let model = output.clone().try_into_output(&account, &vault).unwrap();
-        assert_eq!(model.memo, None);
-
-        let valid_memo = Memo::new_u256([0xab; 32]);
-        output.memo_json = Some(serialize_json(&valid_memo).unwrap());
-        let model = output.try_into_output(&account, &vault).unwrap();
-        assert_eq!(model.memo, Some(valid_memo));
     }
 }

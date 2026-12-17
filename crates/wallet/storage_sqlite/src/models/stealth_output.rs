@@ -19,7 +19,7 @@ use time::PrimitiveDateTime;
 
 use crate::{
     schema::stealth_outputs,
-    serialization::{deserialize_hex_try_from, deserialize_json, deserialize_stored_memo},
+    serialization::{deserialize_hex_try_from, deserialize_json},
 };
 
 /// Reconstructs a [`SpendAuthorization`] from the two persisted (nullable) columns. A row with neither column set is
@@ -117,7 +117,7 @@ impl StealthOutput {
                 }
             })?,
             tag_byte: UtxoTag::new(self.tag_byte as u32),
-            memo: deserialize_stored_memo(self.memo_json.as_deref()),
+            memo: self.memo_json.as_ref().map(deserialize_json).transpose()?,
             auth: reconstruct_spend_authorization(self.spend_key.as_deref(), self.condition_root.as_deref())?,
             minimum_value_promise: self.minimum_value_promise as u64,
             status: self.status.parse().map_err(|_| WalletStorageError::DecodingError {
@@ -175,7 +175,7 @@ impl TryFrom<StealthOutput> for StealthOutputInfo {
                 details: "Corrupt db: invalid hex representation".to_string(),
             })?,
             value: value.value as u64,
-            memo: deserialize_stored_memo(value.memo_json.as_deref()),
+            memo: value.memo_json.as_ref().map(deserialize_json).transpose()?,
             is_on_chain: value.is_on_chain,
         })
     }
@@ -275,27 +275,5 @@ mod tests {
         assert_eq!(converted_max.spent_version, Some(SubstateVersion::new(u64::MAX)));
         let info_max = StealthOutputInfo::try_from(max_values).unwrap();
         assert_eq!(info_max.value, u64::MAX);
-    }
-
-    #[test]
-    fn malformed_stored_memo_json_falls_back_to_none() {
-        use tari_ootle_wallet_sdk::crypto::memo::Memo;
-
-        let (mut output, owner) = sample_stealth_output();
-        output.memo_json = Some(r#"{"U256":"deadbeef"}"#.to_string());
-
-        let converted = output.clone().try_convert(owner).unwrap();
-        assert_eq!(converted.memo, None);
-
-        let info = StealthOutputInfo::try_from(output.clone()).unwrap();
-        assert_eq!(info.memo, None);
-
-        let valid_memo = Memo::new_message("gm").unwrap();
-        output.memo_json = Some(serialize_json(&valid_memo).unwrap());
-        assert_eq!(
-            output.clone().try_convert(owner).unwrap().memo,
-            Some(valid_memo.clone())
-        );
-        assert_eq!(StealthOutputInfo::try_from(output).unwrap().memo, Some(valid_memo));
     }
 }

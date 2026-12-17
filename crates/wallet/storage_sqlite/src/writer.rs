@@ -107,13 +107,7 @@ use crate::{
     models,
     models::{AddressBookEntryChangeset, StealthOutputUpdate, WebauthnRegistrationPasskey},
     reader::ReadTransaction,
-    serialization::{
-        deserialize_hex_try_from,
-        deserialize_json,
-        deserialize_stored_memo,
-        serialize_hex,
-        serialize_json,
-    },
+    serialization::{deserialize_hex_try_from, deserialize_json, serialize_hex, serialize_json},
 };
 
 const LOG_TARGET: &str = "auth::tari::dan::wallet_sdk::storage_sqlite::writer";
@@ -1830,7 +1824,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 }
             })?,
             public_asset_tag: None,
-            memo: deserialize_stored_memo(locked_output.memo_json.as_deref()),
+            memo: locked_output.memo_json.as_ref().map(deserialize_json).transpose()?,
             status: OutputStatus::LockedForSpend,
             lock_id: Some(lock_id),
         })

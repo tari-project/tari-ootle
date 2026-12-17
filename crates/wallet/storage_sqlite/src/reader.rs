@@ -41,6 +41,7 @@ use tari_ootle_wallet_sdk::{
         ImportedKeyId,
         KeyType,
         NonFungibleToken,
+        OutgoingOutputMemo,
         OutputStatus,
         ResourceModel,
         SigningRequestId,
@@ -132,6 +133,54 @@ impl<'a> ReadTransaction<'a> {
             .map_err(|e| WalletStorageError::general("rollback", e))?;
         self.is_done = true;
         Ok(())
+    }
+
+    fn load_outgoing_output_memos_for_transactions(
+        &mut self,
+        tx_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<OutgoingOutputMemo>>, WalletStorageError> {
+        const OPERATION: &str = "load_outgoing_output_memos_for_transactions";
+        const CHUNK_SIZE: usize = 500;
+        use crate::schema::outgoing_output_memos;
+
+        let mut by_tx: std::collections::HashMap<String, Vec<OutgoingOutputMemo>> = std::collections::HashMap::new();
+        if tx_ids.is_empty() {
+            return Ok(by_tx);
+        }
+
+        for chunk in tx_ids.chunks(CHUNK_SIZE) {
+            let rows = outgoing_output_memos::table
+                .select((
+                    outgoing_output_memos::transaction_id,
+                    outgoing_output_memos::resource_address,
+                    outgoing_output_memos::commitment,
+                    outgoing_output_memos::memo_json,
+                ))
+                .filter(outgoing_output_memos::transaction_id.eq_any(chunk))
+                .order(outgoing_output_memos::id.asc())
+                .load::<(Option<String>, String, String, String)>(self.connection())
+                .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+
+            for (tx_id, resource_address, commitment, memo_json) in rows {
+                let Some(tx_id) = tx_id else {
+                    continue;
+                };
+                let resource_address = resource_address.parse().map_err(|e| WalletStorageError::DecodingError {
+                    operation: OPERATION,
+                    item: "resource_address",
+                    details: format!("Failed to parse resource address: {e}"),
+                })?;
+                let commitment = deserialize_hex_try_from(&commitment)?;
+                let memo = deserialize_json(&memo_json)?;
+                by_tx.entry(tx_id).or_default().push(OutgoingOutputMemo {
+                    resource_address,
+                    commitment,
+                    memo,
+                });
+            }
+        }
+
+        Ok(by_tx)
     }
 }
 
@@ -304,8 +353,9 @@ impl WalletStoreReader for ReadTransaction<'_> {
     // -------------------------------- Transactions -------------------------------- //
     fn transactions_get(&mut self, transaction_id: TransactionId) -> Result<WalletTransaction, WalletStorageError> {
         use crate::schema::transactions;
+        let tx_id_hex = serialize_hex(transaction_id);
         let row = transactions::table
-            .filter(transactions::transaction_id.eq(serialize_hex(transaction_id)))
+            .filter(transactions::transaction_id.eq(&tx_id_hex))
             .first::<models::TransactionRecord>(self.connection())
             .optional()
             .map_err(|e| WalletStorageError::general("transaction_get", e))?
@@ -315,7 +365,9 @@ impl WalletStoreReader for ReadTransaction<'_> {
                 key: transaction_id.to_string(),
             })?;
 
-        let transaction = row.try_into_wallet_transaction()?;
+        let outgoing_memos = self.load_outgoing_output_memos_for_transactions(&[tx_id_hex])?;
+        let memos = outgoing_memos.into_values().next().unwrap_or_default();
+        let transaction = row.try_into_wallet_transaction(memos)?;
         Ok(transaction)
     }
 
@@ -365,7 +417,15 @@ impl WalletStoreReader for ReadTransaction<'_> {
             .load::<models::TransactionRecord>(self.connection())
             .map_err(|e| WalletStorageError::general("transactions_fetch_all", e))?;
 
-        rows.into_iter().map(|row| row.try_into_wallet_transaction()).collect()
+        let tx_ids = rows.iter().map(|r| r.transaction_id.clone()).collect::<Vec<_>>();
+        let mut memos_by_tx = self.load_outgoing_output_memos_for_transactions(&tx_ids)?;
+
+        rows.into_iter()
+            .map(|row| {
+                let memos = memos_by_tx.remove(&row.transaction_id).unwrap_or_default();
+                row.try_into_wallet_transaction(memos)
+            })
+            .collect()
     }
 
     // -------------------------------- Substates -------------------------------- //

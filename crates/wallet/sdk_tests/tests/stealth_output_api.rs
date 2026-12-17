@@ -1660,6 +1660,152 @@ async fn create_transfer_statements_selection_adds_and_tracks_change_output() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn create_transfer_statements_persists_outgoing_memo_on_wallet_transaction() {
+    let sets = [ValidatorSetFixture::new(1)];
+    let network = ProvingNetwork::new(&sets, 0);
+    let test = TestWithNetwork::with_network(network);
+    let sdk = test.sdk();
+    let sender = sdk
+        .accounts_api()
+        .get_account_by_address(&Test::test_account_address())
+        .unwrap();
+
+    let stealth_resource = resource_address_from_seed(11);
+    sdk.resources_api()
+        .upsert_resource(
+            &stealth_resource,
+            &Resource::new(
+                ResourceType::Stealth,
+                SubstateOwnerRule::None,
+                ResourceAccessRules::new(),
+                Metadata::new(),
+                None,
+                None,
+                6,
+                false,
+            ),
+        )
+        .unwrap();
+    add_owned_stealth_output(&test, &sender, stealth_resource, 100);
+
+    let (_, recipient_pk) = random_keypair();
+    let (_, recipient_view_pk) = random_keypair();
+    let recipient = tari_ootle_address::OotleAddress::new(
+        sender.address().network(),
+        recipient_view_pk.to_byte_type(),
+        recipient_pk.to_byte_type(),
+    );
+    let bridge_memo = tari_ootle_wallet_sdk::crypto::memo::Memo::new_u256([0xAB; 32]);
+
+    let lock = sdk.locks_api().create_lock().unwrap();
+    let built = sdk
+        .stealth_transfer_api()
+        .create_transfer_statements(lock.id(), &[TransferStatementSpec {
+            sender: sender.clone(),
+            resource_address: stealth_resource,
+            input_selection: InputSelection::Selection(UtxoInputSelection::PreferConfidential),
+            outputs: vec![TransferOutput {
+                address: recipient,
+                revealed_amount: Amount::zero(),
+                blinded_amount: 40,
+                memo: Some(bridge_memo.clone()),
+                pay_to: PayTo::StealthPublicKey,
+            }],
+        }])
+        .await
+        .unwrap();
+
+    let expected_commitment = *built.statements[0].outputs_statement.outputs[0].commitment();
+    let tx = tari_ootle_transaction::Transaction::builder_localnet(Epoch(1))
+        .build_and_seal(&tari_crypto::ristretto::RistrettoSecretKey::from(77u64));
+    let lock_id = lock.keep_locked();
+    let tx_id = sdk
+        .transaction_api()
+        .insert_new_transaction(tx, None, &[*sender.component_address()], false, &[lock_id])
+        .unwrap();
+
+    let stored = sdk.transaction_api().get(tx_id).unwrap();
+    assert_eq!(stored.outgoing_memos.len(), 1);
+    assert_eq!(stored.outgoing_memos[0].resource_address, stealth_resource);
+    assert_eq!(stored.outgoing_memos[0].commitment, expected_commitment);
+    assert_eq!(stored.outgoing_memos[0].memo, bridge_memo);
+
+    let listed = sdk
+        .transaction_api()
+        .fetch_all(None, Some(*sender.component_address()))
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].outgoing_memos, stored.outgoing_memos);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stealth_transfer_persists_outgoing_memo_on_wallet_transaction() {
+    let sets = [ValidatorSetFixture::new(1)];
+    let network = ProvingNetwork::new(&sets, 0);
+    let test = TestWithNetwork::with_network(network);
+    let sdk = test.sdk();
+    let sender = sdk
+        .accounts_api()
+        .get_account_by_address(&Test::test_account_address())
+        .unwrap();
+    add_owned_stealth_output(&test, &sender, STEALTH_TARI_RESOURCE_ADDRESS, 500);
+
+    let (_, recipient_pk) = random_keypair();
+    let (_, recipient_view_pk) = random_keypair();
+    let recipient = tari_ootle_address::OotleAddress::new(
+        sender.address().network(),
+        recipient_view_pk.to_byte_type(),
+        recipient_pk.to_byte_type(),
+    );
+    let transfer_memo = tari_ootle_wallet_sdk::crypto::memo::Memo::new_message("bridge-transfer").unwrap();
+
+    let (lock, built) = sdk
+        .stealth_transfer_api()
+        .transfer(sender.clone(), StealthTransferParams {
+            fee_params: TransferFeeParams::new(UtxoInputSelection::ConfidentialOnly),
+            input_selection: UtxoInputSelection::ConfidentialOnly,
+            inputs: None,
+            outputs: vec![
+                TransferOutput {
+                    address: recipient.clone(),
+                    revealed_amount: Amount::zero(),
+                    blinded_amount: 20,
+                    memo: None,
+                    pay_to: PayTo::StealthPublicKey,
+                },
+                TransferOutput {
+                    address: recipient,
+                    revealed_amount: Amount::zero(),
+                    blinded_amount: 40,
+                    memo: Some(transfer_memo.clone()),
+                    pay_to: PayTo::StealthPublicKey,
+                },
+            ],
+            badge_usage: BadgeUsage::None,
+            resource_address: STEALTH_TARI_RESOURCE_ADDRESS,
+            max_fee: 100,
+            max_epoch: Epoch(10),
+            is_dry_run: false,
+        })
+        .await
+        .unwrap();
+
+    let _ = built.transaction;
+    let sealed = tari_ootle_transaction::Transaction::builder_localnet(Epoch(1))
+        .build_and_seal(&tari_crypto::ristretto::RistrettoSecretKey::from(78u64));
+    let lock_id = lock.keep_locked();
+    let tx_id = sdk
+        .transaction_api()
+        .insert_new_transaction(sealed, None, &[*sender.component_address()], false, &[lock_id])
+        .unwrap();
+
+    let stored = sdk.transaction_api().get(tx_id).unwrap();
+    assert_eq!(stored.outgoing_memos.len(), 1);
+    assert_eq!(stored.outgoing_memos[0].resource_address, STEALTH_TARI_RESOURCE_ADDRESS);
+    assert_eq!(stored.outgoing_memos[0].memo, transfer_memo);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn create_transfer_statements_selection_rejects_excess_outputs_with_change() {
     let sets = [ValidatorSetFixture::new(1)];
     let network = ProvingNetwork::new(&sets, 0);

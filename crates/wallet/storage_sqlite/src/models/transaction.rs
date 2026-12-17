@@ -8,7 +8,7 @@ use log::*;
 use tari_ootle_common_types::displayable::Displayable;
 use tari_ootle_transaction::Transaction;
 use tari_ootle_wallet_sdk::{
-    models::{TransactionStatus, WalletTransaction},
+    models::{OutgoingOutputMemo, TransactionStatus, WalletTransaction},
     storage::WalletStorageError,
 };
 use time::PrimitiveDateTime;
@@ -43,7 +43,10 @@ pub struct TransactionRecord {
 }
 
 impl TransactionRecord {
-    pub fn try_into_wallet_transaction(self) -> Result<WalletTransaction, WalletStorageError> {
+    pub fn try_into_wallet_transaction(
+        self,
+        outgoing_memos: Vec<OutgoingOutputMemo>,
+    ) -> Result<WalletTransaction, WalletStorageError> {
         let full = deserialize_json::<Transaction, _>(&self.transaction_json)?;
         let is_dry_run = full.is_dry_run();
         // The DB row holds the full transaction (so we can re-submit if needed). The
@@ -86,6 +89,7 @@ impl TransactionRecord {
                 .unwrap_or_else(|_| Some(Duration::from_secs(0))),
             submitted_at: self.submitted_at,
             last_update_time: self.updated_at,
+            outgoing_memos,
         })
     }
 }

@@ -230,10 +230,6 @@ impl Memo {
         }
     }
 
-    // We implement a custom encoding (that **almost** matches borsh). Because we are very byte constrained and since we
-    // know that the max length is 253 bytes we can use a single byte for the length. Borsh uses a u32 for length (3
-    // extra bytes of overhead).
-
     fn validate(&self) -> Result<(), &'static str> {
         match self {
             Self::U256(b) if b.len() != 32 => Err("U256 memo must be exactly 32 bytes"),
@@ -250,6 +246,10 @@ impl Memo {
             Self::SenderAddress(_) => Ok(()),
         }
     }
+
+    // We implement a custom encoding (that **almost** matches borsh). Because we are very byte constrained and since we
+    // know that the max length is 253 bytes we can use a single byte for the length. Borsh uses a u32 for length (3
+    // extra bytes of overhead).
 
     pub fn encode_into<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
         self.validate()

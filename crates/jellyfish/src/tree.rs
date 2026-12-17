@@ -259,6 +259,7 @@ impl<'a, R: 'a + TreeStoreReader<P>, P: Clone> JellyfishMerkleTree<'a, R, P> {
 
         match node {
             Node::Internal(internal_node) => {
+                internal_node.validate()?;
                 // There is a small possibility that the old internal node is intact.
                 // Traverse all the path touched by `kvs` from this internal node.
                 let range_iter = NibbleRangeIterator::new(kvs, depth);
@@ -574,6 +575,7 @@ impl<'a, R: 'a + TreeStoreReader<P>, P: Clone> JellyfishMerkleTree<'a, R, P> {
             }
             match next_node {
                 Node::Internal(internal_node) => {
+                    internal_node.validate()?;
                     let queried_child_index = nibble_iter.next().ok_or(JmtStorageError::InconsistentState)?;
                     let (child_node_key, mut siblings_in_internal) = internal_node.get_child_with_siblings(
                         &next_node_key,
@@ -659,7 +661,12 @@ impl<'a, R: 'a + TreeStoreReader<P>, P: Clone> JellyfishMerkleTree<'a, R, P> {
 
     fn get_root_node(&self, version: Version) -> Result<Node<P>, JmtStorageError> {
         let root_node_key = NodeKey::new_empty_path(version);
-        self.reader.get_node(&root_node_key)
+        let node = self.reader.get_node(&root_node_key)?;
+        match &node {
+            Node::Internal(internal_node) => internal_node.validate()?,
+            Node::Leaf(_) | Node::Null => {},
+        }
+        Ok(node)
     }
 
     pub fn get_root_hash(&self, version: Version) -> Result<TreeHash, JmtStorageError> {
@@ -681,6 +688,10 @@ impl<'a, R: 'a + TreeStoreReader<P>, P: Clone> JellyfishMerkleTree<'a, R, P> {
         after: Option<&LeafKey>,
         limit: usize,
     ) -> Result<Vec<LeafNode<P>>, JmtStorageError> {
+        if limit == 0 {
+            self.get_root_node(version)?;
+            return Ok(Vec::new());
+        }
         let mut leaves = Vec::new();
         // Each key carries the kind its parent's `Child` entry records (`None` for the root). Children are pushed last
         // first, so they are visited in nibble order.
@@ -694,6 +705,7 @@ impl<'a, R: 'a + TreeStoreReader<P>, P: Clone> JellyfishMerkleTree<'a, R, P> {
             }
             match node {
                 Node::Internal(internal_node) => {
+                    internal_node.validate()?;
                     let children = internal_node.children_sorted().collect::<Vec<_>>();
                     for (child_nibble, child) in children.into_iter().rev() {
                         let child_key = key.gen_child_node_key(child.version, child_nibble)?;
@@ -737,6 +749,7 @@ impl<'a, R: 'a + TreeStoreReader<P>, P: Clone> JellyfishMerkleTree<'a, R, P> {
             }
             match node {
                 Node::Internal(internal_node) => {
+                    internal_node.validate()?;
                     for (child_nibble, child) in internal_node.children_sorted() {
                         stack.push((
                             key.gen_child_node_key(child.version, child_nibble)?,
@@ -1644,5 +1657,87 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn get_leaves_after_zero_limit_validates_root_existence_and_integrity() {
+        let mem = MemoryTreeStore::<u64>::new();
+        let err = JellyfishMerkleTree::new(&mem, V1)
+            .get_leaves_after(99, None, 0)
+            .unwrap_err();
+        assert!(
+            matches!(err, JmtStorageError::NotFound(ref k) if *k == NodeKey::new_empty_path(99)),
+            "{err:?}"
+        );
+
+        // Existing valid version returns empty vec when limit == 0
+        let (mem, _, _) = two_leaf_tree();
+        assert!(
+            JellyfishMerkleTree::new(&mem, V1)
+                .get_leaves_after(1, None, 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn it_errors_on_internal_node_with_null_typed_child_pointing_to_internal() {
+        let mut mem = MemoryTreeStore::<()>::new();
+        let [a, b, c] = three_level_keys();
+        let values = [a, b, c].map(|k| (k, Some((jmt_node_hash(&10), ()))));
+        let (_, diff) = JellyfishMerkleTree::new(&mem, V1)
+            .batch_put_value_set(values, None, 1)
+            .unwrap();
+        for (k, v) in diff.node_batch {
+            mem.insert_node(k, v).unwrap();
+        }
+
+        // Corrupt root's child entry for `a`'s internal subtree to carry `NodeType::Null` via `Child`'s public fields.
+        // Because `Child::is_leaf()` is `false` for both `NodeType::Internal` and `NodeType::Null`, `expected_leaf`
+        // alone (`false == false`) would not catch the corrupt `NodeType::Null` child.
+        let root_key = NodeKey::new_empty_path(1);
+        let Node::Internal(valid_root) = mem.get_node(&root_key).unwrap() else {
+            panic!("expected internal root");
+        };
+        let mut children = valid_root.into_children();
+        let a_nibble = a.get_nibble(0).unwrap();
+        let orig_child = children.get(a_nibble).unwrap().clone();
+        children.insert(a_nibble, Child {
+            hash: orig_child.hash,
+            version: orig_child.version,
+            node_type: NodeType::Null,
+        });
+        // Construct an InternalNode via a sibling leaf + the corrupt Null child by bypassing `try_new`? Wait:
+        // `InternalNode` fields are private to `types`, so construct via `Node::Internal` in crate!
+        let corrupt_root = InternalNode::new_unchecked_for_test(children, 3);
+        mem.nodes
+            .insert(root_key.clone(), TreeNode::new_latest(Node::Internal(corrupt_root)));
+
+        let jmt = JellyfishMerkleTree::new(&mem, V1);
+        assert!(matches!(
+            jmt.get_with_proof_ext(a.as_ref(), 1),
+            Err(JmtStorageError::InconsistentState)
+        ));
+        assert!(matches!(
+            jmt.get_with_proof_ext(c.as_ref(), 1),
+            Err(JmtStorageError::InconsistentState)
+        ));
+        assert!(matches!(
+            jmt.get_leaves_after(1, None, 10),
+            Err(JmtStorageError::InconsistentState)
+        ));
+        assert!(matches!(
+            jmt.get_leaves_after(1, None, 0),
+            Err(JmtStorageError::InconsistentState)
+        ));
+        assert!(matches!(
+            jmt.get_all_nodes_referenced(root_key),
+            Err(JmtStorageError::InconsistentState)
+        ));
+        assert!(matches!(jmt.get_leaf_count(1), Err(JmtStorageError::InconsistentState)));
+        assert!(matches!(
+            jmt.batch_put_value_set([(a, Some((jmt_node_hash(&99), ())))], Some(1), 2),
+            Err(JmtStorageError::InconsistentState)
+        ));
     }
 }

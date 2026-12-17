@@ -80,42 +80,8 @@ impl BoundedSpawn {
     /// thread pool. The thread pool is then responsible for polling the future
     /// until it completes.
     ///
-    /// If the number of pending tasks exceeds the num_permits value given to `BoundedExecutor::new`
-    /// the future returned from spawn will block until a permit is released.
-    ///
-    /// See [module level][mod] documentation for more details.
-    ///
-    /// [mod]: index.html
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use tokio::runtime::Handle;
-    /// use tari_comms::bounded_executor::BoundedExecutor;
-    ///
-    /// # fn dox() {
-    /// // Create the runtime
-    /// let executor = BoundedExecutor::new(1);
-    ///
-    /// // Spawn a future onto the runtime
-    /// // NOTE: BoundedExecutor::spawn is an async function and therefore, must be polled/awaited for the task to be spawned
-    /// let task1 = executor.spawn(async {
-    ///     println!("now running on a worker thread");
-    /// });
-    /// // This will spawn after task1
-    /// let task2 = executor.spawn(async {
-    ///     println!("will always run after the first task");
-    /// });
-    ///
-    /// Handle::current().block_on(task1);
-    /// Handle::current().block_on(task2);
-    /// # }
-    /// ```
-    ///
-    /// # Panics
-    ///
-    /// This function panics if the spawn fails. Failure occurs if the executor
-    /// is currently at capacity and is unable to spawn a new future.
+    /// If the number of pending tasks exceeds the `num_permits` value given to `BoundedSpawn::new`,
+    /// the future returned from `spawn` waits until a permit is released.
     #[allow(dead_code)]
     pub async fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where

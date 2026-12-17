@@ -338,6 +338,12 @@ where TStore: WalletStore
         Ok(session)
     }
 
+    /// Discards an in-progress registration ceremony (for example after an invalid attestation response) so its
+    /// single-use challenge cannot be retried.
+    pub async fn abort_registration(&self, session_id: &str) {
+        drop(self.registration_sessions.remove(session_id).await);
+    }
+
     /// Finalizing registration, remove session from store, save passkey (public key of credential) to DB,
     /// and return the newly inserted passkey row ID.
     ///
@@ -352,7 +358,14 @@ where TStore: WalletStore
         passkey: Passkey,
         setup_token: Option<&str>,
     ) -> Result<u32, WebauthnServiceError> {
-        let session = self.registration_sessions.get(session_id.as_str()).await?;
+        let peek = self.registration_sessions.get(session_id.as_str()).await?;
+        if !peek.allow_existing {
+            if self.is_enrolled()? {
+                return Err(WebauthnServiceError::AlreadyEnrolled);
+            }
+            self.verify_setup_token(setup_token)?;
+        }
+        let session = self.registration_sessions.remove(session_id.as_str()).await?;
         let (id, file_to_remove) = self.wallet_store.with_write_tx(|tx| {
             let existing = tx.webauthn_reg_list_passkeys()?;
             if !session.allow_existing && !existing.is_empty() {
@@ -392,7 +405,6 @@ where TStore: WalletStore
                 .and_then(|s| s.file_path);
             Ok((id, file_to_remove))
         })?;
-        let _unused = self.registration_sessions.remove(session_id.as_str()).await;
         if let Some(path) = file_to_remove &&
             let Err(err) = fs::remove_file(&path) &&
             err.kind() != io::ErrorKind::NotFound
@@ -459,8 +471,15 @@ where TStore: WalletStore
         Ok((challenge, session_id))
     }
 
+    #[cfg(test)]
     pub async fn auth_passkey(&self, session_id: &str) -> Result<PasskeyAuthentication, WebauthnServiceError> {
-        Ok(self.auth_sessions.get(session_id).await?.passkey_auth.clone())
+        Ok(self.auth_sessions.get(session_id).await?.passkey_auth)
+    }
+
+    /// Atomically removes and returns the [`PasskeyAuthentication`] challenge for `session_id` so each authentication
+    /// ceremony is strictly single-use.
+    pub async fn take_auth_passkey(&self, session_id: &str) -> Result<PasskeyAuthentication, WebauthnServiceError> {
+        Ok(self.auth_sessions.remove(session_id).await?.passkey_auth)
     }
 
     /// Checks a verified assertion's signature counter against the stored credential and stores the
@@ -487,11 +506,6 @@ where TStore: WalletStore
             tx.webauthn_reg_update_passkey(&passkey)?;
             Ok(())
         })
-    }
-
-    pub async fn finish_authentication(&self, session_id: &str) -> Result<(), WebauthnServiceError> {
-        self.auth_sessions.remove(session_id).await?;
-        Ok(())
     }
 }
 
@@ -1012,5 +1026,39 @@ mod tests {
             .unwrap();
         assert!(service.is_enrolled().unwrap());
         assert!(!token_path.exists());
+    }
+
+    #[tokio::test]
+    async fn take_auth_passkey_and_finish_registration_consume_ceremony_sessions_once() {
+        let (service, _temp) = service();
+        enrol(&service, "owner").await.unwrap();
+
+        let (_challenge, auth_session_id) = service.start_authentication(&webauthn()).await.unwrap();
+        service.take_auth_passkey(&auth_session_id).await.unwrap();
+        let second_take = service.take_auth_passkey(&auth_session_id).await.unwrap_err();
+        assert!(matches!(
+            second_take,
+            WebauthnServiceError::SessionStore(SessionStoreError::SessionNotFound { .. })
+        ));
+
+        let reg_session_id = service
+            .start_registration("owner".to_string(), None, passkey_reg("owner"), true)
+            .await
+            .unwrap();
+        let second_pk = passkey_with_cred_id(&URL_SAFE_NO_PAD.encode([1u8; 16]));
+        let third_pk = passkey_with_cred_id(&URL_SAFE_NO_PAD.encode([2u8; 16]));
+        service
+            .finish_registration(reg_session_id.clone(), second_pk, None)
+            .await
+            .unwrap();
+        let reuse_err = service
+            .finish_registration(reg_session_id, third_pk, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            reuse_err,
+            WebauthnServiceError::SessionStore(SessionStoreError::SessionNotFound { .. })
+        ));
+        assert_eq!(service.wallet_passkeys().unwrap().len(), 2);
     }
 }

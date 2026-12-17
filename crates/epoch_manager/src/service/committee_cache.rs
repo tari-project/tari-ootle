@@ -14,10 +14,13 @@ type CacheMap<TAddr> = Arc<RwLock<HashMap<(Epoch, ShardGroup), Arc<OnceCell<Arc<
 /// `(epoch, shard_group)` the cached `Arc<Committee>` is shared by all callers
 /// until [`CommitteeCache::clear`] is called at the next epoch boundary.
 ///
-/// Concurrent first-fetches for the same key are coalesced via [`OnceCell`]:
-/// only one initializer runs; the rest await the same future and all receive
-/// the same `Arc`. After successful initialization, subsequent lookups are an
-/// atomic load on the cell — no lock acquisition.
+/// Concurrent first-fetches from [`EpochManagerHandle`] for the same key are
+/// coalesced via [`OnceCell`]: only one initializer runs; the rest await the
+/// same future and all receive the same `Arc`. Lookups from the
+/// [`EpochManagerService`] task are not coalesced and must use
+/// [`CommitteeCache::get`] and [`CommitteeCache::try_insert`]. After successful
+/// initialization, subsequent lookups are an atomic load on the cell — no lock
+/// acquisition.
 ///
 /// On error (or panic / cancellation of the initializer) the cell stays
 /// uninitialized so the next caller retries — the right behaviour for
@@ -39,6 +42,10 @@ impl<TAddr: NodeAddressable> CommitteeCache<TAddr> {
 
     /// Returns the cached committee for `key`, or runs `init` to fetch it,
     /// coalescing with any concurrent caller for the same key.
+    ///
+    /// Must not be called from the `EpochManagerService` task: handle initializers
+    /// wait on that task, so awaiting their permit there deadlocks. The service
+    /// uses [`CommitteeCache::get`] and [`CommitteeCache::try_insert`].
     pub async fn get_or_try_init<F, Fut, E>(
         &self,
         key: (Epoch, ShardGroup),

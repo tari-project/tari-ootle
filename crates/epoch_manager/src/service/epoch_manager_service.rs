@@ -785,7 +785,13 @@ mod tests {
         tx.commit().unwrap();
     }
 
-    fn create_service(global_db: TestGlobalDb, shutdown: &Shutdown) -> EpochManagerService<TestSpec> {
+    fn create_service_with_oracle<TSpec: EpochManagerSpec<Addr = RistrettoPublicKeyBytes>>(
+        global_db: TestGlobalDb,
+        epoch_events: TSpec::EpochEventOracle,
+        tx_request: mpsc::Sender<EpochManagerRequest<RistrettoPublicKeyBytes>>,
+        rx_request: mpsc::Receiver<EpochManagerRequest<RistrettoPublicKeyBytes>>,
+        shutdown: &Shutdown,
+    ) -> (EpochManagerService<TSpec>, EpochManagerHandle<RistrettoPublicKeyBytes>) {
         let config = EpochManagerConfig {
             network: ootle_network::Network::LocalNet,
             base_layer_confirmations: 0,
@@ -794,27 +800,35 @@ mod tests {
             num_preshards: NumPreshards::P256,
             fee_claim_public_key: RistrettoPublicKeyBytes::zero(),
         };
-        let (_, rx_request) = mpsc::channel(1);
         let (tx_events, _) = broadcast::channel(16);
-        EpochManagerService {
+        let committee_cache = CommitteeCache::new();
+        let current_epoch = Arc::new(AtomicU64::new(0));
+        let handle = EpochManagerHandle::new(
+            tx_request,
+            tx_events.downgrade(),
+            current_epoch.clone(),
+            committee_cache.clone(),
+        );
+        let service = EpochManagerService {
             rx_request,
-            inner: EpochManager::new(
-                config,
-                global_db,
-                RistrettoPublicKeyBytes::zero(),
-                Arc::new(AtomicU64::new(0)),
-            ),
-            epoch_events: NoOracle,
+            inner: EpochManager::new(config, global_db, RistrettoPublicKeyBytes::zero(), current_epoch),
+            epoch_events,
             tx_events,
             is_initial_epoch_sync_complete: false,
             has_epoch_changed: false,
             waiting_for_scanning_complete: Vec::new(),
-            committee_cache: CommitteeCache::new(),
+            committee_cache,
             diagnostics: Arc::new(NoopSink),
             pending_activation: None,
             has_unpublished_pending_activation: false,
             shutdown: shutdown.to_signal(),
-        }
+        };
+        (service, handle)
+    }
+
+    fn create_service(global_db: TestGlobalDb, shutdown: &Shutdown) -> EpochManagerService<TestSpec> {
+        let (tx_request, rx_request) = mpsc::channel(1);
+        create_service_with_oracle::<TestSpec>(global_db, NoOracle, tx_request, rx_request, shutdown).0
     }
 
     /// Reads the committee the way an [`EpochManagerHandle`] does, through the shared cache.
@@ -1489,38 +1503,14 @@ mod tests {
 
         register(&global_db, 1, Epoch(5));
 
-        let config = EpochManagerConfig {
-            network: ootle_network::Network::LocalNet,
-            base_layer_confirmations: 0,
-            committee_size: NonZeroU32::new(10).unwrap(),
-            validator_node_sidechain_id: None,
-            num_preshards: NumPreshards::P256,
-            fee_claim_public_key: RistrettoPublicKeyBytes::zero(),
-        };
         let (tx_request, rx_request) = mpsc::channel(10);
-        let (tx_events, _) = broadcast::channel(16);
-        let committee_cache = CommitteeCache::new();
-        let current_epoch = Arc::new(AtomicU64::new(0));
-        let handle = EpochManagerHandle::new(
+        let (mut service, handle) = create_service_with_oracle::<PendingSpec>(
+            global_db,
+            PendingOracle,
             tx_request.clone(),
-            tx_events.downgrade(),
-            current_epoch.clone(),
-            committee_cache.clone(),
-        );
-        let mut service = EpochManagerService::<PendingSpec> {
             rx_request,
-            inner: EpochManager::new(config, global_db, RistrettoPublicKeyBytes::zero(), current_epoch),
-            epoch_events: PendingOracle,
-            tx_events,
-            is_initial_epoch_sync_complete: false,
-            has_epoch_changed: false,
-            waiting_for_scanning_complete: Vec::new(),
-            committee_cache,
-            diagnostics: Arc::new(NoopSink),
-            pending_activation: None,
-            has_unpublished_pending_activation: false,
-            shutdown: shutdown.to_signal(),
-        };
+            &shutdown,
+        );
         service
             .activate_epoch(Epoch(5), FixedHash::from([1; 32]))
             .await

@@ -1,6 +1,3 @@
-[target.nanosplus]
-runner = "speculos -m nanosplus" # Or change the target
-
 [unstable]
 avoid-dev-deps = true
 build-std = ["core", "alloc"]

@@ -21,13 +21,13 @@ mod key_derive;
 mod state;
 
 #[cfg(not(any(
-    target_os = "nanosplus",
-    target_os = "nanox",
-    target_os = "stax",
-    target_os = "flex",
-    target_os = "apex_p"
+    ledger_device = "nanosplus",
+    ledger_device = "nanox",
+    ledger_device = "stax",
+    ledger_device = "flex",
+    ledger_device = "apex_p"
 )))]
-compile_error!("Unsupported target OS. This app supports Ledger Nano S Plus, Nano X, Stax, Flex, and Apex Pro.");
+compile_error!("Unsupported Ledger device. This app supports Ledger Nano S Plus, Nano X, Stax, Flex, and Apex Pro.");
 
 ledger_device_sdk::set_panic!(ledger_device_sdk::exiting_panic);
 

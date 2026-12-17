@@ -143,6 +143,18 @@ diesel::table! {
 }
 
 diesel::table! {
+    outgoing_output_memos (id) {
+        id -> Integer,
+        lock_id -> Nullable<Integer>,
+        transaction_id -> Nullable<Text>,
+        resource_address -> Text,
+        commitment -> Text,
+        memo_json -> Text,
+        created_at -> Timestamp,
+    }
+}
+
+diesel::table! {
     resources (id) {
         id -> Integer,
         address -> Text,
@@ -427,6 +439,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     key_manager_states,
     locks,
     non_fungible_tokens,
+    outgoing_output_memos,
     resources,
     shard_state_version_claims,
     shard_state_versions,

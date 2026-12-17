@@ -57,6 +57,7 @@ use crate::{
         InputSpendData,
         KeyBranch,
         KeyId,
+        OutgoingOutputMemo,
         OutputStatus,
         ProvenUp,
         StealthBalance,
@@ -680,6 +681,21 @@ impl<'a, TSpec: WalletSdkSpec> StealthOutputsApi<'a, TSpec> {
     pub fn add_output(&self, output: &StealthOutputModel) -> Result<(), StealthOutputsApiError> {
         let mut tx = self.store.create_write_tx()?;
         tx.stealth_outputs_insert(output)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records memos for outgoing stealth outputs created under `lock_id`.
+    pub fn add_outgoing_output_memos(
+        &self,
+        lock_id: WalletLockId,
+        memos: &[OutgoingOutputMemo],
+    ) -> Result<(), StealthOutputsApiError> {
+        if memos.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.store.create_write_tx()?;
+        tx.outgoing_output_memos_insert(lock_id, memos)?;
         tx.commit()?;
         Ok(())
     }

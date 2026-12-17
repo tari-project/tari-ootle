@@ -55,6 +55,7 @@ use tari_ootle_wallet_sdk::{
         NewAccountData,
         NewSigningRequest,
         NonFungibleToken,
+        OutgoingOutputMemo,
         OutputStatus,
         ProvenUp,
         SigningRequestId,
@@ -2652,6 +2653,14 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             });
         }
 
+        diesel::update(
+            crate::schema::outgoing_output_memos::table
+                .filter(crate::schema::outgoing_output_memos::lock_id.eq(lock_id)),
+        )
+        .set(crate::schema::outgoing_output_memos::transaction_id.eq(&transaction_id))
+        .execute(self.connection())
+        .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+
         Ok(())
     }
 
@@ -2663,12 +2672,22 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         const OPERATION: &str = "locks_unlink_transaction";
         use crate::schema::locks;
 
+        let transaction_id = serialize_hex(transaction_id);
         diesel::update(
             locks::table
                 .filter(locks::id.eq(lock_id))
-                .filter(locks::transaction_id.eq(serialize_hex(transaction_id))),
+                .filter(locks::transaction_id.eq(&transaction_id)),
         )
         .set(locks::transaction_id.eq::<Option<String>>(None))
+        .execute(self.connection())
+        .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+
+        diesel::update(
+            crate::schema::outgoing_output_memos::table
+                .filter(crate::schema::outgoing_output_memos::lock_id.eq(lock_id))
+                .filter(crate::schema::outgoing_output_memos::transaction_id.eq(&transaction_id)),
+        )
+        .set(crate::schema::outgoing_output_memos::transaction_id.eq::<Option<String>>(None))
         .execute(self.connection())
         .map_err(|e| WalletStorageError::general(OPERATION, e))?;
 
@@ -2708,15 +2727,85 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             self.record_finalized_revealed_spend(lock_id, vault_address, revealed_before, diff)?;
         }
         self.record_finalized_stealth_spends(lock_id, affected_stealth_balances, diff)?;
+        diesel::update(
+            crate::schema::outgoing_output_memos::table
+                .filter(crate::schema::outgoing_output_memos::lock_id.eq(lock_id)),
+        )
+        .set(crate::schema::outgoing_output_memos::lock_id.eq::<Option<i32>>(None))
+        .execute(self.connection())
+        .map_err(|e| WalletStorageError::general("locks_unlock_finalized", e))?;
         self.locks_delete(lock_id)?;
         Ok(())
     }
 
     fn locks_release(&mut self, lock_id: WalletLockId) -> Result<(), WalletStorageError> {
+        const OPERATION: &str = "locks_release";
+        use crate::schema::{outgoing_output_memos, transactions};
+
         self.confidential_outputs_release_by_lock_id(lock_id)?;
         self.stealth_outputs_release_by_lock_id(lock_id)?;
         self.vaults_release_lock_revealed_funds(lock_id)?;
+
+        // Delete outgoing memos that belong to an abandoned/unlinked lock or a transaction that was never stored.
+        // Memos attached to a stored transaction (e.g. Rejected/InvalidTransaction) are detached and preserved.
+        let stored_tx_ids = transactions::table.select(transactions::transaction_id.nullable());
+        diesel::delete(
+            outgoing_output_memos::table
+                .filter(outgoing_output_memos::lock_id.eq(lock_id))
+                .filter(
+                    outgoing_output_memos::transaction_id
+                        .is_null()
+                        .or(outgoing_output_memos::transaction_id.ne_all(stored_tx_ids)),
+                ),
+        )
+        .execute(self.connection())
+        .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+
+        diesel::update(outgoing_output_memos::table.filter(outgoing_output_memos::lock_id.eq(lock_id)))
+            .set(outgoing_output_memos::lock_id.eq::<Option<i32>>(None))
+            .execute(self.connection())
+            .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+
         self.locks_delete(lock_id)?;
+
+        Ok(())
+    }
+
+    fn outgoing_output_memos_insert(
+        &mut self,
+        lock_id: WalletLockId,
+        memos: &[OutgoingOutputMemo],
+    ) -> Result<(), WalletStorageError> {
+        const OPERATION: &str = "outgoing_output_memos_insert";
+        if memos.is_empty() {
+            return Ok(());
+        }
+        use crate::schema::{locks, outgoing_output_memos};
+
+        let transaction_id: Option<String> = locks::table
+            .select(locks::transaction_id)
+            .filter(locks::id.eq(lock_id))
+            .first(self.connection())
+            .optional()
+            .map_err(|e| WalletStorageError::general(OPERATION, e))?
+            .ok_or_else(|| WalletStorageError::NotFound {
+                operation: OPERATION,
+                entity: "lock".to_string(),
+                key: lock_id.to_string(),
+            })?;
+
+        for entry in memos {
+            diesel::insert_into(outgoing_output_memos::table)
+                .values((
+                    outgoing_output_memos::lock_id.eq(Some(lock_id)),
+                    outgoing_output_memos::transaction_id.eq(transaction_id.as_deref()),
+                    outgoing_output_memos::resource_address.eq(entry.resource_address.to_string()),
+                    outgoing_output_memos::commitment.eq(serialize_hex(entry.commitment)),
+                    outgoing_output_memos::memo_json.eq(serialize_json(&entry.memo)?),
+                ))
+                .execute(self.connection())
+                .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+        }
 
         Ok(())
     }

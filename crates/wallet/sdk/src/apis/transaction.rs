@@ -230,6 +230,7 @@ where
                     is_dry_run: true,
                     submitted_at: None,
                     last_update_time: now_utc(),
+                    outgoing_memos: vec![],
                 })
             },
         }

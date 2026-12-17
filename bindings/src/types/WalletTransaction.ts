@@ -4,6 +4,7 @@ import type { ProposalCertificate } from "./ProposalCertificate";
 import type { PrunedTransaction } from "./PrunedTransaction";
 import type { TransactionStatus } from "./TransactionStatus";
 import type { NewAccountData } from "./wallet-types/NewAccountData";
+import type { OutgoingOutputMemo } from "./wallet-types/OutgoingOutputMemo";
 
 export type WalletTransaction = {
   id: string;
@@ -27,4 +28,8 @@ export type WalletTransaction = {
    */
   submitted_at: string | null;
   last_update_time: string;
+  /**
+   * Memos attached to outgoing stealth outputs created by this wallet in this transaction.
+   */
+  outgoing_memos: Array<OutgoingOutputMemo>;
 };

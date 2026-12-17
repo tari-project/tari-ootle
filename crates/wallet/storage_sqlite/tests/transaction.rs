@@ -8,14 +8,16 @@ use tari_crypto::{
     keys::PublicKey,
     ristretto::{RistrettoPublicKey, RistrettoSecretKey},
 };
+use tari_engine_types::substate::SubstateDiff;
 use tari_ootle_common_types::{Epoch, optional::Optional};
 use tari_ootle_transaction::{Transaction, TransactionId, args};
 use tari_ootle_wallet_sdk::{
-    models::{KeyBranch, KeyId, TransactionStatus},
+    crypto::memo::Memo,
+    models::{KeyBranch, KeyId, LockOwner, OutgoingOutputMemo, TransactionStatus},
     storage::{CommittableStore, ReadableWalletStore, WalletStoreReader, WalletStoreWriter, WriteableWalletStore},
 };
 use tari_ootle_wallet_storage_sqlite::SqliteWalletStore;
-use tari_template_lib_types::ComponentAddress;
+use tari_template_lib_types::{ComponentAddress, ResourceAddress, crypto::PedersenCommitmentBytes};
 
 fn build_transaction() -> Transaction {
     let key = RistrettoSecretKey::from(123u64);
@@ -170,4 +172,95 @@ fn unknown_linked_accounts_are_ignored() {
     let by_known: Vec<_> = tx.transactions_fetch_all(None, Some(known)).unwrap();
     assert_eq!(by_known.len(), 1);
     assert_eq!(by_known[0].id, tx_id);
+}
+
+fn sample_outgoing_memo(seed: u8, tag: &str) -> OutgoingOutputMemo {
+    OutgoingOutputMemo {
+        resource_address: ResourceAddress::new([seed; 32].into()),
+        commitment: PedersenCommitmentBytes::from_array([seed.wrapping_add(1); 32]),
+        memo: Memo::new_message(tag).unwrap(),
+    }
+}
+
+#[test]
+fn outgoing_memos_survive_lock_finalization_and_load_in_fetch_all() {
+    let db = SqliteWalletStore::try_open(":memory:").unwrap();
+    db.run_migrations().unwrap();
+
+    let tx_model = build_linked_transaction(11);
+    let tx_id = tx_model.calculate_id();
+    let memo_a = sample_outgoing_memo(1, "bridge-wrap-1");
+    let memo_b = sample_outgoing_memo(2, "bridge-wrap-2");
+
+    let mut tx = db.create_write_tx().unwrap();
+    let lock_a = tx.locks_create(None, LockOwner::Wallet).unwrap();
+    let lock_b = tx.locks_create(None, LockOwner::Wallet).unwrap();
+    tx.outgoing_output_memos_insert(lock_a, std::slice::from_ref(&memo_a))
+        .unwrap();
+    tx.outgoing_output_memos_insert(lock_b, std::slice::from_ref(&memo_b))
+        .unwrap();
+    tx.locks_link_transaction(lock_a, tx_id).unwrap();
+    tx.locks_link_transaction(lock_b, tx_id).unwrap();
+    tx.transactions_insert(&tx_model, None, &[], false).unwrap();
+    tx.locks_unlock_finalized(lock_a, &SubstateDiff::new()).unwrap();
+    tx.locks_unlock_finalized(lock_b, &SubstateDiff::new()).unwrap();
+    tx.commit().unwrap();
+
+    let mut rtx = db.create_read_tx().unwrap();
+    let fetched = rtx.transactions_get(tx_id).unwrap();
+    assert_eq!(fetched.outgoing_memos, vec![memo_a.clone(), memo_b.clone()]);
+
+    let all = rtx.transactions_fetch_all(None, None).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].outgoing_memos, vec![memo_a, memo_b]);
+}
+
+#[test]
+fn outgoing_memos_cleanup_on_release_and_follow_lock_relink() {
+    let db = SqliteWalletStore::try_open(":memory:").unwrap();
+    db.run_migrations().unwrap();
+
+    let tx1 = build_linked_transaction(21);
+    let tx1_id = tx1.calculate_id();
+    let tx2 = build_linked_transaction(22);
+    let tx2_id = tx2.calculate_id();
+    let unstored_tx_id = build_linked_transaction(23).calculate_id();
+    let memo_abandoned = sample_outgoing_memo(3, "abandoned");
+    let memo_unstored = sample_outgoing_memo(5, "unstored-tx");
+    let memo_moved = sample_outgoing_memo(4, "relinked");
+
+    let mut tx = db.create_write_tx().unwrap();
+    // Unlinked lock released -> outgoing memos are deleted.
+    let abandoned_lock = tx.locks_create(None, LockOwner::Wallet).unwrap();
+    tx.outgoing_output_memos_insert(abandoned_lock, std::slice::from_ref(&memo_abandoned))
+        .unwrap();
+    tx.locks_release(abandoned_lock).unwrap();
+
+    // Lock linked to a transaction that was never stored -> releasing deletes its outgoing memos.
+    let unstored_lock = tx.locks_create(None, LockOwner::Wallet).unwrap();
+    tx.outgoing_output_memos_insert(unstored_lock, std::slice::from_ref(&memo_unstored))
+        .unwrap();
+    tx.locks_link_transaction(unstored_lock, unstored_tx_id).unwrap();
+    tx.locks_release(unstored_lock).unwrap();
+
+    // Unlinking a lock clears transaction_id; re-linking moves memos to the new transaction.
+    let lock = tx.locks_create(None, LockOwner::Wallet).unwrap();
+    tx.outgoing_output_memos_insert(lock, std::slice::from_ref(&memo_moved))
+        .unwrap();
+    tx.locks_link_transaction(lock, tx1_id).unwrap();
+    tx.locks_unlink_transaction(lock, tx1_id).unwrap();
+    tx.locks_link_transaction(lock, tx2_id).unwrap();
+    tx.transactions_insert(&tx1, None, &[], false).unwrap();
+    tx.transactions_insert(&tx2, None, &[], false).unwrap();
+    // Inserting the previously unstored tx afterwards must see no orphaned memos from unstored_lock.
+    let unstored_tx = build_linked_transaction(23);
+    tx.transactions_insert(&unstored_tx, None, &[], false).unwrap();
+    // Releasing a lock attached to a stored transaction (e.g. rejected tx) preserves its memos.
+    tx.locks_release(lock).unwrap();
+    tx.commit().unwrap();
+
+    let mut rtx = db.create_read_tx().unwrap();
+    assert!(rtx.transactions_get(tx1_id).unwrap().outgoing_memos.is_empty());
+    assert!(rtx.transactions_get(unstored_tx_id).unwrap().outgoing_memos.is_empty());
+    assert_eq!(rtx.transactions_get(tx2_id).unwrap().outgoing_memos, vec![memo_moved]);
 }

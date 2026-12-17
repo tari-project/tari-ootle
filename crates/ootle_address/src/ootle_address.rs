@@ -310,11 +310,12 @@ pub enum OotleAddressError {
 
 #[cfg(feature = "serde")]
 mod serde_impl {
-    use std::borrow::Cow;
-
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
+    use tari_template_lib_types::serde_helpers::BytesVisitor;
 
     use super::*;
+
+    const MAX_BYTE_LENGTH: usize = OotleAddress::MIN_BYTE_LENGTH + DestinationTag::MAX_LEN;
 
     impl Serialize for OotleAddress {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -338,8 +339,8 @@ mod serde_impl {
                 OotleAddress::decode_bech32(&s).map_err(D::Error::custom)
             } else {
                 // Deserialize from bytes
-                let bytes: Cow<'_, [u8]> = Deserialize::deserialize(deserializer)?;
-                OotleAddress::from_bytes(&bytes).map_err(D::Error::custom)
+                let bytes = deserializer.deserialize_bytes(BytesVisitor::with_max_len(MAX_BYTE_LENGTH))?;
+                OotleAddress::from_bytes(bytes.as_ref()).map_err(D::Error::custom)
             }
         }
     }
@@ -730,6 +731,61 @@ mod tests {
                 assert_eq!(addr.account_public_key(), deserialized.account_public_key());
                 assert_eq!(addr.destination_tag(), Some(&destination_tag));
             }
+        }
+
+        #[test]
+        fn it_deserializes_from_bytes_only_binary_deserializer() {
+            use serde::{
+                Deserialize,
+                Deserializer,
+                de::{self, Visitor},
+                forward_to_deserialize_any,
+            };
+
+            struct StrictBytesDeserializer<'a>(&'a [u8]);
+
+            impl<'de> Deserializer<'de> for StrictBytesDeserializer<'de> {
+                type Error = de::value::Error;
+
+                forward_to_deserialize_any! {
+                    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                    option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+                    enum identifier ignored_any
+                }
+
+                fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+                    Err(de::Error::custom("unexpected deserialize_any"))
+                }
+
+                fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                    visitor.visit_borrowed_bytes(self.0)
+                }
+
+                fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                    visitor.visit_byte_buf(self.0.to_vec())
+                }
+
+                fn is_human_readable(&self) -> bool {
+                    false
+                }
+            }
+
+            let destination_tag = DestinationTag::new_checked(vec![1, 2, 3, 4]).unwrap();
+            let addr = sample(9).with_destination_tag(destination_tag);
+            let raw = addr.to_bytes();
+
+            let deserialized = OotleAddress::deserialize(StrictBytesDeserializer(&raw)).unwrap();
+            assert_eq!(deserialized, addr);
+
+            // Oversized byte slices are rejected by BytesVisitor's max length bound.
+            let mut oversized = raw;
+            oversized.resize(OotleAddress::MIN_BYTE_LENGTH + DestinationTag::MAX_LEN + 1, 0);
+            assert!(OotleAddress::deserialize(StrictBytesDeserializer(&oversized)).is_err());
+
+            // Oversized DestinationTag byte slices are also rejected by BytesVisitor's bound.
+            let oversized_tag = vec![0u8; DestinationTag::MAX_LEN + 1];
+            let err = DestinationTag::deserialize(StrictBytesDeserializer(&oversized_tag)).unwrap_err();
+            assert!(err.to_string().contains("invalid length"), "got: {err}");
         }
     }
 }

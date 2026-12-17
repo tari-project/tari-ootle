@@ -78,7 +78,7 @@ mod serde_impl {
                 DestinationTag::new_checked(bytes)
                     .ok_or_else(|| serde::de::Error::custom("Invalid DestinationTag length"))
             } else {
-                let bytes = deserializer.deserialize_byte_buf(BytesVisitor::new())?;
+                let bytes = deserializer.deserialize_byte_buf(BytesVisitor::with_max_len(DestinationTag::MAX_LEN))?;
                 DestinationTag::new_checked(bytes)
                     .ok_or_else(|| serde::de::Error::custom("Invalid DestinationTag length"))
             }

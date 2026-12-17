@@ -387,12 +387,13 @@ impl IndexerRestApiClient {
         sse.into_stream()
     }
 
-    /// Joins `path` onto the current endpoint. The endpoint is read once, so a request built from the result goes
-    /// to a single indexer even if [`set_endpoint`](Self::set_endpoint) runs while it is in flight.
+    /// Joins `path` onto the current endpoint via [`url_for_segments`](Self::url_for_segments).
     fn url_for(&self, path: &str) -> String {
         self.url_for_segments(path.split('/')).into()
     }
 
+    /// Joins `segments` onto the current endpoint. The endpoint is read once, so a request built from the result
+    /// goes to a single indexer even if [`set_endpoint`](Self::set_endpoint) runs while it is in flight.
     fn url_for_segments<'a>(&self, segments: impl IntoIterator<Item = &'a str>) -> Url {
         let mut url = self.endpoint.borrow().clone();
         if let Ok(mut path_segments) = url.path_segments_mut() {
@@ -577,11 +578,12 @@ mod tests {
 
     use super::*;
 
-    /// Answers one request with `head` followed by `body`, then holds the connection open until the client closes
-    /// it. Returns the URL to connect to.
-    fn serve_once(head: String, body: Vec<u8>) -> String {
+    /// Answers one request with `head` followed by `body`, capturing the request target and holding the connection
+    /// open until the client closes it. Returns the base URL and a receiver for the captured request target.
+    fn serve_once_capturing_target(head: String, body: Vec<u8>) -> (String, std::sync::mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (tx_target, rx_target) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let mut req = [0u8; 4096];
@@ -591,12 +593,25 @@ mod tests {
                 assert!(n > 0, "the client closed before sending a request");
                 received.extend_from_slice(&req[..n]);
             }
+            let target = String::from_utf8_lossy(&received)
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or_default()
+                .to_string();
+            let _ignore = tx_target.send(target);
             if sock.write_all(head.as_bytes()).is_err() || sock.write_all(&body).is_err() {
                 return;
             }
             while matches!(sock.read(&mut req), Ok(n) if n > 0) {}
         });
-        format!("http://{addr}")
+        (format!("http://{addr}"), rx_target)
+    }
+
+    /// Answers one request with `head` followed by `body`, then holds the connection open until the client closes
+    /// it. Returns the URL to connect to.
+    fn serve_once(head: String, body: Vec<u8>) -> String {
+        serve_once_capturing_target(head, body).0
     }
 
     /// An error body that opens a JSON object with an `error` message followed by an array that runs past the read
@@ -784,43 +799,28 @@ mod tests {
             with_slash.url_for("substates/fetch"),
             "https://indexer.example/api/v1/substates/fetch"
         );
+
+        let with_query = IndexerRestApiClient::connect("https://indexer.example/api?key=x").unwrap();
+        let mut url = with_query.url_for_segments(["substates", "abc"]);
+        append_query(&mut url, "version=1");
+        assert_eq!(
+            url.as_str(),
+            "https://indexer.example/api/substates/abc?key=x&version=1"
+        );
     }
 
     #[tokio::test]
     async fn get_substate_percent_encodes_special_nft_ids_and_preserves_query_params() {
-        use std::sync::mpsc;
-
         use tari_template_lib_types::{NonFungibleAddress, NonFungibleId};
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx_target, rx_target) = mpsc::channel();
-        std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut req = [0u8; 4096];
-            let mut received = Vec::new();
-            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = sock.read(&mut req).unwrap();
-                assert!(n > 0);
-                received.extend_from_slice(&req[..n]);
-            }
-            let first_line = String::from_utf8_lossy(&received)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            let target = first_line.split_whitespace().nth(1).unwrap_or_default().to_string();
-            let _ignore = tx_target.send(target);
-            let body = br#"{"error":"not found"}"#;
-            let head = format!(
-                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            );
-            let _ignore = sock.write_all(head.as_bytes());
-            let _ignore = sock.write_all(body);
-        });
+        let body = br#"{"error":"not found"}"#.to_vec();
+        let head = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let (base_url, rx_target) = serve_once_capturing_target(head, body);
 
-        let client = IndexerRestApiClient::connect(format!("http://{addr}/indexer")).unwrap();
+        let client = IndexerRestApiClient::connect(format!("{base_url}/indexer")).unwrap();
         let resource = ResourceAddress::from_hex(&"01".repeat(32)).unwrap();
         let nft_id = NonFungibleId::try_from_string("series/1?x=2#frag%20").unwrap();
         let id = SubstateId::NonFungible(NonFungibleAddress::new(resource, nft_id));

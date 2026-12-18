@@ -36,7 +36,7 @@ use tari_ootle_common_types::{Epoch, NodeAddressable};
 use tari_ootle_storage::StorageError;
 use tari_ootle_transaction::{Network, Transaction, TransactionId};
 use tari_ootle_transaction_validation::{Validator, create_structural_transaction_validator};
-use tari_validator_node_rpc::client::{FinalizedResult, TransactionResultStatus, ValidatorNodeClientFactory};
+use tari_validator_node_rpc::client::{TransactionResultStatus, ValidatorNodeClientFactory};
 use tokio::time;
 
 use crate::{
@@ -202,7 +202,45 @@ where
 
         match network_result {
             Ok(Some(TransactionResultStatus::Finalized(finalized))) => {
-                self.reconcile_local_rejection(transaction_id, &finalized).await?;
+                // Record a terminal abort locally so the recent-transactions listing — which reads
+                // only local state — reflects it instead of showing the transaction as pending
+                // indefinitely. Committed transactions are surfaced via their synced receipt, so
+                // only aborts need recording here; a stale mempool rejection on a committed row is
+                // cleared once on the first poll before the result is retired.
+                if finalized.final_decision.is_abort() {
+                    // Record the abort only once. Re-recording it on every read would needlessly
+                    // take SQLite's single write lock and contend with other writers under load.
+                    // A pruned transaction has no row to annotate, and the write would update
+                    // nothing while still taking that lock on every read, so it is skipped too.
+                    let status = self
+                        .store
+                        .with_read_tx(move |tx| tx.get_transaction_rejection_status(transaction_id))
+                        .await?;
+                    if matches!(status, TransactionRejectionStatus::NotRejected) {
+                        let details = finalized
+                            .abort_details
+                            .clone()
+                            .or_else(|| finalized.final_decision.abort_reason().map(|r| r.to_string()))
+                            .unwrap_or_else(|| "Transaction aborted".to_string());
+                        // A record that does not land is retried on the next read of the result.
+                        let record = self
+                            .store
+                            .with_write_tx(move |tx| tx.set_transaction_rejected(transaction_id, &details));
+                        match time::timeout(LOCAL_RECORD_TIMEOUT, record).await {
+                            Ok(Ok(())) => {},
+                            Ok(Err(e)) => {
+                                warn!(target: LOG_TARGET, "Failed to record the abort of {transaction_id}: {e}")
+                            },
+                            Err(_) => warn!(
+                                target: LOG_TARGET,
+                                "Answered the result of {transaction_id} without recording its abort: the write did not complete within {}ms",
+                                LOCAL_RECORD_TIMEOUT.as_millis()
+                            ),
+                        }
+                    }
+                } else if !self.is_result_retired(&transaction_id) {
+                    self.clear_stale_local_rejection(transaction_id).await;
+                }
 
                 // The committee answered ahead of this indexer's own transition stream. A caller
                 // holding this result will read what it committed next, so the cache must not
@@ -265,46 +303,21 @@ where
         }
     }
 
-    /// Synchronizes the local `transactions` rejection columns with a verified finalized decision:
-    /// records a terminal abort so local listings do not leave it pending indefinitely, and clears
-    /// any mempool rejection recorded on an earlier attempt once the transaction commits.
-    async fn reconcile_local_rejection(
-        &self,
-        transaction_id: TransactionId,
-        finalized: &FinalizedResult,
-    ) -> Result<(), TransactionManagerError> {
-        let status = self
+    /// Clears any mempool rejection recorded on an earlier attempt once the transaction is known
+    /// to have committed. Best-effort: read/write failures and timeouts only warn, because receipt
+    /// sync also clears the rejection columns.
+    async fn clear_stale_local_rejection(&self, transaction_id: TransactionId) {
+        let status = match self
             .store
             .with_read_tx(move |tx| tx.get_transaction_rejection_status(transaction_id))
-            .await?;
-        if finalized.final_decision.is_abort() {
-            // Record the abort only once. Re-recording it on every read would needlessly
-            // take SQLite's single write lock and contend with other writers under load.
-            // A pruned transaction has no row to annotate, and the write would update
-            // nothing while still taking that lock on every read, so it is skipped too.
-            if matches!(status, TransactionRejectionStatus::NotRejected) {
-                let details = finalized
-                    .abort_details
-                    .clone()
-                    .or_else(|| finalized.final_decision.abort_reason().map(|r| r.to_string()))
-                    .unwrap_or_else(|| "Transaction aborted".to_string());
-                // A record that does not land is retried on the next read of the result.
-                let record = self
-                    .store
-                    .with_write_tx(move |tx| tx.set_transaction_rejected(transaction_id, &details));
-                match time::timeout(LOCAL_RECORD_TIMEOUT, record).await {
-                    Ok(Ok(())) => {},
-                    Ok(Err(e)) => warn!(target: LOG_TARGET, "Failed to record the abort of {transaction_id}: {e}"),
-                    Err(_) => warn!(
-                        target: LOG_TARGET,
-                        "Answered the result of {transaction_id} without recording its abort: the write did not complete within {}ms",
-                        LOCAL_RECORD_TIMEOUT.as_millis()
-                    ),
-                }
-            }
-            return Ok(());
-        }
-
+            .await
+        {
+            Ok(status) => status,
+            Err(e) => {
+                warn!(target: LOG_TARGET, "Failed to check local rejection of {transaction_id}: {e}");
+                return;
+            },
+        };
         if matches!(status, TransactionRejectionStatus::Rejected { .. }) {
             let clear = self
                 .store
@@ -319,7 +332,6 @@ where
                 ),
             }
         }
-        Ok(())
     }
 
     pub async fn list_recent_transactions(
@@ -352,24 +364,16 @@ where
 #[cfg(test)]
 mod tests {
     use tari_common_types::types::PrivateKey;
-    use tari_consensus_types::Decision;
     use tari_engine_types::{
-        SubstateVersion,
-        commit_result::{ExecuteResult, FinalizeResult, TransactionResult},
-        encoded::Encoded,
         fees::FeeReceipt,
-        substate::{EncodedSubstate, Substate, SubstateDiff, SubstateId, SubstateValue},
+        substate::SubstateDiff,
         transaction_receipt::{DiffSummary, FinalizeOutcome, TransactionReceipt},
     };
-    use tari_ootle_common_types::{NumPreshards, ShardGroup};
-    use tari_ootle_light_client::test_fixtures::{ProofAnchor, Signers, anchored_substate_proof};
-    use tari_ootle_storage::time::PrimitiveDateTime;
     use tari_template_lib_types::{Amount, ComponentAddress, Hash32};
-    use tari_validator_node_rpc::client::SubstateProofData;
 
     use super::*;
     use crate::{
-        network_client::tests::{Answer, FakeCommittee, FakeEpochManager, aborted_of, network},
+        network_client::tests::{Answer, FakeCommittee, FakeEpochManager, aborted_of, committed_of, network},
         network_state_sync::ShardWatermarks,
         storage_sqlite::{SqliteIndexerStore, temp_store},
         store::IndexerStoreReader,
@@ -485,58 +489,6 @@ mod tests {
         }
     }
 
-    fn committed_of(transaction_id: TransactionId) -> Answer {
-        let receipt = committed_receipt(Epoch::zero());
-        let receipt_id = SubstateId::TransactionReceipt(transaction_id.into_receipt_address());
-        let mut diff = SubstateDiff::new();
-        diff.up(
-            receipt_id.clone(),
-            Substate::new(SubstateVersion::ZERO, receipt.clone()),
-        );
-        let finalize = FinalizeResult::new(
-            Hash32::from_array(transaction_id.into_array()),
-            vec![],
-            vec![],
-            TransactionResult::Accept(diff),
-            FeeReceipt::default(),
-        );
-        let execute_result = ExecuteResult {
-            finalize,
-            execution_time: Duration::ZERO,
-            execute_epoch: None,
-            wasm_execution_points: 0,
-            native_execution_points: 0,
-        };
-        let finalized = Box::new(FinalizedResult {
-            final_decision: Decision::Commit,
-            execute_result: Some(Encoded::encode(&execute_result).unwrap()),
-            execution_time: Duration::ZERO,
-            finalized_time: PrimitiveDateTime::MIN,
-            abort_details: None,
-            inclusion_proof: None,
-        });
-        let value = SubstateValue::TransactionReceipt(receipt);
-        let anchor = ProofAnchor {
-            network: Network::LocalNet,
-            num_preshards: NumPreshards::P1,
-            epoch: Epoch::zero(),
-            shard_group: ShardGroup::all_shards(NumPreshards::P1),
-        };
-        let signers = Signers::new(1, 4);
-        let proof = anchored_substate_proof(&anchor, &signers, &receipt_id, SubstateVersion::ZERO, &value);
-        let served_receipt = (
-            EncodedSubstate::new(SubstateVersion::ZERO, Encoded::encode(&value).unwrap()),
-            SubstateProofData {
-                substate_value_proof: proof.value_proof,
-                commit_proof: proof.commit_proof,
-                proof_epoch: proof.value_hash_epoch.as_u64(),
-                substate_down_proof: None,
-                destroyed_at_state_version: None,
-            },
-        );
-        Answer::Finalized(finalized, Some(served_receipt))
-    }
-
     #[tokio::test]
     async fn a_committed_result_clears_a_recorded_rejection() {
         let (_dir, store) = temp_store().await;
@@ -567,6 +519,37 @@ mod tests {
 
         let fallback = manager(store).get_transaction_result(id).await.unwrap();
         assert!(matches!(fallback, IndexerTransactionFinalizedResult::Pending));
+    }
+
+    #[tokio::test]
+    async fn a_retired_commit_skips_local_rejection_reconcile() {
+        let (_dir, store) = temp_store().await;
+        let transaction = transaction(13);
+        let id = transaction.calculate_id();
+        store
+            .with_write_tx(move |tx| tx.upsert_submitted_transaction(&transaction, Epoch(100)))
+            .await
+            .unwrap();
+
+        let committed_manager = manager_answering(store.clone(), committed_of(id));
+        committed_manager.get_transaction_result(id).await.unwrap();
+        assert!(committed_manager.is_result_retired(&id));
+
+        store
+            .with_write_tx(move |tx| tx.set_transaction_rejected(id, "late rejection"))
+            .await
+            .unwrap();
+
+        let result = committed_manager.get_transaction_result(id).await.unwrap();
+        assert!(
+            matches!(&result, IndexerTransactionFinalizedResult::Finalized { final_decision, .. } if final_decision.is_commit())
+        );
+
+        let status = store
+            .with_read_tx(move |tx| tx.get_transaction_rejection_status(id))
+            .await
+            .unwrap();
+        assert!(matches!(status, TransactionRejectionStatus::Rejected { .. }), "{status:?}");
     }
 
     #[tokio::test]

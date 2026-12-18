@@ -477,10 +477,15 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
             }
 
             // The receipt carries the epoch the transaction committed in, which supersedes the
-            // max_epoch recorded at submission as the retention key. Most synced receipts belong to
+            // max_epoch recorded at submission as the retention key, and clears any mempool
+            // rejection recorded for an earlier attempt. Most synced receipts belong to
             // transactions submitted elsewhere and match no local row.
             diesel::update(transactions::table.filter(transactions::transaction_id.eq(&receipt_addr_hex)))
-                .set(transactions::retention_epoch.eq(encode_retention_epoch(receipt.epoch)))
+                .set((
+                    transactions::retention_epoch.eq(encode_retention_epoch(receipt.epoch)),
+                    transactions::rejected_reason.eq(None::<String>),
+                    transactions::rejected_at.eq(None::<PrimitiveDateTime>),
+                ))
                 .execute(self.connection())
                 .map_err(|e| StorageError::general(OPERATION, e))?;
 
@@ -586,10 +591,23 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
     }
 
     fn set_transaction_rejected(&mut self, transaction_id: TransactionId, reason: &str) -> Result<(), StorageError> {
-        use crate::storage_sqlite::schema::transactions;
+        use crate::storage_sqlite::schema::{transaction_receipts, transactions};
+
+        let tx_id_hex = serialize_hex(transaction_id);
+        // A transaction with a committed receipt cannot become rejected on a late resubmission.
+        let has_receipt = diesel::select(dsl::exists(
+            transaction_receipts::table.filter(transaction_receipts::address.eq(&tx_id_hex)),
+        ))
+        .get_result::<bool>(self.connection())
+        .map_err(|e| StorageError::QueryError {
+            reason: format!("set_transaction_rejected: {e}"),
+        })?;
+        if has_receipt {
+            return Ok(());
+        }
 
         diesel::update(transactions::table)
-            .filter(transactions::transaction_id.eq(serialize_hex(transaction_id)))
+            .filter(transactions::transaction_id.eq(&tx_id_hex))
             .set((
                 transactions::rejected_reason.eq(reason),
                 transactions::rejected_at.eq(diesel::dsl::now),

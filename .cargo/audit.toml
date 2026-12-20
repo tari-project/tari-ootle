@@ -13,4 +13,6 @@ ignore = [
     "RUSTSEC-2026-0459",
     # humantime 2.3.0 unmaintained; transitive only (log4rs, env_logger, console-subscriber, cucumber, humantime-serde).
     "RUSTSEC-2026-0542",
+    # chrono 0.4.42 unmaintained; transitive only (log4rs and L1 tari_*/minotari_* crates, which also enable diesel/chrono).
+    "RUSTSEC-2026-0543",
 ]

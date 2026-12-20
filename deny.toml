@@ -73,6 +73,14 @@ with `libsqlite3-sys` 0.39 allowed and the workspace moves to it.""" },
 `unmaintained = "workspace"` already keeps it out of this check. It is listed so
 `rustsec/audit-check` follows the same policy. Remove once those dependencies move off
 `humantime`.""" },
+    { id = "RUSTSEC-2026-0543", reason = """
+`chrono` 0.4.42 is flagged unmaintained, with no patched release. Every direct workspace dependency
+on it was removed in #3856; every remaining path is transitive (`log4rs` and the L1 crates
+`tari_node_components`, `tari_core`, `tari_comms`, `tari_comms_dht`, `tari_transaction_components`,
+`tari_transaction_key_manager`, `minotari_node`, `minotari_wallet`, `minotari_console_wallet`, plus
+`diesel/chrono` enabled by `tari_common_sqlite` and those L1 crates), so `unmaintained = "workspace"`
+already keeps it out of this check. It is listed so `rustsec/audit-check` follows the same policy.
+Remove once `log4rs` and the L1 crates move off `chrono`.""" },
 ]
 
 [licenses]

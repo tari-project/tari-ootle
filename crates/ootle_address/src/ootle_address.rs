@@ -780,7 +780,8 @@ mod tests {
             // Oversized byte slices are rejected by BytesVisitor's max length bound.
             let mut oversized = raw;
             oversized.resize(OotleAddress::MIN_BYTE_LENGTH + DestinationTag::MAX_LEN + 1, 0);
-            assert!(OotleAddress::deserialize(StrictBytesDeserializer(&oversized)).is_err());
+            let err = OotleAddress::deserialize(StrictBytesDeserializer(&oversized)).unwrap_err();
+            assert!(err.to_string().contains("invalid length"), "got: {err}");
 
             // Oversized DestinationTag byte slices are also rejected by BytesVisitor's bound.
             let oversized_tag = vec![0u8; DestinationTag::MAX_LEN + 1];

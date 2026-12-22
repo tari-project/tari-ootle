@@ -275,8 +275,8 @@ fn decrypt_inner(
     let memo = if skip_memo || memo_bytes.is_empty() {
         None
     } else {
-        // An authenticated payload's value and mask must still be recovered even when the memo region
-        // is malformed; fall back to raw bytes rather than failing decryption.
+        // The value and mask of an authenticated payload are always returned; a memo region that does not
+        // decode is returned as Memo::Bytes of the raw region.
         let mut reader = memo_bytes;
         let memo = Memo::decode_from(&mut reader).unwrap_or_else(|e| {
             debug!(

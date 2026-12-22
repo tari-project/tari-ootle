@@ -76,9 +76,9 @@ with `libsqlite3-sys` 0.39 allowed and the workspace moves to it.""" },
     { id = "RUSTSEC-2026-0543", reason = """
 `chrono` 0.4.42 is flagged unmaintained, with no patched release. No workspace crate depends on it
 directly; every path is transitive (`log4rs` and the L1 `tari_*`/`minotari_*` crates, which also
-enable `diesel/chrono` and `serde_with/chrono`), so `unmaintained = "workspace"` already keeps it
-out of this check. It is listed so `rustsec/audit-check` follows the same policy. Remove once
-`log4rs` and the L1 crates move off `chrono`.""" },
+enable `diesel/chrono`), so `unmaintained = "workspace"` already keeps it out of this check. It is
+listed so `rustsec/audit-check` follows the same policy. Remove once `log4rs` and the L1 crates move
+off `chrono`.""" },
 ]
 
 [licenses]

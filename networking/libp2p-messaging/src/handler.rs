@@ -68,6 +68,11 @@ pub struct Handler<TCodec: Codec> {
     pending_streams: VecDeque<MessageStream<TCodec::Message>>,
     pending_events: VecDeque<Event<TCodec::Message>>,
     pending_close_events: VecDeque<Event<TCodec::Message>>,
+    /// Open streams already reported via `OutboundStreamOpened` / `InboundStreamOpened` whose matching
+    /// close event has not yet been emitted. Drained by `poll_close` when the connection drops.
+    open_outbound_streams: VecDeque<StreamId>,
+    open_inbound_streams: usize,
+    max_concurrent_streams_per_peer: usize,
     pending_events_sender: mpsc::Sender<Event<TCodec::Message>>,
     pending_events_receiver: mpsc::Receiver<Event<TCodec::Message>>,
     codec: TCodec,
@@ -95,6 +100,9 @@ impl<TCodec: Codec> Handler<TCodec> {
             pending_streams: VecDeque::new(),
             pending_events: VecDeque::new(),
             pending_close_events: VecDeque::new(),
+            open_outbound_streams: VecDeque::new(),
+            open_inbound_streams: 0,
+            max_concurrent_streams_per_peer: config.max_concurrent_streams_per_peer,
             codec: TCodec::default(),
             pending_events_sender,
             pending_events_receiver,
@@ -194,11 +202,12 @@ where TCodec: Codec + Send + Clone + 'static
         let fut = outbound_loop(codec, peer_stream, msg_stream, events, self.timeouts).boxed();
 
         if self.outbound_tasks.try_push(stream_id, fut).is_err() {
-            tracing::warn!("Dropping outbound stream because we are at capacity");
             self.pending_events.push_back(Event::OutboundFailure {
                 peer_id: self.peer_id,
                 stream_id,
-                error: Error::ChannelClosed,
+                error: Error::StreamLimitReached {
+                    max: self.max_concurrent_streams_per_peer,
+                },
             });
             return;
         }
@@ -227,6 +236,30 @@ where TCodec: Codec + Send + Clone + 'static
         }
 
         self.pending_events.push_back(Event::InboundStreamOpened { peer_id });
+    }
+
+    fn notify_behaviour(
+        &mut self,
+        event: Event<TCodec::Message>,
+    ) -> Poll<ConnectionHandlerEvent<Protocol<StreamProtocol>, StreamId, Event<TCodec::Message>>> {
+        match &event {
+            Event::OutboundStreamOpened { stream_id, .. } => {
+                self.open_outbound_streams.push_back(*stream_id);
+            },
+            Event::StreamClosed { stream_id, .. } => {
+                if let Some(pos) = self.open_outbound_streams.iter().position(|id| id == stream_id) {
+                    self.open_outbound_streams.remove(pos);
+                }
+            },
+            Event::InboundStreamOpened { .. } => {
+                self.open_inbound_streams += 1;
+            },
+            Event::InboundStreamClosed { .. } => {
+                self.open_inbound_streams = self.open_inbound_streams.saturating_sub(1);
+            },
+            _ => {},
+        }
+        Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event))
     }
 }
 
@@ -398,7 +431,7 @@ where TCodec: Codec + Send + Clone + 'static
         // Drain pending events that were produced by handler (such as stream-opened notifications) before polling
         // stream tasks so that a stream is always reported opened before any message or close event from its task.
         if let Some(event) = self.pending_events.pop_front() {
-            return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event));
+            return self.notify_behaviour(event);
         }
         if self.pending_events.capacity() > EMPTY_QUEUE_SHRINK_THRESHOLD {
             self.pending_events.shrink_to_fit();
@@ -406,7 +439,7 @@ where TCodec: Codec + Send + Clone + 'static
 
         // Drain any message events already queued by stream tasks before polling tasks again or emitting close events.
         if let Poll::Ready(Some(event)) = self.pending_events_receiver.poll_next_unpin(cx) {
-            return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event));
+            return self.notify_behaviour(event);
         }
 
         while let Poll::Ready((stream_id, result)) = self.outbound_tasks.poll_unpin(cx) {
@@ -451,11 +484,11 @@ where TCodec: Codec + Send + Clone + 'static
 
         // Emit message events produced by stream tasks during this poll before any task completion events.
         if let Poll::Ready(Some(event)) = self.pending_events_receiver.poll_next_unpin(cx) {
-            return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event));
+            return self.notify_behaviour(event);
         }
 
         if let Some(event) = self.pending_close_events.pop_front() {
-            return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event));
+            return self.notify_behaviour(event);
         }
         if self.pending_close_events.capacity() > EMPTY_QUEUE_SHRINK_THRESHOLD {
             self.pending_close_events.shrink_to_fit();
@@ -477,6 +510,20 @@ where TCodec: Codec + Send + Clone + 'static
         }
 
         Poll::Pending
+    }
+
+    fn poll_close(&mut self, _cx: &mut Context<'_>) -> Poll<Option<Self::ToBehaviour>> {
+        if let Some(stream_id) = self.open_outbound_streams.pop_front() {
+            return Poll::Ready(Some(Event::StreamClosed {
+                peer_id: self.peer_id,
+                stream_id,
+            }));
+        }
+        if self.open_inbound_streams > 0 {
+            self.open_inbound_streams -= 1;
+            return Poll::Ready(Some(Event::InboundStreamClosed { peer_id: self.peer_id }));
+        }
+        Poll::Ready(None)
     }
 
     fn on_behaviour_event(&mut self, stream: Self::FromBehaviour) {
@@ -1118,7 +1165,7 @@ pub(crate) mod tests {
             Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::OutboundFailure {
                 peer_id: p,
                 stream_id: 2,
-                error: Error::ChannelClosed,
+                error: Error::StreamLimitReached { max: 1 },
             })) if p == peer_id => {},
             other => panic!(
                 "expected OutboundFailure for capacity-rejected stream 2, got {:?}",
@@ -1255,5 +1302,57 @@ pub(crate) mod tests {
             encoded.contains("messaging_num_open_substreams 0\n"),
             "expected messaging_num_open_substreams to return to 0, got:\n{encoded}"
         );
+    }
+
+    #[test]
+    fn poll_close_emits_close_events_for_open_outbound_and_inbound_streams() {
+        let peer_id = PeerId::random();
+        let mut handler = Handler::<TestCodec>::new(peer_id, StreamProtocol::new("/test/1"), &Config::default());
+        let (_sink1, stream1) = stream::channel(1, peer_id);
+        let (_sink2, stream2) = stream::channel(2, peer_id);
+        handler.on_behaviour_event(stream1);
+        handler.on_behaviour_event(stream2);
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for _ in 0..2 {
+            assert!(matches!(
+                handler.poll(&mut cx),
+                Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { .. })
+            ));
+        }
+
+        // Open outbound stream 1 and one inbound stream and deliver their opened events.
+        handler.handle_negotiated_outbound(TestStream::open(), 1);
+        handler.handle_negotiated_inbound(TestStream::open());
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::OutboundStreamOpened {
+                stream_id: 1,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(
+                Event::InboundStreamOpened { .. }
+            ))
+        ));
+
+        // Outbound stream 2 is negotiated, but the connection closes before its OutboundStreamOpened is emitted.
+        handler.handle_negotiated_outbound(TestStream::open(), 2);
+
+        assert!(matches!(
+            handler.poll_close(&mut cx),
+            Poll::Ready(Some(Event::StreamClosed {
+                peer_id: p,
+                stream_id: 1,
+            })) if p == peer_id
+        ));
+        assert!(matches!(
+            handler.poll_close(&mut cx),
+            Poll::Ready(Some(Event::InboundStreamClosed { peer_id: p })) if p == peer_id
+        ));
+        assert!(matches!(handler.poll_close(&mut cx), Poll::Ready(None)));
+        assert!(matches!(handler.poll_close(&mut cx), Poll::Ready(None)));
     }
 }

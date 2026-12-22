@@ -263,37 +263,27 @@ impl BaseNodeClient for GrpcBaseNodeClient {
         };
         let mut stream = inner.get_side_chain_utxos(request).await?.into_inner();
         let mut responses = Vec::with_capacity(count as usize);
-        loop {
-            match stream.message().await {
-                Ok(Some(resp)) => {
-                    let block_info = resp.block_info.ok_or_else(|| {
-                        BaseNodeClientError::InvalidPeerMessage("Base node returned no block info".to_string())
-                    })?;
-                    let resp = SideChainUtxos {
-                        block_info: BlockInfo {
-                            height: block_info.height,
-                            hash: block_info.hash.try_into()?,
-                            next_block_hash: Some(block_info.next_block_hash)
-                                .filter(|v| !v.is_empty())
-                                .map(TryInto::try_into)
-                                .transpose()?,
-                        },
-                        outputs: resp
-                            .outputs
-                            .into_iter()
-                            .map(TryInto::try_into)
-                            .collect::<Result<_, _>>()
-                            .map_err(BaseNodeClientError::InvalidPeerMessage)?,
-                    };
-                    responses.push(resp);
+        while let Some(resp) = stream.message().await? {
+            let block_info = resp.block_info.ok_or_else(|| {
+                BaseNodeClientError::InvalidPeerMessage("Base node returned no block info".to_string())
+            })?;
+            let resp = SideChainUtxos {
+                block_info: BlockInfo {
+                    height: block_info.height,
+                    hash: block_info.hash.try_into()?,
+                    next_block_hash: Some(block_info.next_block_hash)
+                        .filter(|v| !v.is_empty())
+                        .map(TryInto::try_into)
+                        .transpose()?,
                 },
-                Ok(None) => {
-                    break;
-                },
-                Err(e) => {
-                    return Err(e.into());
-                },
-            }
+                outputs: resp
+                    .outputs
+                    .into_iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<_, _>>()
+                    .map_err(BaseNodeClientError::InvalidPeerMessage)?,
+            };
+            responses.push(resp);
         }
 
         Ok(responses)

@@ -19,12 +19,15 @@ use crate::traits::LeaderStrategy;
 ///
 /// It is the height that the most recent 3-chain in `justify_block`'s justify chain commits - the
 /// first block of that chain, walking down from `justify_block`, whose own processing commits under
-/// the rule in [`BlockStore::update_nodes`](crate::traits::BlockStore::update_nodes). A node holds a
-/// block only after processing it and every block of its justify chain, so every node that holds
-/// `justify_block` has committed this height and knows every liveness log entry up to it, and the
-/// height depends on the chain alone. A node that has committed further answers the same query from
-/// the log. Reading anything a node has committed beyond it would let two holders of the same block
-/// pick different leaders.
+/// the rule in [`BlockStore::update_nodes`](crate::traits::BlockStore::update_nodes). A node that has
+/// processed `justify_block` has processed every block of its justify chain, so it has committed this
+/// height and knows every liveness log entry up to it, and the height depends on the chain alone. A
+/// node that has committed further answers the same query from the log. Reading anything a node has
+/// committed beyond it would let two holders of the same block pick different leaders.
+///
+/// A proposal is stored in one write transaction and processed in a later one, so this holds for a
+/// stored block only once its processing has completed. A block left stored but unprocessed by a
+/// failure between the two answers from below its anchor.
 ///
 /// On a chain without dummy blocks the anchor is `justify_block.height() - 3`. No 3-chain spans a
 /// dummy block, so for the three blocks above one the anchor stays at the height committed below it.

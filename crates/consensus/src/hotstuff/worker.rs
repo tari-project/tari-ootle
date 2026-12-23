@@ -1484,23 +1484,35 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
         Ok(())
     }
 
-    /// The validators whose slot leader selection skips, for the views a proposal certified at
-    /// `justify_height` decides.
+    /// The validators whose slot leader selection skips, for the views a proposal justified by
+    /// `justify_block` decides.
     fn load_leader_skip_set(
         &self,
         epoch_state: &EpochState<TConsensusSpec::Addr>,
-        justify_height: NodeHeight,
+        justify_block: &Block,
     ) -> Result<LeaderSkipSet, HotStuffError> {
         let skip_set = self.state_store.with_read_tx(|tx| {
             LeaderSkipSet::load_for_justify(
                 tx,
-                epoch_state.epoch(),
-                justify_height,
+                justify_block,
                 epoch_state.local_committee(),
                 &self.config.consensus_constants.liveness_thresholds(),
             )
         })?;
         Ok(skip_set)
+    }
+
+    /// The skip set for the views the next proposal decides, which carries the high PC.
+    fn load_leader_skip_set_for_high_pc(
+        &self,
+        epoch_state: &EpochState<TConsensusSpec::Addr>,
+    ) -> Result<LeaderSkipSet, HotStuffError> {
+        let justify_block = self.state_store.with_read_tx(|tx| {
+            let high_pc = HighPc::get(tx, epoch_state.epoch())?;
+            let high_pc = ProposalCertificate::get(tx, high_pc.epoch(), high_pc.id())?;
+            Block::get_justified_block(tx, &high_pc, epoch_state.epoch())
+        })?;
+        self.load_leader_skip_set(epoch_state, &justify_block)
     }
 
     /// Called when it may be time to propose if this node is the leader for the next view
@@ -1509,11 +1521,10 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
         epoch_state: &EpochState<TConsensusSpec::Addr>,
         local_claim_public_key: &RistrettoPublicKeyBytes,
     ) -> Result<(), HotStuffError> {
-        let (highest_justified, high_pc_height, last_proposed) = self.state_store.with_read_tx(|tx| {
+        let (highest_justified, last_proposed) = self.state_store.with_read_tx(|tx| {
             let highest_height = get_highest_seen_justified_view(tx, epoch_state.epoch())?;
-            let high_pc_height = HighPc::get(tx, epoch_state.epoch())?.height();
             let last_proposed = LastProposed::get(tx, epoch_state.epoch()).optional()?;
-            Ok::<_, HotStuffError>((highest_height, high_pc_height, last_proposed))
+            Ok::<_, HotStuffError>((highest_height, last_proposed))
         })?;
 
         // h + 1 because we have not entered the next view yet after creating the new PC.
@@ -1533,9 +1544,9 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
         // Once the highest view justifies this node as leader, we continue i.e we wait for votes to progress the view.
         // Force beat will ensure that if we don't get votes, we will propose with the current QC.
         // The view to propose for is the highest justified one, which a timeout certificate can carry
-        // above the high PC. The proposal takes its certificate from the high PC either way, so that is
-        // the liveness anchor every validator will check it against.
-        let skip_set = self.load_leader_skip_set(epoch_state, high_pc_height)?;
+        // above the high PC. The proposal takes its certificate from the high PC either way, so its
+        // block is the liveness anchor every validator will check it against.
+        let skip_set = self.load_leader_skip_set_for_high_pc(epoch_state)?;
         if !skip_set.is_effective_leader(
             &self.leader_strategy,
             epoch_state.local_committee(),
@@ -1654,12 +1665,8 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
 
         // `height` is the view this node may propose for (i.e. it should propose to advance the view to
         // h + 1). On a leader timeout that view sits above the certificate the proposal will carry, so
-        // the liveness anchor comes from the HighQC rather than from `height`.
-        let justify_height = self
-            .state_store
-            .with_read_tx(|tx| HighPc::get(tx, epoch_state.epoch()))?
-            .height();
-        let skip_set = self.load_leader_skip_set(epoch_state, justify_height)?;
+        // the liveness anchor comes from the HighQC's block rather than from `height`.
+        let skip_set = self.load_leader_skip_set_for_high_pc(epoch_state)?;
         let is_leader = skip_set.is_effective_leader(
             &self.leader_strategy,
             epoch_state.local_committee(),
@@ -1920,7 +1927,7 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
                     justify_block.height(),
                 );
 
-                let skip_set = self.load_leader_skip_set(epoch_state, justify_block.height())?;
+                let skip_set = self.load_leader_skip_set(epoch_state, &justify_block)?;
                 if let Some(dummy) = calculate_last_dummy_block(
                     justify_block.height(),
                     next_height,

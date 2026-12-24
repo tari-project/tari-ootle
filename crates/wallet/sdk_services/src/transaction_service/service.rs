@@ -3,7 +3,11 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc,
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -33,7 +37,7 @@ use tari_ootle_wallet_sdk::{
 };
 use tari_shutdown::ShutdownSignal;
 use tokio::{
-    sync::{Semaphore, broadcast, mpsc, watch},
+    sync::{Notify as AsyncNotify, Semaphore, broadcast, mpsc, watch},
     time,
     time::MissedTickBehavior,
 };
@@ -43,9 +47,10 @@ use super::{
     finalized_watch::{FinalizedWatch, WatchEvent},
     handle::{TransactionServiceHandle, TransactionServiceRequest},
 };
-use crate::notify::Notify;
+use crate::{Reply, notify::Notify};
 
 const LOG_TARGET: &str = "tari::ootle::wallet_services::transaction_service";
+const REQUEST_CHANNEL_CAPACITY: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
 pub struct TransactionServiceConfig {
@@ -88,21 +93,89 @@ pub struct TransactionService<TSpec: WalletSdkSpec> {
     rx_trigger: watch::Receiver<()>,
     poll_semaphore: Arc<Semaphore>,
     stream_connected: bool,
-    /// Transactions this wallet is waiting on, so that the network-wide finalization stream can be filtered without
-    /// touching the store. Seeded from the store on start and maintained from wallet events; a missed event is
-    /// covered by the backstop poll.
-    pending: HashSet<TransactionId>,
-    /// Set when the next poll must query every pending transaction; cleared only once such a poll has run.
-    check_all_on_next_tick: bool,
-    /// The submission context of each transaction held back until the wallet trusts a validator set. The store keeps
-    /// only a transaction's new-account data, so the poll that submits a held-back transaction announces its context
-    /// from here.
+    /// Unresolved (`New` or `Pending`) transactions owned by this wallet, so that the network-wide finalization stream
+    /// can be filtered without touching the store. Registered before network submission and resynchronized from the
+    /// store on startup and after event-channel lag.
+    tracked: TrackedTransactions,
+    /// Coordinates initial network submissions so background polls do not double-submit an in-flight `New`
+    /// transaction and early finalization notifications wait for the submission write to settle.
+    submissions: Arc<SubmissionCoordinator>,
+    /// Set when the next poll must query every pending transaction; stays set until a `CheckScope::All` poll checks
+    /// every pending transaction without error.
+    must_check_all: Arc<AtomicBool>,
+    /// The submission context of each transaction waiting to be submitted. The store keeps only a transaction's
+    /// new-account data, so a poll or initial submission announces the full context from here.
     deferred_contexts: DeferredContexts,
     config: TransactionServiceConfig,
     shutdown_signal: ShutdownSignal,
 }
 
 type DeferredContexts = Arc<Mutex<HashMap<TransactionId, TransactionContext>>>;
+type TrackedTransactions = Arc<Mutex<HashSet<TransactionId>>>;
+
+#[derive(Default)]
+struct SubmissionCoordinator {
+    in_flight: Mutex<HashSet<TransactionId>>,
+    settled: AsyncNotify,
+}
+
+struct InFlightSubmission {
+    coordinator: Arc<SubmissionCoordinator>,
+    transaction_id: TransactionId,
+}
+
+impl SubmissionCoordinator {
+    fn try_begin(self: &Arc<Self>, transaction_id: TransactionId) -> Option<InFlightSubmission> {
+        let inserted = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(transaction_id);
+        inserted.then(|| InFlightSubmission {
+            coordinator: Arc::clone(self),
+            transaction_id,
+        })
+    }
+
+    fn is_in_flight(&self, transaction_id: &TransactionId) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(transaction_id)
+    }
+
+    fn snapshot(&self) -> Vec<TransactionId> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    async fn wait_until_settled(&self, transaction_id: TransactionId) {
+        loop {
+            let notified = self.settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_in_flight(&transaction_id) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for InFlightSubmission {
+    fn drop(&mut self) {
+        self.coordinator
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.transaction_id);
+        self.coordinator.settled.notify_waiters();
+    }
+}
 
 /// Which pending transactions a poll queries the network about.
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +197,10 @@ impl CheckScope {
 
 fn lock_deferred(contexts: &DeferredContexts) -> std::sync::MutexGuard<'_, HashMap<TransactionId, TransactionContext>> {
     contexts.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_tracked(tracked: &TrackedTransactions) -> std::sync::MutexGuard<'_, HashSet<TransactionId>> {
+    tracked.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn time_since(timestamp: ::time::PrimitiveDateTime) -> Duration {
@@ -155,7 +232,7 @@ where
         shutdown_signal: ShutdownSignal,
     ) -> (Self, TransactionServiceHandle) {
         let (trigger, rx_trigger) = watch::channel(());
-        let (tx_request, rx_request) = mpsc::channel(1);
+        let (tx_request, rx_request) = mpsc::channel(REQUEST_CHANNEL_CAPACITY);
         let actor = Self {
             rx_request,
             notify,
@@ -164,8 +241,9 @@ where
             rx_trigger,
             poll_semaphore: Arc::new(Semaphore::new(1)),
             stream_connected: false,
-            pending: HashSet::new(),
-            check_all_on_next_tick: false,
+            tracked: Arc::default(),
+            submissions: Arc::default(),
+            must_check_all: Arc::new(AtomicBool::new(false)),
             deferred_contexts: Arc::default(),
             config,
             shutdown_signal,
@@ -185,13 +263,7 @@ where
             self.config.stream_reconnect_backoff,
             self.shutdown_signal.clone(),
         );
-        self.pending = self
-            .wallet_sdk
-            .transaction_api()
-            .fetch_all(Some(TransactionStatus::Pending), None)?
-            .into_iter()
-            .map(|t| t.id)
-            .collect();
+        self.refresh_tracked_transactions()?;
 
         loop {
             tokio::select! {
@@ -199,9 +271,7 @@ where
                     break Ok(());
                 }
                 Some(req) = self.rx_request.recv() => {
-                    if let Err(err) = self.handle_request(req).await {
-                        error!(target: LOG_TARGET, "Error handling request: {}", err);
-                    }
+                    self.dispatch_request(req);
                 },
                 result = events_subscription.recv() => {
                     match result {
@@ -212,7 +282,11 @@ where
                         },
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             warn!(target: LOG_TARGET, "Transaction service lagged behind by {} event(s)", n);
-                            self.check_all_on_next_tick = true;
+                            if let Err(err) = self.refresh_tracked_transactions() {
+                                error!(target: LOG_TARGET, "Error refreshing tracked transactions after lag: {err}");
+                            }
+                            self.must_check_all.store(true, Ordering::Release);
+                            poll_interval.reset_immediately();
                         },
                         Err(broadcast::error::RecvError::Closed) => {
                             break Ok(());
@@ -223,7 +297,7 @@ where
                 Ok(_) = self.rx_trigger.changed() => {
                     // Querying immediately after submission almost always finds the transaction still pending, so
                     // the first check waits long enough for a fast commit to be visible.
-                    self.check_all_on_next_tick = true;
+                    self.must_check_all.store(true, Ordering::Release);
                     poll_interval.reset_after(self.config.post_submit_check_delay);
                 }
 
@@ -233,12 +307,11 @@ where
                             info!(target: LOG_TARGET, "Subscribed to transaction finalization stream");
                             self.stream_connected = true;
                             // Anything finalized before the subscription was established was never notified.
-                            if !self.on_poll(CheckScope::All)? {
-                                self.check_all_on_next_tick = true;
-                            }
+                            self.must_check_all.store(true, Ordering::Release);
+                            self.on_poll(CheckScope::All);
                         },
                         WatchEvent::Finalized(notification) => {
-                            if self.pending.contains(&notification.transaction_id) {
+                            if lock_tracked(&self.tracked).contains(&notification.transaction_id) {
                                 self.on_transaction_finalized(notification);
                             } else {
                                 trace!(
@@ -264,21 +337,34 @@ where
                 }
 
                 _ = poll_interval.tick() => {
-                    let scope = if self.check_all_on_next_tick || !self.stream_connected {
+                    let scope = if self.must_check_all.load(Ordering::Acquire) || !self.stream_connected {
                         CheckScope::All
                     } else {
                         CheckScope::PendingFor(self.config.silent_transaction_timeout)
                     };
                     trace!(target: LOG_TARGET, "Polling for transactions ({scope:?})");
-                    if self.on_poll(scope)? {
-                        self.check_all_on_next_tick = false;
-                    }
+                    self.on_poll(scope);
                 }
             }
         }
     }
 
-    async fn handle_request(&self, request: TransactionServiceRequest) -> Result<(), TransactionServiceError> {
+    fn refresh_tracked_transactions(&self) -> Result<(), TransactionServiceError> {
+        let pre_in_flight = self.submissions.snapshot();
+        let transaction_api = self.wallet_sdk.transaction_api();
+        let new_transactions = transaction_api.fetch_all(Some(TransactionStatus::New), None)?;
+        let pending_transactions = transaction_api.fetch_all(Some(TransactionStatus::Pending), None)?;
+        let mut refreshed: HashSet<TransactionId> = new_transactions
+            .into_iter()
+            .chain(pending_transactions)
+            .map(|t| t.id)
+            .collect();
+        refreshed.extend(pre_in_flight.into_iter().filter(|id| self.submissions.is_in_flight(id)));
+        *lock_tracked(&self.tracked) = refreshed;
+        Ok(())
+    }
+
+    fn dispatch_request(&self, request: TransactionServiceRequest) {
         match request {
             TransactionServiceRequest::SubmitTransaction {
                 transaction,
@@ -286,52 +372,53 @@ where
                 lock_ids,
                 reply,
             } => {
-                reply
-                    .send(self.handle_submit_transaction(transaction, context, lock_ids).await)
-                    .map_err(|_| TransactionServiceError::ServiceShutdown)?;
+                self.start_submit_transaction(transaction, context, lock_ids, reply);
             },
             TransactionServiceRequest::SubmitDryRunTransaction { transaction, reply } => {
-                let transaction_id = transaction.calculate_id();
-                let transaction_api = self.wallet_sdk.transaction_api();
-                // Unlock all locks related to the transaction immediately since this is a dry run
-                transaction_api.release_all_locks_for_transaction(transaction_id)?;
-                match transaction_api.submit_dry_run_transaction(transaction).await {
-                    Ok(finalized_transaction) => {
-                        let finalize =
-                            finalized_transaction
-                                .finalize
-                                .ok_or_else(|| TransactionServiceError::InvariantError {
-                                    details: format!(
-                                        "Dry run transaction {transaction_id} succeeded but was not finalized"
-                                    ),
-                                });
-                        reply
-                            .send(finalize.map(|finalize| ExecuteResult {
-                                finalize,
-                                execution_time: finalized_transaction.execution_time.unwrap_or_default(),
-                                execute_epoch: None,
-                                wasm_execution_points: 0,
-                                native_execution_points: 0,
-                            }))
-                            .map_err(|_| TransactionServiceError::ServiceShutdown)?;
-                    },
-                    Err(e) => {
-                        reply
-                            .send(Err(e.into()))
-                            .map_err(|_| TransactionServiceError::ServiceShutdown)?;
-                    },
-                }
+                let wallet_sdk = self.wallet_sdk.clone();
+                tokio::spawn(async move {
+                    let result = Self::execute_dry_run(&wallet_sdk, transaction).await;
+                    if reply.send(result).is_err() {
+                        debug!(target: LOG_TARGET, "Caller dropped dry-run request before receiving reply");
+                    }
+                });
             },
         }
-        Ok(())
     }
 
-    async fn handle_submit_transaction(
+    async fn execute_dry_run(
+        wallet_sdk: &WalletSdk<TSpec>,
+        transaction: Transaction,
+    ) -> Result<ExecuteResult, TransactionServiceError> {
+        let transaction_id = transaction.calculate_id();
+        let transaction_api = wallet_sdk.transaction_api();
+        // Unlock all locks related to the transaction immediately since this is a dry run
+        transaction_api.release_all_locks_for_transaction(transaction_id)?;
+        let finalized_transaction = transaction_api.submit_dry_run_transaction(transaction).await?;
+        let finalize = finalized_transaction
+            .finalize
+            .ok_or_else(|| TransactionServiceError::InvariantError {
+                details: format!("Dry run transaction {transaction_id} succeeded but was not finalized"),
+            })?;
+        Ok(ExecuteResult {
+            finalize,
+            execution_time: finalized_transaction.execution_time.unwrap_or_default(),
+            execute_epoch: None,
+            wasm_execution_points: 0,
+            native_execution_points: 0,
+        })
+    }
+
+    fn start_submit_transaction(
         &self,
         transaction: Transaction,
         context: Option<TransactionContext>,
         lock_ids: Vec<WalletLockId>,
-    ) -> Result<TransactionId, TransactionServiceError> {
+        reply: Reply<Result<TransactionId, TransactionServiceError>>,
+    ) {
+        let candidate_id = transaction.calculate_id();
+        let in_flight_guard = self.submissions.try_begin(candidate_id);
+
         let transaction_api = self.wallet_sdk.transaction_api();
         let new_account_info = context.as_ref().and_then(|c| c.new_account_data()).cloned();
         let linked_accounts = context
@@ -340,29 +427,89 @@ where
             .unwrap_or_default();
         // The poll submits any stored transaction, so the locks are linked in the write that stores it: an error
         // returned from here on means the wallet holds no transaction for the caller's inputs.
-        let transaction_id =
-            transaction_api.insert_new_transaction(transaction, new_account_info, linked_accounts, false, &lock_ids)?;
+        let transaction_id = match transaction_api.insert_new_transaction(
+            transaction,
+            new_account_info,
+            linked_accounts,
+            false,
+            &lock_ids,
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                drop(in_flight_guard);
+                if reply.send(Err(err.into())).is_err() {
+                    debug!(target: LOG_TARGET, "Caller dropped submit request before receiving error");
+                }
+                return;
+            },
+        };
 
-        // A poll can submit the transaction while this call waits on the validator set, so the context is in place
-        // before the submission starts.
-        if let Some(context) = &context {
-            lock_deferred(&self.deferred_contexts).insert(transaction_id, context.clone());
+        lock_tracked(&self.tracked).insert(transaction_id);
+        if let Some(ctx) = &context {
+            lock_deferred(&self.deferred_contexts).insert(transaction_id, ctx.clone());
         }
-        let submission = transaction_api.submit_transaction(transaction_id).await;
-        if matches!(submission, Ok(Submission::Submitted | Submission::Rejected)) {
-            lock_deferred(&self.deferred_contexts).remove(&transaction_id);
-        }
-        match submission {
-            Ok(Submission::Submitted) => self.notify.notify(TransactionSubmittedEvent {
+
+        let wallet_sdk = self.wallet_sdk.clone();
+        let notify = self.notify.clone();
+        let deferred_contexts = self.deferred_contexts.clone();
+        let tracked = self.tracked.clone();
+        let trigger_poll = self.trigger_poll.clone();
+        let must_check_all = self.must_check_all.clone();
+        tokio::spawn(async move {
+            Self::complete_submit_transaction(
+                wallet_sdk,
+                notify,
+                deferred_contexts,
+                tracked,
+                trigger_poll,
+                must_check_all,
+                in_flight_guard,
                 transaction_id,
                 context,
-            }),
-            Ok(Submission::Rejected) => self.notify.notify(TransactionInvalidEvent {
-                transaction_id,
-                status: TransactionStatus::InvalidTransaction,
-                finalize: None,
-                final_fee: None,
-            }),
+            )
+            .await;
+            if reply.send(Ok(transaction_id)).is_err() {
+                debug!(target: LOG_TARGET, "Caller dropped submit request for {transaction_id} before reply");
+            }
+        });
+    }
+
+    async fn complete_submit_transaction(
+        wallet_sdk: WalletSdk<TSpec>,
+        notify: Notify<WalletEvent>,
+        deferred_contexts: DeferredContexts,
+        tracked: TrackedTransactions,
+        trigger_poll: watch::Sender<()>,
+        must_check_all: Arc<AtomicBool>,
+        in_flight_guard: Option<InFlightSubmission>,
+        transaction_id: TransactionId,
+        context: Option<TransactionContext>,
+    ) {
+        let submission = wallet_sdk.transaction_api().submit_transaction(transaction_id).await;
+        // Release the in-flight marker once the store update has settled so any waiting finalization check sees the
+        // resulting status.
+        drop(in_flight_guard);
+
+        match submission {
+            Ok(Submission::Submitted) => {
+                lock_deferred(&deferred_contexts).remove(&transaction_id);
+                must_check_all.store(true, Ordering::Release);
+                let _ = trigger_poll.send(());
+                notify.notify(TransactionSubmittedEvent {
+                    transaction_id,
+                    context,
+                });
+            },
+            Ok(Submission::Rejected) => {
+                lock_deferred(&deferred_contexts).remove(&transaction_id);
+                lock_tracked(&tracked).remove(&transaction_id);
+                notify.notify(TransactionInvalidEvent {
+                    transaction_id,
+                    status: TransactionStatus::InvalidTransaction,
+                    finalize: None,
+                    final_fee: None,
+                });
+            },
             Ok(Submission::Deferred) => {
                 info!(
                     target: LOG_TARGET,
@@ -373,44 +520,62 @@ where
             // caller gets its id to follow. A failed call is also ambiguous, since the network may have received the
             // transaction before the error.
             Err(err) => {
-                let left_new = transaction_api
-                    .get(transaction_id)
-                    .is_ok_and(|transaction| transaction.status != TransactionStatus::New);
-                if left_new {
-                    // A poll that fetched the transaction before its context was in place submitted it, so nothing
-                    // else removes the context.
-                    lock_deferred(&self.deferred_contexts).remove(&transaction_id);
-                    debug!(target: LOG_TARGET, "Transaction {transaction_id} was submitted by a poll: {err}");
-                } else {
-                    warn!(
-                        target: LOG_TARGET,
-                        "Submitting transaction {transaction_id} failed, it is queued to be submitted again: {err}"
-                    );
-                }
+                warn!(
+                    target: LOG_TARGET,
+                    "Submitting transaction {transaction_id} failed, it is queued to be submitted again: {err}"
+                );
             },
         }
-        Ok(transaction_id)
     }
 
-    /// Starts a poll, returning `false` without polling if one is already in progress.
-    fn on_poll(&self, scope: CheckScope) -> Result<bool, TransactionServiceError> {
+    /// Starts a poll if none is already in progress.
+    fn on_poll(&self, scope: CheckScope) {
         let permit = match self.poll_semaphore.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
                 debug!(target: LOG_TARGET, "Polling is already in progress");
-                return Ok(false);
+                return;
             },
         };
+
+        if matches!(scope, CheckScope::All) {
+            self.must_check_all.store(false, Ordering::Release);
+        }
 
         let wallet_sdk = self.wallet_sdk.clone();
         let notify = self.notify.clone();
         let deferred_contexts = self.deferred_contexts.clone();
+        let tracked = self.tracked.clone();
+        let submissions = self.submissions.clone();
+        let must_check_all = self.must_check_all.clone();
+        let trigger_poll = self.trigger_poll.clone();
         tokio::spawn(async move {
-            if let Err(err) = Self::resubmit_new_transactions(&wallet_sdk, &notify, &deferred_contexts).await {
+            if let Err(err) = Self::resubmit_new_transactions(
+                &wallet_sdk,
+                &notify,
+                &deferred_contexts,
+                &tracked,
+                &submissions,
+                &must_check_all,
+                &trigger_poll,
+            )
+            .await
+            {
                 error!(target: LOG_TARGET, "Error resubmitting new transactions: {}", err);
             }
-            if let Err(err) = Self::check_pending_transactions(&wallet_sdk, &notify, scope).await {
-                error!(target: LOG_TARGET, "Error checking pending transactions: {}", err);
+            match Self::check_pending_transactions(&wallet_sdk, &notify, &tracked, scope).await {
+                Ok(true) => {},
+                Ok(false) => {
+                    if matches!(scope, CheckScope::All) {
+                        must_check_all.store(true, Ordering::Release);
+                    }
+                },
+                Err(err) => {
+                    error!(target: LOG_TARGET, "Error checking pending transactions: {}", err);
+                    if matches!(scope, CheckScope::All) {
+                        must_check_all.store(true, Ordering::Release);
+                    }
+                },
             }
             if let Err(err) = Self::clear_stale_locks(&wallet_sdk) {
                 error!(target: LOG_TARGET, "Error clearing stale locks: {}", err);
@@ -418,7 +583,6 @@ where
 
             drop(permit);
         });
-        Ok(true)
     }
 
     /// Brings the trusted validator set up to date in the background, when the wallet verifies its indexer.
@@ -436,14 +600,18 @@ where
 
     /// Queries the result of a transaction the network reports as finalized and this wallet is waiting on.
     ///
-    /// The check runs under the poll permit and re-reads the transaction's status once it holds it, so a poll that
-    /// resolved the transaction in the meantime is not reported a second time.
+    /// Waits for any in-flight submission of `tx_id` to settle first, then runs under the poll permit and re-reads the
+    /// transaction's status so a poll that resolved the transaction in the meantime is not reported a second time.
     fn on_transaction_finalized(&self, notification: TransactionFinalizedNotification) {
         let tx_id = notification.transaction_id;
         let wallet_sdk = self.wallet_sdk.clone();
         let notify = self.notify.clone();
+        let tracked = self.tracked.clone();
+        let submissions = self.submissions.clone();
+        let must_check_all = self.must_check_all.clone();
         let semaphore = self.poll_semaphore.clone();
         tokio::spawn(async move {
+            submissions.wait_until_settled(tx_id).await;
             let Ok(_permit) = semaphore.acquire_owned().await else {
                 return;
             };
@@ -455,8 +623,15 @@ where
                 target: LOG_TARGET,
                 "Transaction {tx_id} finalized with outcome {:?}. Requesting result", notification.outcome
             );
-            if let Err(err) = Self::check_pending_transaction(&wallet_sdk, &notify, tx_id).await {
-                error!(target: LOG_TARGET, "Error checking finalized transaction {tx_id}: {err}");
+            match Self::check_pending_transaction(&wallet_sdk, &notify, &tracked, tx_id).await {
+                Ok(true) => {},
+                Ok(false) => {
+                    must_check_all.store(true, Ordering::Release);
+                },
+                Err(err) => {
+                    error!(target: LOG_TARGET, "Error checking finalized transaction {tx_id}: {err}");
+                    must_check_all.store(true, Ordering::Release);
+                },
             }
         });
     }
@@ -494,6 +669,10 @@ where
         wallet_sdk: &WalletSdk<TSpec>,
         notify: &Notify<WalletEvent>,
         deferred_contexts: &DeferredContexts,
+        tracked: &TrackedTransactions,
+        submissions: &SubmissionCoordinator,
+        must_check_all: &AtomicBool,
+        trigger_poll: &watch::Sender<()>,
     ) -> Result<(), TransactionServiceError> {
         let transaction_api = wallet_sdk.transaction_api();
         let new_transactions = transaction_api.fetch_all(Some(TransactionStatus::New), None)?;
@@ -510,6 +689,14 @@ where
         );
         for transaction in new_transactions {
             let transaction_id = transaction.id;
+            if submissions.is_in_flight(&transaction_id) {
+                debug!(
+                    target: LOG_TARGET,
+                    "Skipping resubmit of {transaction_id}: initial submission is still in flight"
+                );
+                continue;
+            }
+            lock_tracked(tracked).insert(transaction_id);
             let level = if lock_deferred(deferred_contexts).contains_key(&transaction_id) {
                 Level::Debug
             } else {
@@ -533,6 +720,8 @@ where
                             TransactionContext::default().with_kind(TransactionContextKind::NewAccount(data))
                         })
                     });
+                    must_check_all.store(true, Ordering::Release);
+                    let _ = trigger_poll.send(());
                     notify.notify(TransactionSubmittedEvent {
                         transaction_id,
                         context,
@@ -540,6 +729,7 @@ where
                 },
                 Submission::Rejected => {
                     lock_deferred(deferred_contexts).remove(&transaction_id);
+                    lock_tracked(tracked).remove(&transaction_id);
                     notify.notify(TransactionInvalidEvent {
                         transaction_id,
                         status: TransactionStatus::InvalidTransaction,
@@ -557,8 +747,9 @@ where
     async fn check_pending_transactions(
         wallet_sdk: &WalletSdk<TSpec>,
         notify: &Notify<WalletEvent>,
+        tracked: &TrackedTransactions,
         scope: CheckScope,
-    ) -> Result<(), TransactionServiceError> {
+    ) -> Result<bool, TransactionServiceError> {
         let transaction_api = wallet_sdk.transaction_api();
         let pending_transactions = transaction_api.fetch_all(Some(TransactionStatus::Pending), None)?;
         let log_level = if pending_transactions.is_empty() {
@@ -572,6 +763,7 @@ where
             "{} pending transaction(s)",
             pending_transactions.len()
         );
+        let mut all_checked_cleanly = true;
         for transaction in pending_transactions {
             let tx_id = transaction.id;
             if !scope.includes(&transaction) {
@@ -587,25 +779,28 @@ where
                 "Requesting result for transaction {tx_id}",
             );
             // One transaction that fails to check leaves it pending for the next poll, and the rest are still checked.
-            if let Err(err) = Self::check_pending_transaction(wallet_sdk, notify, tx_id).await {
+            if let Err(err) = Self::check_pending_transaction(wallet_sdk, notify, tracked, tx_id).await {
                 error!(target: LOG_TARGET, "Error checking pending transaction {tx_id}: {err}");
+                all_checked_cleanly = false;
             }
         }
-        Ok(())
+        Ok(all_checked_cleanly)
     }
 
     /// Queries the network for the result of a pending transaction, storing it and emitting the wallet event if it
-    /// has finalized.
+    /// has finalized. Returns `true` when the transaction reached a terminal state.
     async fn check_pending_transaction(
         wallet_sdk: &WalletSdk<TSpec>,
         notify: &Notify<WalletEvent>,
+        tracked: &TrackedTransactions,
         tx_id: TransactionId,
-    ) -> Result<(), TransactionServiceError> {
+    ) -> Result<bool, TransactionServiceError> {
         let transaction_api = wallet_sdk.transaction_api();
         let maybe_finalized_transaction = transaction_api.check_and_store_finalized_transaction(tx_id).await?;
 
         match maybe_finalized_transaction {
             Some(transaction) => {
+                lock_tracked(tracked).remove(&tx_id);
                 debug!(
                     target: LOG_TARGET,
                     "Transaction {} has been finalized: {}",
@@ -628,28 +823,29 @@ where
                         final_fee: transaction.final_fee,
                     }),
                 }
+                Ok(true)
             },
             None => {
                 debug!(
                     target: LOG_TARGET,
                     "Transaction {tx_id} is still pending",
                 );
+                Ok(false)
             },
         }
-        Ok(())
     }
 
     fn on_event(&mut self, event: WalletEvent) -> Result<(), TransactionServiceError> {
         match event {
             WalletEvent::TransactionSubmitted(event) => {
-                self.pending.insert(event.transaction_id);
+                lock_tracked(&self.tracked).insert(event.transaction_id);
                 let _ = self.trigger_poll.send(());
             },
             WalletEvent::TransactionInvalid(event) => {
-                self.pending.remove(&event.transaction_id);
+                lock_tracked(&self.tracked).remove(&event.transaction_id);
             },
             WalletEvent::TransactionFinalized(event) => {
-                self.pending.remove(&event.transaction_id);
+                lock_tracked(&self.tracked).remove(&event.transaction_id);
             },
             WalletEvent::AccountChangedOnChain(_) |
             WalletEvent::AuthLoginRequest(_) |

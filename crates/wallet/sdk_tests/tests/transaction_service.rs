@@ -33,7 +33,7 @@ use tari_ootle_common_types::{
 };
 use tari_ootle_transaction::{Transaction, TransactionEnvelope, TransactionId, args};
 use tari_ootle_wallet_sdk::{
-    models::{TransactionStatus, WalletEvent},
+    models::{AuthLoginRequestEvent, TransactionContext, TransactionContextKind, TransactionStatus, WalletEvent},
     network::{
         FetchedSubstates,
         FetchedUtxos,
@@ -56,13 +56,17 @@ use tari_shutdown::Shutdown;
 use tari_template_abi::TemplateDef;
 use tari_template_lib::types::{ResourceAddress, TemplateAddress};
 use time::{OffsetDateTime, PrimitiveDateTime};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify as TokioNotify, broadcast, mpsc};
 
 use crate::support::TestWithNetwork;
 
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct ScriptedError(&'static str);
+enum ScriptedError {
+    #[error("{0}")]
+    Internal(&'static str),
+    #[error("{0}")]
+    Rejected(&'static str),
+}
 
 impl IsNotFoundError for ScriptedError {
     fn is_not_found_error(&self) -> bool {
@@ -72,13 +76,34 @@ impl IsNotFoundError for ScriptedError {
 
 impl TransactionStatusResponseError for ScriptedError {
     fn get_status(&self) -> ResponseErrorStatus {
-        ResponseErrorStatus::InternalError {
-            message: self.0.to_string(),
+        match self {
+            Self::Internal(msg) => ResponseErrorStatus::InternalError {
+                message: (*msg).to_string(),
+            },
+            Self::Rejected(msg) => ResponseErrorStatus::TransactionRejected {
+                message: (*msg).to_string(),
+            },
         }
     }
 
     fn get_error_message(&self) -> String {
-        self.0.to_string()
+        self.to_string()
+    }
+}
+
+#[derive(Debug, Default)]
+struct BlockingGate {
+    entered: AtomicUsize,
+    release: TokioNotify,
+}
+
+impl BlockingGate {
+    fn entered_count(&self) -> usize {
+        self.entered.load(Ordering::SeqCst)
+    }
+
+    fn release_all(&self) {
+        self.release.notify_waiters();
     }
 }
 
@@ -94,12 +119,21 @@ struct ScriptedNetwork {
     query_count: Arc<AtomicUsize>,
     subscribe_count: Arc<AtomicUsize>,
     notifications: Arc<Mutex<Option<mpsc::UnboundedReceiver<TransactionFinalizedNotification>>>>,
+    notification_tx: mpsc::WeakUnboundedSender<TransactionFinalizedNotification>,
     /// Transactions whose result query fails.
     failing: Arc<Mutex<HashSet<TransactionId>>>,
+    /// Remaining transient query failures per transaction.
+    transient_query_failures: Arc<Mutex<HashMap<TransactionId, usize>>>,
     /// How many of the coming submissions fail.
     failing_submits: Arc<AtomicUsize>,
     /// Transactions whose every submission fails.
     always_failing_submits: Arc<Mutex<HashSet<TransactionId>>>,
+    /// Optional gate blocking the first submission of a target transaction while rejecting concurrent duplicates.
+    gated_submit: Arc<Mutex<Option<(TransactionId, Arc<BlockingGate>)>>>,
+    /// Optional gate blocking dry-run submissions.
+    gated_dry_run: Arc<Mutex<Option<Arc<BlockingGate>>>>,
+    /// Transactions that commit and emit a finalization notification inside `submit_transaction` before returning.
+    notify_during_submit: Arc<Mutex<HashSet<TransactionId>>>,
     submit_count: Arc<AtomicUsize>,
 }
 
@@ -113,9 +147,14 @@ impl ScriptedNetwork {
             query_count: Arc::new(AtomicUsize::new(0)),
             subscribe_count: Arc::new(AtomicUsize::new(0)),
             notifications: Arc::new(Mutex::new(Some(rx))),
+            notification_tx: tx.downgrade(),
             failing: Arc::new(Mutex::new(HashSet::new())),
+            transient_query_failures: Arc::new(Mutex::new(HashMap::new())),
             failing_submits: Arc::new(AtomicUsize::new(0)),
             always_failing_submits: Arc::new(Mutex::new(HashSet::new())),
+            gated_submit: Arc::new(Mutex::new(None)),
+            gated_dry_run: Arc::new(Mutex::new(None)),
+            notify_during_submit: Arc::new(Mutex::new(HashSet::new())),
             submit_count: Arc::new(AtomicUsize::new(0)),
         };
         (network, tx)
@@ -134,6 +173,33 @@ impl ScriptedNetwork {
     /// Makes every result query for `transaction_id` fail from now on.
     fn fail_queries_for(&self, transaction_id: TransactionId) {
         self.failing.lock().unwrap().insert(transaction_id);
+    }
+
+    /// Makes the next `count` result queries for `transaction_id` fail with a transient error.
+    fn fail_next_queries_for(&self, transaction_id: TransactionId, count: usize) {
+        self.transient_query_failures
+            .lock()
+            .unwrap()
+            .insert(transaction_id, count);
+    }
+
+    /// Blocks the first submission of `transaction_id` on the returned gate and rejects duplicate submissions of it.
+    fn gate_first_submit_of(&self, transaction_id: TransactionId) -> Arc<BlockingGate> {
+        let gate = Arc::new(BlockingGate::default());
+        *self.gated_submit.lock().unwrap() = Some((transaction_id, gate.clone()));
+        gate
+    }
+
+    /// Blocks dry-run submissions on the returned gate.
+    fn gate_dry_runs(&self) -> Arc<BlockingGate> {
+        let gate = Arc::new(BlockingGate::default());
+        *self.gated_dry_run.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    /// Emits a `TransactionFinalizedNotification` for `transaction_id` during `submit_transaction` before it returns.
+    fn emit_finalized_during_submit(&self, transaction_id: TransactionId) {
+        self.notify_during_submit.lock().unwrap().insert(transaction_id);
     }
 
     /// Makes the next `count` submissions fail.
@@ -187,31 +253,72 @@ impl WalletNetworkInterface for ScriptedNetwork {
     }
 
     async fn submit_transaction(&self, transaction: Transaction) -> Result<TransactionId, Self::Error> {
+        let tx_id = transaction.calculate_id();
         self.submit_count.fetch_add(1, Ordering::SeqCst);
-        if self
-            .always_failing_submits
+
+        let maybe_gate = self
+            .gated_submit
             .lock()
             .unwrap()
-            .contains(&transaction.calculate_id())
-        {
-            return Err(ScriptedError("the submission always fails"));
+            .as_ref()
+            .and_then(|(id, gate)| (*id == tx_id).then(|| gate.clone()));
+        if let Some(gate) = maybe_gate {
+            let notified = gate.release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let attempt = gate.entered.fetch_add(1, Ordering::SeqCst);
+            if attempt > 0 {
+                return Err(ScriptedError::Rejected("duplicate concurrent submission"));
+            }
+            notified.await;
+        }
+
+        if self.always_failing_submits.lock().unwrap().contains(&tx_id) {
+            return Err(ScriptedError::Internal("the submission always fails"));
         }
         if self
             .failing_submits
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
-            return Err(ScriptedError("the submission failed"));
+            return Err(ScriptedError::Internal("the submission failed"));
         }
-        Ok(transaction.calculate_id())
+        if self.notify_during_submit.lock().unwrap().remove(&tx_id) {
+            self.set_result(committed(tx_id));
+            if let Some(tx) = self.notification_tx.upgrade() {
+                drop(tx.send(TransactionFinalizedNotification {
+                    transaction_id: tx_id,
+                    outcome: FinalizeOutcome::Commit,
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        Ok(tx_id)
     }
 
     async fn submit_transaction_envelope(&self, _: TransactionEnvelope) -> Result<TransactionId, Self::Error> {
         panic!("ScriptedNetwork::submit_transaction_envelope called")
     }
 
-    async fn submit_dry_run_transaction(&self, _: Transaction) -> Result<TransactionQueryResult, Self::Error> {
-        panic!("ScriptedNetwork::submit_dry_run_transaction called")
+    async fn submit_dry_run_transaction(
+        &self,
+        transaction: Transaction,
+    ) -> Result<TransactionQueryResult, Self::Error> {
+        let tx_id = transaction.calculate_id();
+        let maybe_gate = self.gated_dry_run.lock().unwrap().clone();
+        if let Some(gate) = maybe_gate {
+            let notified = gate.release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            gate.entered.fetch_add(1, Ordering::SeqCst);
+            notified.await;
+        }
+        Ok(TransactionQueryResult {
+            transaction_id: tx_id,
+            result: committed(tx_id),
+            receipt: None,
+            encoded_execution_result: None,
+        })
     }
 
     async fn query_transaction_result(
@@ -221,7 +328,16 @@ impl WalletNetworkInterface for ScriptedNetwork {
     ) -> Result<TransactionQueryResult, Self::Error> {
         self.query_count.fetch_add(1, Ordering::SeqCst);
         if self.failing.lock().unwrap().contains(&transaction_id) {
-            return Err(ScriptedError("the result query failed"));
+            return Err(ScriptedError::Internal("the result query failed"));
+        }
+        {
+            let mut transient = self.transient_query_failures.lock().unwrap();
+            if let Some(remaining) = transient.get_mut(&transaction_id) &&
+                *remaining > 0
+            {
+                *remaining -= 1;
+                return Err(ScriptedError::Internal("transient result query failure"));
+            }
         }
         let mut results = self.results.lock().unwrap();
         let result = if results.len() > 1 {
@@ -241,7 +357,7 @@ impl WalletNetworkInterface for ScriptedNetwork {
         self.subscribe_count.fetch_add(1, Ordering::SeqCst);
         match self.notifications.lock().unwrap().take() {
             Some(rx) => Ok(tokio_stream::wrappers::UnboundedReceiverStream::new(rx).map(Ok).boxed()),
-            None => Err(ScriptedError("finalization stream unavailable")),
+            None => Err(ScriptedError::Internal("finalization stream unavailable")),
         }
     }
 
@@ -298,7 +414,7 @@ impl WalletNetworkInterface for ScriptedNetwork {
     }
 
     async fn get_current_epoch(&self) -> Result<Epoch, Self::Error> {
-        panic!("ScriptedNetwork::get_current_epoch called")
+        Ok(Epoch(1))
     }
 
     async fn get_consensus_epoch(&self) -> Result<Option<Epoch>, Self::Error> {
@@ -362,6 +478,7 @@ fn aborted() -> TransactionFinalizedResult {
 
 struct Running {
     handle: TransactionServiceHandle,
+    notify: Notify<WalletEvent>,
     events: broadcast::Receiver<WalletEvent>,
     _shutdown: Shutdown,
     test: TestWithNetwork<ScriptedNetwork>,
@@ -384,6 +501,7 @@ async fn start(config: TransactionServiceConfig, network: ScriptedNetwork) -> Ru
     );
     Running {
         handle,
+        notify,
         events,
         _shutdown: shutdown,
         test,
@@ -673,4 +791,318 @@ async fn a_lock_stays_free_when_its_transaction_cannot_be_stored() {
     assert_eq!(sdk.locks_api().get_locks_by_transaction_id(retry_id).unwrap(), [
         lock_id
     ]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn poll_does_not_double_submit_an_in_flight_submission_or_clobber_its_locks() {
+    let transaction = build_transaction();
+    let transaction_id = transaction.calculate_id();
+    let (network, _notifications) = ScriptedNetwork::new(vec![TransactionFinalizedResult::Pending]);
+    let gate = network.gate_first_submit_of(transaction_id);
+    let config = TransactionServiceConfig {
+        poll_interval: Duration::from_millis(20),
+        ..fast_config()
+    };
+    let mut running = start(config, network.clone()).await;
+    let lock_id = running.test.new_lock().keep_locked();
+    let context = TransactionContext::default().with_kind(TransactionContextKind::ClaimBurn {
+        file_name: "burn_proof.json".to_string(),
+    });
+
+    let handle = running.handle.clone();
+    let submit_task = tokio::spawn(async move {
+        handle
+            .submit_transaction_with_opts(transaction, Some(context), Some(lock_id))
+            .await
+    });
+
+    assert!(
+        wait_until(|| gate.entered_count() >= 1).await,
+        "initial submission never started"
+    );
+    // Let several poll intervals fire while the initial submission is still in flight.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    gate.release_all();
+
+    let submitted_id = submit_task.await.unwrap().unwrap();
+    assert_eq!(submitted_id, transaction_id);
+    assert_eq!(
+        network.submit_count(),
+        1,
+        "background poll double-submitted an already in-flight transaction"
+    );
+    assert_eq!(
+        running
+            .test
+            .sdk()
+            .locks_api()
+            .get_locks_by_transaction_id(transaction_id)
+            .unwrap(),
+        vec![lock_id],
+        "linked lock was released by a duplicate concurrent submission"
+    );
+
+    let submitted_context = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match running.events.recv().await.unwrap() {
+                WalletEvent::TransactionSubmitted(ev) if ev.transaction_id == transaction_id => {
+                    break ev.context;
+                },
+                WalletEvent::TransactionInvalid(ev) if ev.transaction_id == transaction_id => {
+                    panic!("in-flight transaction was falsely marked invalid: {ev:?}");
+                },
+                _ => {},
+            }
+        }
+    })
+    .await
+    .expect("TransactionSubmittedEvent was not emitted");
+    assert!(
+        matches!(
+            submitted_context.and_then(|c| c.kind),
+            Some(TransactionContextKind::ClaimBurn { ref file_name }) if file_name == "burn_proof.json"
+        ),
+        "TransactionSubmittedEvent lost its ClaimBurn context"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_dry_run_does_not_block_finalization_stream_or_concurrent_submissions() {
+    let live_tx = build_transaction();
+    let live_tx_id = live_tx.calculate_id();
+    let dry_run_tx = Transaction::builder_localnet(Epoch(102))
+        .with_dry_run(true)
+        .allocate_component_address("component")
+        .put_last_instruction_output_on_workspace("bucket")
+        .call_method("component", "new", args!["bucket"])
+        .build_and_seal(&RistrettoSecretKey::from(2u64));
+    let second_tx = build_transaction_valid_to(Epoch(103));
+    let second_tx_id = second_tx.calculate_id();
+
+    let (network, notifications) = ScriptedNetwork::new(vec![TransactionFinalizedResult::Pending]);
+    let dry_run_gate = network.gate_dry_runs();
+    let mut running = start(fast_config(), network.clone()).await;
+
+    running.handle.submit_transaction(live_tx).await.unwrap();
+    let _settled = wait_until_queries_settle(&network).await;
+
+    let dry_run_handle = running.handle.clone();
+    let dry_run_task = tokio::spawn(async move { dry_run_handle.submit_dry_run_transaction(dry_run_tx).await });
+    assert!(
+        wait_until(|| dry_run_gate.entered_count() == 1).await,
+        "dry run never entered network call"
+    );
+
+    // While the dry-run HTTP call is stalled in flight, finalization notifications and new submissions must still
+    // proceed without head-of-line blocking.
+    network.set_result(committed(live_tx_id));
+    notifications
+        .send(TransactionFinalizedNotification {
+            transaction_id: live_tx_id,
+            outcome: FinalizeOutcome::Commit,
+        })
+        .unwrap();
+
+    let finalized_while_dry_run_blocked = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let WalletEvent::TransactionFinalized(ev) = running.events.recv().await.unwrap() &&
+                ev.transaction_id == live_tx_id
+            {
+                break ev.status;
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        finalized_while_dry_run_blocked.ok(),
+        Some(TransactionStatus::Accepted),
+        "in-flight dry run blocked finalization stream processing"
+    );
+
+    let submitted_while_blocked =
+        tokio::time::timeout(Duration::from_secs(2), running.handle.submit_transaction(second_tx))
+            .await
+            .expect("in-flight dry run blocked concurrent transaction submission")
+            .unwrap();
+    assert_eq!(submitted_while_blocked, second_tx_id);
+
+    dry_run_gate.release_all();
+    let dry_run_res = dry_run_task.await.unwrap().unwrap();
+    assert!(dry_run_res.finalize.result.is_accept());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finalization_arriving_during_submission_or_after_event_lag_is_acted_on() {
+    let early_tx = build_transaction();
+    let early_tx_id = early_tx.calculate_id();
+    let lagged_tx = build_transaction_valid_to(Epoch(104));
+    let lagged_tx_id = lagged_tx.calculate_id();
+
+    let (network, notifications) = ScriptedNetwork::new(vec![TransactionFinalizedResult::Pending]);
+    network.emit_finalized_during_submit(early_tx_id);
+    // Disable post-submit and silent-timeout rescue inside the 2s window so only the finalization stream can resolve.
+    let config = TransactionServiceConfig {
+        poll_interval: Duration::from_secs(60),
+        post_submit_check_delay: Duration::from_secs(60),
+        silent_transaction_timeout: Duration::from_secs(60),
+        stream_reconnect_backoff: Duration::from_millis(20),
+        validator_set_sync_interval: Duration::from_secs(60 * 60),
+    };
+    let mut running = start(config, network.clone()).await;
+
+    running.handle.submit_transaction(early_tx).await.unwrap();
+    let early_status = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let WalletEvent::TransactionFinalized(ev) = running.events.recv().await.unwrap() &&
+                ev.transaction_id == early_tx_id
+            {
+                break ev.status;
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        early_status.ok(),
+        Some(TransactionStatus::Accepted),
+        "finalization notification arriving before submit_transaction returned was dropped"
+    );
+
+    // Insert and mark a pending transaction directly while flooding the broadcast bus so `TransactionSubmitted` is
+    // missed by `events_subscription` lag, then verify stream notifications still resolve it after lag recovery.
+    network.set_result(TransactionFinalizedResult::Pending);
+    running
+        .test
+        .sdk()
+        .transaction_api()
+        .insert_new_transaction(lagged_tx, None, &[], false, &[])
+        .unwrap();
+    running
+        .test
+        .sdk()
+        .transaction_api()
+        .submit_transaction(lagged_tx_id)
+        .await
+        .unwrap();
+    for _ in 0..32 {
+        running.notify.notify(AuthLoginRequestEvent);
+    }
+    // Drain our test receiver past the lag burst and give the service loop a moment to observe `RecvError::Lagged`.
+    loop {
+        match running.events.try_recv() {
+            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {},
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => break,
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    network.set_result(committed(lagged_tx_id));
+    notifications
+        .send(TransactionFinalizedNotification {
+            transaction_id: lagged_tx_id,
+            outcome: FinalizeOutcome::Commit,
+        })
+        .unwrap();
+
+    let lagged_status = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match running.events.recv().await {
+                Ok(WalletEvent::TransactionFinalized(ev)) if ev.transaction_id == lagged_tx_id => {
+                    break ev.status;
+                },
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {},
+                Err(broadcast::error::RecvError::Closed) => panic!("event channel closed"),
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        lagged_status.ok(),
+        Some(TransactionStatus::Accepted),
+        "pending set was not resynchronized from storage after broadcast lag"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transient_query_error_on_check_all_poll_retries_on_next_tick() {
+    let transaction = build_transaction();
+    let transaction_id = transaction.calculate_id();
+    let (network, _notifications) = ScriptedNetwork::new(vec![committed(transaction_id)]);
+    let config = TransactionServiceConfig {
+        poll_interval: Duration::from_millis(30),
+        post_submit_check_delay: Duration::from_millis(20),
+        silent_transaction_timeout: Duration::from_secs(60),
+        ..fast_config()
+    };
+    let mut running = start(config, network.clone()).await;
+    // Wait for the initial stream-connect catch-up poll to settle while no transactions exist.
+    let _initial = wait_until_queries_settle(&network).await;
+
+    // Make the first post-submit `CheckScope::All` query fail transiently; no SSE notification is sent.
+    network.fail_next_queries_for(transaction_id, 1);
+    running.handle.submit_transaction(transaction).await.unwrap();
+
+    let status = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let WalletEvent::TransactionFinalized(ev) = running.events.recv().await.unwrap() &&
+                ev.transaction_id == transaction_id
+            {
+                break ev.status;
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        status.ok(),
+        Some(TransactionStatus::Accepted),
+        "transient query error during CheckScope::All cleared check_all_on_next_tick without retrying"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_tracks_stored_new_transactions_for_early_finalization_notifications() {
+    let startup_tx = build_transaction();
+    let startup_tx_id = startup_tx.calculate_id();
+    let (network, _notifications) = ScriptedNetwork::new(vec![TransactionFinalizedResult::Pending]);
+    network.emit_finalized_during_submit(startup_tx_id);
+
+    let watched = network.clone();
+    let test = TestWithNetwork::with_network(network);
+    test.sdk()
+        .transaction_api()
+        .insert_new_transaction(startup_tx, None, &[], false, &[])
+        .unwrap();
+
+    let config = TransactionServiceConfig {
+        poll_interval: Duration::from_millis(30),
+        post_submit_check_delay: Duration::from_secs(60),
+        silent_transaction_timeout: Duration::from_secs(60),
+        stream_reconnect_backoff: Duration::from_millis(20),
+        validator_set_sync_interval: Duration::from_secs(60 * 60),
+    };
+    let notify = Notify::new(16);
+    let shutdown = Shutdown::new();
+    let (service, _handle) =
+        TransactionService::with_config(config, notify.clone(), test.sdk().clone(), shutdown.to_signal());
+    let mut events = notify.subscribe();
+    tokio::spawn(service.run());
+    assert!(
+        wait_until(|| watched.subscribe_count() >= 1).await,
+        "service never subscribed to the finalization stream"
+    );
+
+    let status = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let WalletEvent::TransactionFinalized(ev) = events.recv().await.unwrap() &&
+                ev.transaction_id == startup_tx_id
+            {
+                break ev.status;
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        status.ok(),
+        Some(TransactionStatus::Accepted),
+        "startup failed to seed New transactions into the tracked finalization set"
+    );
 }

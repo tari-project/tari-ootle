@@ -156,9 +156,6 @@ impl ThreeChain {
             return Ok(None);
         }
         let locked = Block::get(tx, &justified.justify().calculate_block_id())?;
-        if locked.is_genesis() {
-            return Ok(None);
-        }
         Ok(Some(Self { justified, locked }))
     }
 

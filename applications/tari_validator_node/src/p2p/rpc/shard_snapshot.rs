@@ -76,12 +76,21 @@ pub fn read_shard_snapshot<TTx: StateStoreReadTransaction>(
     let tree_error = |e: JmtStorageError| StorageError::QueryError {
         reason: format!("read the tree of {shard} at state version {state_version}: {e}"),
     };
-    let value_filters = value_filters | SubstateValueFilterFlags::ALL_HASHES;
+    let requested_filters = value_filters;
+    let serve_filters = value_filters | SubstateValueFilterFlags::ALL_HASHES;
     let mut substates = Vec::new();
     let mut page_bytes = 0usize;
     let mut last_key = after.copied();
     let mut is_full = false;
-    let mut is_exhausted = false;
+    let mut is_exhausted = if limit == 0 {
+        match jmt.get_leaves_after(state_version, last_key.as_ref(), 1) {
+            Ok(leaves) => leaves.is_empty(),
+            Err(JmtStorageError::NotFound(_)) => return Ok(ShardSnapshotPage::Unavailable),
+            Err(e) => return Err(tree_error(e)),
+        }
+    } else {
+        false
+    };
     // Leaves are read a chunk at a time, so a page the byte budget fills early reads few beyond it
     'page: while substates.len() < limit {
         let chunk = LEAF_READ_CHUNK.min(limit - substates.len());
@@ -92,11 +101,19 @@ pub fn read_shard_snapshot<TTx: StateStoreReadTransaction>(
         };
         is_exhausted = leaves.len() < chunk;
         for leaf in leaves {
-            let record = tx.substates_get(leaf.payload())?;
+            // A substate destroyed in a later version has its value cleared once that epoch ages past retention, even
+            // if this version's tree is still held. Serving its hash for a filter that selects its value or metadata
+            // would look like withholding to the caller, so report the version unavailable instead.
+            let Some(record) = tx.substates_get(leaf.payload()).optional()? else {
+                return Ok(ShardSnapshotPage::Unavailable);
+            };
+            if requested_filters.contains_substate(&record.substate_id) && record.substate_value().is_none() {
+                return Ok(ShardSnapshotPage::Unavailable);
+            }
             let created_epoch = record.created.at_epoch;
             let substate_id = record.substate_id.clone();
-            let data = value_filters.serve(record).ok_or_else(|| StorageError::QueryError {
-                reason: format!("{substate_id} is served in no form under {value_filters:?}"),
+            let data = serve_filters.serve(record).ok_or_else(|| StorageError::QueryError {
+                reason: format!("{substate_id} is served in no form under {serve_filters:?}"),
             })?;
             let substate = proto::SnapshotSubstate {
                 substate: Some(data.into()),
@@ -351,5 +368,95 @@ mod tests {
             .unwrap();
             assert!(matches!(page, ShardSnapshotPage::Unavailable), "{shard} v{version}");
         }
+    }
+
+    #[test]
+    fn a_version_whose_selected_values_were_pruned_is_unavailable_while_unselected_hashes_still_serve() {
+        use tari_ootle_storage::EpochCleanupStep;
+
+        let (_dir, store, [root_v1, root_v2]) = store_with_templates(5, 2, 16);
+        let pruned = store
+            .with_write_tx(|tx| tx.epoch_cleanup_step(Epoch(10), EpochCleanupStep::DownedSubstateValues, usize::MAX))
+            .unwrap();
+        assert_eq!(pruned, 2);
+
+        let tx = store.create_read_tx().unwrap();
+        for selected in [
+            SubstateValueFilterFlags::TEMPLATE,
+            SubstateValueFilterFlags::TEMPLATE_METADATA,
+            SubstateValueFilterFlags::TEMPLATE | SubstateValueFilterFlags::TEMPLATE_METADATA,
+        ] {
+            let page = read_shard_snapshot(&tx, Shard::global(), 1, None, 100, selected).unwrap();
+            assert!(
+                matches!(page, ShardSnapshotPage::Unavailable),
+                "expected Unavailable at v1 under {selected:?}, got {page:?}"
+            );
+        }
+        drop(tx);
+
+        // Unselected substates only contribute their state hash, so v1 still serves a filter that does not select
+        // templates, and v2 (where only unpruned live templates remain) still serves template values and metadata.
+        let (substates_v1, built_v1, _) =
+            page_through(&store, 1, root_v1, 100, SubstateValueFilterFlags::TRANSACTION_RECEIPT);
+        assert_eq!(substates_v1.len(), 5);
+        assert_eq!(built_v1, root_v1);
+
+        let (substates_v2, built_v2, _) = page_through(&store, 2, root_v2, 100, SubstateValueFilterFlags::TEMPLATE);
+        assert_eq!(substates_v2.len(), 3);
+        assert_eq!(built_v2, root_v2);
+    }
+
+    #[test]
+    fn a_zero_limit_reports_exhaustion_and_unavailability_accurately() {
+        let (_empty_dir, empty_store, _) = store_with_templates(0, 0, 16);
+        let empty_tx = empty_store.create_read_tx().unwrap();
+        let empty_page = read_shard_snapshot(
+            &empty_tx,
+            Shard::global(),
+            1,
+            None,
+            0,
+            SubstateValueFilterFlags::TEMPLATE,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                empty_page,
+                ShardSnapshotPage::Page {
+                    ref substates,
+                    is_last: true,
+                    last_leaf_proof: None,
+                } if substates.is_empty()
+            ),
+            "expected terminal empty page on empty shard, got {empty_page:?}"
+        );
+
+        let (_dir, store, _) = store_with_templates(3, 0, 16);
+        let tx = store.create_read_tx().unwrap();
+        let max_key = LeafKey::new(TreeHash::new([0xff; 32]));
+        let past_end = read_shard_snapshot(
+            &tx,
+            Shard::global(),
+            1,
+            Some(&max_key),
+            0,
+            SubstateValueFilterFlags::TEMPLATE,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                past_end,
+                ShardSnapshotPage::Page {
+                    ref substates,
+                    is_last: true,
+                    last_leaf_proof: None,
+                } if substates.is_empty()
+            ),
+            "expected terminal empty page past last key, got {past_end:?}"
+        );
+
+        let missing =
+            read_shard_snapshot(&tx, Shard::global(), 99, None, 0, SubstateValueFilterFlags::TEMPLATE).unwrap();
+        assert!(matches!(missing, ShardSnapshotPage::Unavailable));
     }
 }

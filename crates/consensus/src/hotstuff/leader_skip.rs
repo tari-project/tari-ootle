@@ -12,14 +12,14 @@ use tari_ootle_storage::{
 };
 use tari_template_lib_types::crypto::RistrettoPublicKeyBytes;
 
-use crate::traits::LeaderStrategy;
+use crate::traits::{LeaderStrategy, ThreeChain};
 
 /// The committed height whose liveness state decides the leaders of the views that a block justified
 /// by `justify_block` covers.
 ///
 /// It is the height that the most recent 3-chain in `justify_block`'s justify chain commits - the
-/// first block of that chain, walking down from `justify_block`, whose own processing commits under
-/// the rule in [`BlockStore::update_nodes`](crate::traits::BlockStore::update_nodes). A node that has
+/// first block of that chain, walking down from `justify_block`, whose [`ThreeChain`] commits, as
+/// [`BlockStore::update_nodes`](crate::traits::BlockStore::update_nodes) commits it. A node that has
 /// processed `justify_block` has processed every block of its justify chain, so it has committed this
 /// height and knows every liveness log entry up to it, and the height depends on the chain alone. A
 /// node that has committed further answers the same query from the log. Reading anything a node has
@@ -38,30 +38,14 @@ pub fn liveness_anchor<TTx: StateStoreReadTransaction>(
     tx: &TTx,
     justify_block: &Block,
 ) -> Result<NodeHeight, StorageError> {
-    if starts_epoch_chain(justify_block) {
-        return Ok(NodeHeight::zero());
-    }
-
-    // `justified` and `locked` are b'' and b' of the 3-chain that processing the block they descend
-    // from evaluates.
-    let mut justified = Block::get(tx, &justify_block.justify().calculate_block_id())?;
-    loop {
-        if starts_epoch_chain(&justified) {
-            return Ok(NodeHeight::zero());
-        }
-        let locked = Block::get(tx, &justified.justify().calculate_block_id())?;
-        let commit = locked.justify();
-        if justified.parent() == locked.id() && *locked.parent() == commit.calculate_block_id() {
+    let mut chain = ThreeChain::evaluated_by(tx, justify_block)?;
+    while let Some(three_chain) = chain {
+        if let Some(commit) = three_chain.commit() {
             return Ok(commit.height());
         }
-        justified = locked;
+        chain = three_chain.below(tx)?;
     }
-}
-
-/// Whether `block` is an epoch's genesis or is justified by it. Nothing at or below such a block is
-/// committed by a 3-chain, and its justify names the zero block rather than a block of the epoch.
-fn starts_epoch_chain(block: &Block) -> bool {
-    block.is_genesis() || block.justify().justifies_zero_block()
+    Ok(NodeHeight::zero())
 }
 
 /// The validators whose slot in the leader rotation is skipped for views anchored on one committed
@@ -396,20 +380,27 @@ mod tests {
 
         impl GapChain {
             fn new() -> Self {
+                Self::with_dummies(9, &[5])
+            }
+
+            /// Blocks at heights 1 to `tip` on the zero block, with a dummy block at each height in
+            /// `dummies`. Every block is justified by the highest block below it that is not a dummy, so
+            /// B1 carries the certificate naming the zero block.
+            fn with_dummies(tip: u64, dummies: &[u64]) -> Self {
                 let zero = Block::zero_block(Network::LocalNet, NumPreshards::P256);
-                let b1 = make_block(&zero, &zero, 1, false);
-                let b2 = make_block(&b1, &b1, 2, false);
-                let b3 = make_block(&b2, &b2, 3, false);
-                let b4 = make_block(&b3, &b3, 4, false);
-                let d5 = make_block(&b4, &b4, 5, true);
-                let b6 = make_block(&d5, &b4, 6, false);
-                let b7 = make_block(&b6, &b6, 7, false);
-                let b8 = make_block(&b7, &b7, 8, false);
-                let b9 = make_block(&b8, &b8, 9, false);
-                Self {
-                    zero,
-                    blocks: vec![b1, b2, b3, b4, d5, b6, b7, b8, b9],
+                let mut blocks: Vec<Block> = Vec::new();
+                let mut justify_index = None;
+                for height in 1..=tip {
+                    let parent = blocks.last().unwrap_or(&zero);
+                    let justify_block = justify_index.map_or(&zero, |index: usize| &blocks[index]);
+                    let is_dummy = dummies.contains(&height);
+                    let block = make_block(parent, justify_block, height, is_dummy);
+                    if !is_dummy {
+                        justify_index = Some(blocks.len());
+                    }
+                    blocks.push(block);
                 }
+                Self { zero, blocks }
             }
 
             fn at(&self, height: u64) -> &Block {
@@ -516,6 +507,50 @@ mod tests {
                 let anchor = anchor_of(&node, chain.at(justify_height));
                 assert_eq!(anchor, NodeHeight(2), "justify height {justify_height}");
                 assert!(anchor <= last_executed(&node));
+            }
+        }
+
+        /// The anchor of every block is exactly what a node has committed once that block is the last
+        /// it processed: the walk finds the same 3-chain that committing does, from the epoch's first
+        /// blocks through single and consecutive dummy blocks.
+        #[test]
+        fn the_anchor_is_what_processing_the_block_committed() {
+            let chain = GapChain::with_dummies(24, &[5, 9, 10, 13, 15, 17]);
+            let tmp = tempfile::tempdir().unwrap();
+            let store: RocksDbStateStore<String> =
+                RocksDbStateStore::open(tmp.path(), DatabaseOptions::default()).unwrap();
+            store
+                .with_write_tx(|tx| {
+                    chain.zero.justify().save(tx)?;
+                    chain.zero.insert(tx)?;
+                    chain.zero.as_locked().set(tx)?;
+                    chain.zero.as_last_executed().set(tx)
+                })
+                .unwrap();
+            assert_eq!(anchor_of(&store, &chain.zero), NodeHeight::zero());
+
+            for block in &chain.blocks {
+                store
+                    .with_write_tx(|tx| {
+                        block.justify().save(tx)?;
+                        block.insert(tx)?;
+                        if block.is_dummy() {
+                            return Ok(());
+                        }
+                        block
+                            .update_nodes(tx, |_, _, _, _| Ok::<_, StorageError>(()), |_, _| Ok(()))
+                            .map(|_| ())
+                    })
+                    .unwrap();
+                if block.is_dummy() {
+                    continue;
+                }
+                assert_eq!(
+                    anchor_of(&store, block),
+                    last_executed(&store),
+                    "anchor of the block at {}",
+                    block.height()
+                );
             }
         }
 

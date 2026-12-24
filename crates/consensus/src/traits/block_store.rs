@@ -54,21 +54,18 @@ impl BlockStore for Block {
         }
         let high_qc = self.justify().update_highest(tx)?;
 
-        // b'' <- b*.justify.node i.e. the (possibly new) justified block
-        let justified_node = Block::get(&**tx, &self.justify().calculate_block_id())?;
-
-        // b' <- b''.justify.node
-        let new_locked = Block::get(&**tx, &justified_node.justify().calculate_block_id())?;
-        if new_locked.is_genesis() {
+        let Some(chain) = ThreeChain::evaluated_by(&**tx, self)? else {
             return Ok(high_qc);
-        }
+        };
+        let justified_node = chain.justified();
+        let new_locked = chain.locked();
 
         let current_locked = LockedBlock::get(&**tx, self.epoch())?;
         if new_locked.height() > current_locked.height {
             on_locked_block_recurse(
                 tx,
                 &current_locked,
-                &new_locked,
+                new_locked,
                 justified_node.justify(),
                 &mut on_lock_block,
             )?;
@@ -84,10 +81,8 @@ impl BlockStore for Block {
             }
         }
 
-        // b <- b'.justify.node
-        let commit_node = new_locked.justify().calculate_block_id();
-        // b''.parent() == b'.id() && b'.parent() == b.id()
-        if justified_node.parent() == new_locked.id() && *new_locked.parent() == commit_node {
+        if let Some(commit) = chain.commit() {
+            let commit_node = commit.calculate_block_id();
             debug!(
                 target: LOG_TARGET,
                 "✅ Block {} {} forms a 3-chain b'' = {}, b' = {}, b = {}",
@@ -99,9 +94,6 @@ impl BlockStore for Block {
             );
 
             // Commit prepare_node (b)
-            if commit_node.is_zero() {
-                return Ok(high_qc);
-            }
             let prepare_node = Block::get(&**tx, &commit_node)?;
             let last_executed = LastExecuted::get(&**tx, self.epoch())?;
             if last_executed.height < prepare_node.height() {
@@ -117,12 +109,73 @@ impl BlockStore for Block {
                 self.id(),
                 justified_node.id(),
                 new_locked.id(),
-                commit_node,
+                new_locked.justify().calculate_block_id(),
                 self.id()
             );
         }
 
         Ok(high_qc)
+    }
+}
+
+/// The 3-chain `b <- b' <- b''` that processing a block evaluates, where `b''` is the block it
+/// justifies, `b'` the block `b''` justifies and `b` the block `b'` justifies.
+///
+/// It locks `b'`, and commits `b` when each of the three is the direct parent of the next. This is the
+/// one definition of that rule over stored blocks: committing in [`BlockStore::update_nodes`] and
+/// anchoring leader selection in the leader skip set's liveness anchor must agree on
+/// what a block commits, or two holders of the same block pick different leaders.
+pub struct ThreeChain {
+    justified: Block,
+    locked: Block,
+}
+
+impl ThreeChain {
+    /// The chain processing `block` evaluates, or `None` when `block` is at the start of an epoch's
+    /// chain and there is nothing to lock.
+    pub fn evaluated_by<TTx: StateStoreReadTransaction>(tx: &TTx, block: &Block) -> Result<Option<Self>, StorageError> {
+        if block.justify().justifies_zero_block() {
+            return Ok(None);
+        }
+        let justified = Block::get(tx, &block.justify().calculate_block_id())?;
+        Self::from_justified(tx, justified)
+    }
+
+    /// The chain processing `self.justified()` evaluated. It costs one block read.
+    pub fn below<TTx: StateStoreReadTransaction>(self, tx: &TTx) -> Result<Option<Self>, StorageError> {
+        Self::from_justified(tx, self.locked)
+    }
+
+    fn from_justified<TTx: StateStoreReadTransaction>(
+        tx: &TTx,
+        justified: Block,
+    ) -> Result<Option<Self>, StorageError> {
+        // A justify naming the zero block marks an epoch's first block or its genesis. The zero block it
+        // names is the parent of every genesis and locks and commits nothing.
+        if justified.justify().justifies_zero_block() {
+            return Ok(None);
+        }
+        let locked = Block::get(tx, &justified.justify().calculate_block_id())?;
+        Ok(Some(Self { justified, locked }))
+    }
+
+    /// `b''`, the block the evaluating block justifies.
+    pub fn justified(&self) -> &Block {
+        &self.justified
+    }
+
+    /// `b'`, the block this chain locks.
+    pub fn locked(&self) -> &Block {
+        &self.locked
+    }
+
+    /// The certificate naming `b`, the block this chain commits, when `b <- b' <- b''` are direct
+    /// parents and `b` is a block of the epoch.
+    pub fn commit(&self) -> Option<&ProposalCertificate> {
+        let commit = self.locked.justify();
+        let commit_node = commit.calculate_block_id();
+        let is_direct_chain = self.justified.parent() == self.locked.id() && *self.locked.parent() == commit_node;
+        (is_direct_chain && !commit_node.is_zero()).then_some(commit)
     }
 }
 

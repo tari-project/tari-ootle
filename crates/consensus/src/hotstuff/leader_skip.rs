@@ -3,24 +3,50 @@
 
 use std::fmt::{Display, Formatter};
 
-use tari_ootle_common_types::{Epoch, NodeHeight, committee::Committee};
+use tari_consensus_types::ProposalCertificate;
+use tari_ootle_common_types::{NodeHeight, committee::Committee, optional::Optional};
 use tari_ootle_storage::{
     StateStoreReadTransaction,
     StorageError,
-    consensus_models::{LivenessThresholds, ValidatorConsensusStats},
+    consensus_models::{Block, LivenessThresholds, ValidatorConsensusStats},
 };
 use tari_template_lib_types::crypto::RistrettoPublicKeyBytes;
 
-use crate::traits::LeaderStrategy;
+use crate::traits::{LeaderStrategy, ThreeChain};
 
-/// How far below a block's justify the liveness state that decides its proposer is read.
+/// The committed height whose liveness state decides the leaders of the views that a block justified
+/// by `justify_block` covers.
 ///
-/// A block's justify certifies the block one view below it, and committing that block is what a
-/// 3-chain ending there does, three views further back. Every node that acts on a view has therefore
-/// committed `justify_height - LIVENESS_ANCHOR_LAG` and knows every liveness log entry up to it,
-/// while a node that has run further ahead still answers the same query from the log. Reading the
-/// latest state instead would let two nodes at different heights pick different leaders.
-const LIVENESS_ANCHOR_LAG: NodeHeight = NodeHeight(3);
+/// It is the height that the most recent 3-chain in `justify_block`'s justify chain commits - the
+/// first block of that chain, walking down from `justify_block`, whose [`ThreeChain`] commits, as
+/// [`BlockStore::update_nodes`](crate::traits::BlockStore::update_nodes) commits it. A node that has
+/// processed `justify_block` has processed every block of its justify chain, so it has committed this
+/// height and knows every liveness log entry up to it, and the height depends on the chain alone. A
+/// node that has committed further answers the same query from the log. Reading anything a node has
+/// committed beyond it would let two holders of the same block pick different leaders.
+///
+/// A proposal is stored in one write transaction and processed in a later one, so this holds for a
+/// stored block only once its processing has completed. A block left stored but unprocessed by a
+/// failure between the two answers from below its anchor.
+///
+/// On a chain without dummy blocks the anchor is `justify_block.height() - 3`. No 3-chain spans a
+/// dummy block, so for the three blocks above one the anchor stays at the height committed below it.
+///
+/// The walk takes one block read per step and ends at the first committing 3-chain, which is
+/// `justify_block` itself while the committee is committing.
+pub fn liveness_anchor<TTx: StateStoreReadTransaction>(
+    tx: &TTx,
+    justify_block: &Block,
+) -> Result<NodeHeight, StorageError> {
+    let mut chain = ThreeChain::evaluated_by(tx, justify_block)?;
+    while let Some(three_chain) = chain {
+        if let Some(commit) = three_chain.commit() {
+            return Ok(commit.height());
+        }
+        chain = three_chain.below(tx)?;
+    }
+    Ok(NodeHeight::zero())
+}
 
 /// The validators whose slot in the leader rotation is skipped for views anchored on one committed
 /// height.
@@ -41,16 +67,16 @@ impl LeaderSkipSet {
         Self { skipped: Vec::new() }
     }
 
-    /// Loads the set that decides the leaders of the views a block justified at `justify_height`
-    /// covers.
+    /// Loads the set that decides the leaders of the views a block justified by `justify_block`
+    /// covers, as of its [`liveness_anchor`].
     pub fn load_for_justify<TTx: StateStoreReadTransaction, TAddr: PartialEq>(
         tx: &TTx,
-        epoch: Epoch,
-        justify_height: NodeHeight,
+        justify_block: &Block,
         committee: &Committee<TAddr>,
         thresholds: &LivenessThresholds,
     ) -> Result<Self, StorageError> {
-        let anchor = justify_height.saturating_sub(LIVENESS_ANCHOR_LAG);
+        let epoch = justify_block.epoch();
+        let anchor = liveness_anchor(tx, justify_block)?;
         let mut skipped = Vec::new();
         for public_key in committee.public_keys() {
             let counters = ValidatorConsensusStats::liveness_counters_as_of(tx, epoch, public_key, anchor)?;
@@ -60,6 +86,20 @@ impl LeaderSkipSet {
         }
 
         Ok(Self { skipped })
+    }
+
+    /// Loads the set for the views a block carrying `justify` covers, or `None` if this node does not
+    /// hold the block `justify` certifies.
+    pub fn load_for_certificate<TTx: StateStoreReadTransaction, TAddr: PartialEq>(
+        tx: &TTx,
+        justify: &ProposalCertificate,
+        committee: &Committee<TAddr>,
+        thresholds: &LivenessThresholds,
+    ) -> Result<Option<Self>, StorageError> {
+        let Some(justify_block) = Block::get_justified_block(tx, justify, justify.epoch()).optional()? else {
+            return Ok(None);
+        };
+        Self::load_for_justify(tx, &justify_block, committee, thresholds).map(Some)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -257,5 +297,294 @@ mod tests {
         let set = skip_set(&[1]);
         let (addr, _) = set.effective_leader(&SmoothWeightedRoundRobin, &committee, NodeHeight(3));
         assert_eq!(*addr, 0);
+    }
+
+    mod anchor {
+        use tari_consensus_types::{LastExecuted, ProposalCertificate, ShardGroupAccumulatedData};
+        use tari_crypto::tari_utilities::epoch_time::EpochTime;
+        use tari_ootle_common_types::{Epoch, ExtraData, NumPreshards, ProtocolVersion, ShardGroup};
+        use tari_ootle_storage::{
+            StateStore,
+            StateStoreWriteTransaction,
+            consensus_models::{Block, BlockCommands, BlockHeader, BookkeepingModel, ValidatorStatsUpdate},
+        };
+        use tari_ootle_transaction::Network;
+        use tari_sidechain::{FixedHash, QuorumDecision};
+        use tari_state_store_rocksdb::{DatabaseOptions, RocksDbStateStore};
+        use tari_template_lib_types::crypto::SchnorrSignatureBytes;
+
+        use super::*;
+        use crate::traits::{BlockStore, CertificateStore};
+
+        const THRESHOLDS: LivenessThresholds = LivenessThresholds {
+            suspend_after_missed: 1,
+            probation_base_votes: 1,
+            probation_base_blocks: 100,
+            probation_max_backoff_exp: 4,
+        };
+
+        /// The validator whose liveness changes inside the dummy gap.
+        fn absent() -> RistrettoPublicKeyBytes {
+            pk(3)
+        }
+
+        fn make_block(parent: &Block, justify_block: &Block, height: u64, is_dummy: bool) -> Block {
+            let shard_group = ShardGroup::all_shards(NumPreshards::P256);
+            let commands = BlockCommands::empty();
+            let justify = if justify_block.id().is_zero() {
+                justify_block.justify().clone()
+            } else {
+                ProposalCertificate::new(
+                    justify_block.header().calculate_hash(),
+                    *justify_block.parent(),
+                    justify_block.height(),
+                    justify_block.epoch(),
+                    shard_group,
+                    ProposalCertificate::genesis_signatures(),
+                    QuorumDecision::Accept,
+                )
+            };
+            let mut header = BlockHeader::create_unsigned(
+                Network::LocalNet,
+                ProtocolVersion::V0,
+                *parent.id(),
+                justify.calculate_id(),
+                None,
+                NodeHeight(height),
+                Epoch::zero(),
+                shard_group,
+                RistrettoPublicKeyBytes::default(),
+                FixedHash::zero(),
+                &commands,
+                0,
+                EpochTime::now().as_u64(),
+                FixedHash::zero(),
+                ShardGroupAccumulatedData::default(),
+                ExtraData::new(),
+            )
+            .unwrap();
+            // A dummy block is one without a signature.
+            if !is_dummy {
+                header.set_signature(SchnorrSignatureBytes::zero());
+            }
+            Block::new(header, justify, commands, None)
+        }
+
+        /// `B1 <- B2 <- B3 <- B4 <- D5 <- B6 <- B7 <- B8 <- B9`, where D5 is the dummy block for a
+        /// missed view and B6 is justified by B4. No 3-chain spans D5, so B7 and B8 commit nothing
+        /// and only B9 commits B3 through B6.
+        struct GapChain {
+            zero: Block,
+            blocks: Vec<Block>,
+        }
+
+        impl GapChain {
+            fn new() -> Self {
+                Self::with_dummies(9, &[5])
+            }
+
+            /// Blocks at heights 1 to `tip` on the zero block, with a dummy block at each height in
+            /// `dummies`. Every block is justified by the highest block below it that is not a dummy, so
+            /// B1 carries the certificate naming the zero block.
+            fn with_dummies(tip: u64, dummies: &[u64]) -> Self {
+                let zero = Block::zero_block(Network::LocalNet, NumPreshards::P256);
+                let mut blocks: Vec<Block> = Vec::new();
+                let mut justify_index = None;
+                for height in 1..=tip {
+                    let parent = blocks.last().unwrap_or(&zero);
+                    let justify_block = justify_index.map_or(&zero, |index: usize| &blocks[index]);
+                    let is_dummy = dummies.contains(&height);
+                    let block = make_block(parent, justify_block, height, is_dummy);
+                    if !is_dummy {
+                        justify_index = Some(blocks.len());
+                    }
+                    blocks.push(block);
+                }
+                Self { zero, blocks }
+            }
+
+            fn at(&self, height: u64) -> &Block {
+                &self.blocks[height as usize - 1]
+            }
+
+            /// A node that has processed the chain up to and including `tip`, where committing a block
+            /// applies the change `script` names for its height to the absent validator.
+            fn node(&self, tip: u64, script: Script) -> (tempfile::TempDir, RocksDbStateStore<String>) {
+                let absent = absent();
+                let tmp = tempfile::tempdir().unwrap();
+                let store = RocksDbStateStore::open(tmp.path(), DatabaseOptions::default()).unwrap();
+                store
+                    .with_write_tx(|tx| {
+                        self.zero.justify().save(tx)?;
+                        self.zero.insert(tx)?;
+                        self.zero.as_locked().set(tx)?;
+                        self.zero.as_last_executed().set(tx)?;
+                        for block in self.blocks.iter().take_while(|b| b.height().as_u64() <= tip) {
+                            block.justify().save(tx)?;
+                            block.insert(tx)?;
+                            // A dummy block is stored with its child and never processed itself.
+                            if block.is_dummy() {
+                                continue;
+                            }
+                            block.update_nodes(
+                                tx,
+                                |_, _, _, _| Ok::<_, StorageError>(()),
+                                |tx, committed| {
+                                    let update = ValidatorStatsUpdate::new(&absent, THRESHOLDS);
+                                    let update = match script(committed.height().as_u64()) {
+                                        Some(Change::MissedProposal) => update.add_missed_proposal(),
+                                        Some(Change::VoteCommitted) => update.record_vote(),
+                                        None => return Ok(()),
+                                    };
+                                    tx.validator_epoch_stats_updates(Epoch::zero(), committed.height(), [update])
+                                },
+                            )?;
+                        }
+                        Ok::<_, StorageError>(())
+                    })
+                    .unwrap();
+                (tmp, store)
+            }
+        }
+
+        /// What committing the block at a height does to the absent validator's liveness counters.
+        #[derive(Clone, Copy)]
+        enum Change {
+            MissedProposal,
+            VoteCommitted,
+        }
+
+        type Script = fn(u64) -> Option<Change>;
+
+        /// The absent validator misses the view D5 fills, which suspends it.
+        fn suspended_in_the_gap(height: u64) -> Option<Change> {
+            (height == 5).then_some(Change::MissedProposal)
+        }
+
+        /// The commit of B1 suspends the absent validator, and its vote landing in B4's commit earns it
+        /// a probation slot.
+        fn probation_in_the_gap(height: u64) -> Option<Change> {
+            match height {
+                1 => Some(Change::MissedProposal),
+                4 => Some(Change::VoteCommitted),
+                _ => None,
+            }
+        }
+
+        fn last_executed(store: &RocksDbStateStore<String>) -> NodeHeight {
+            store
+                .with_read_tx(|tx| LastExecuted::get(tx, Epoch::zero()))
+                .unwrap()
+                .height
+        }
+
+        fn skip_set_for(store: &RocksDbStateStore<String>, justify_block: &Block) -> LeaderSkipSet {
+            store
+                .with_read_tx(|tx| LeaderSkipSet::load_for_justify(tx, justify_block, &committee(4), &THRESHOLDS))
+                .unwrap()
+        }
+
+        fn anchor_of(store: &RocksDbStateStore<String>, justify_block: &Block) -> NodeHeight {
+            store.with_read_tx(|tx| liveness_anchor(tx, justify_block)).unwrap()
+        }
+
+        #[test]
+        fn the_anchor_trails_a_contiguous_chain_by_three() {
+            let chain = GapChain::new();
+            let (_tmp, node) = chain.node(9, suspended_in_the_gap);
+            for justify_height in [1, 2, 3] {
+                assert_eq!(anchor_of(&node, chain.at(justify_height)), NodeHeight::zero());
+            }
+            assert_eq!(anchor_of(&node, chain.at(4)), NodeHeight(1));
+            assert_eq!(anchor_of(&node, chain.at(9)), NodeHeight(6));
+        }
+
+        #[test]
+        fn the_anchor_stays_below_a_dummy_gap_until_a_3_chain_spans_it() {
+            let chain = GapChain::new();
+            let (_tmp, node) = chain.node(8, suspended_in_the_gap);
+            for justify_height in [6, 7, 8] {
+                let anchor = anchor_of(&node, chain.at(justify_height));
+                assert_eq!(anchor, NodeHeight(2), "justify height {justify_height}");
+                assert!(anchor <= last_executed(&node));
+            }
+        }
+
+        /// The anchor of every block is exactly what a node has committed once that block is the last
+        /// it processed: the walk finds the same 3-chain that committing does, from the epoch's first
+        /// blocks through single and consecutive dummy blocks.
+        #[test]
+        fn the_anchor_is_what_processing_the_block_committed() {
+            let chain = GapChain::with_dummies(24, &[5, 9, 10, 13, 15, 17]);
+            let tmp = tempfile::tempdir().unwrap();
+            let store: RocksDbStateStore<String> =
+                RocksDbStateStore::open(tmp.path(), DatabaseOptions::default()).unwrap();
+            store
+                .with_write_tx(|tx| {
+                    chain.zero.justify().save(tx)?;
+                    chain.zero.insert(tx)?;
+                    chain.zero.as_locked().set(tx)?;
+                    chain.zero.as_last_executed().set(tx)
+                })
+                .unwrap();
+            assert_eq!(anchor_of(&store, &chain.zero), NodeHeight::zero());
+
+            for block in &chain.blocks {
+                store
+                    .with_write_tx(|tx| {
+                        block.justify().save(tx)?;
+                        block.insert(tx)?;
+                        if block.is_dummy() {
+                            return Ok(());
+                        }
+                        block
+                            .update_nodes(tx, |_, _, _, _| Ok::<_, StorageError>(()), |_, _| Ok(()))
+                            .map(|_| ())
+                    })
+                    .unwrap();
+                if block.is_dummy() {
+                    continue;
+                }
+                assert_eq!(
+                    anchor_of(&store, block),
+                    last_executed(&store),
+                    "anchor of the block at {}",
+                    block.height()
+                );
+            }
+        }
+
+        /// Two nodes that hold the same justify block pick the same skip set from it, however far
+        /// past it either has committed.
+        fn assert_holders_agree(script: Script) {
+            let chain = GapChain::new();
+            let (_tmp_behind, behind) = chain.node(8, script);
+            let (_tmp_ahead, ahead) = chain.node(9, script);
+            assert_eq!(last_executed(&behind), NodeHeight(2));
+            assert_eq!(last_executed(&ahead), NodeHeight(6));
+
+            for justify_height in [6, 7, 8] {
+                let justify_block = chain.at(justify_height);
+                let behind_set = skip_set_for(&behind, justify_block);
+                let ahead_set = skip_set_for(&ahead, justify_block);
+                assert_eq!(
+                    behind_set.is_skipped(&absent()),
+                    ahead_set.is_skipped(&absent()),
+                    "justify height {justify_height}: a node at {} has {behind_set}, a node at {} has {ahead_set}",
+                    last_executed(&behind),
+                    last_executed(&ahead),
+                );
+            }
+        }
+
+        #[test]
+        fn holders_of_a_justify_block_agree_on_a_suspension_in_a_dummy_gap() {
+            assert_holders_agree(suspended_in_the_gap);
+        }
+
+        #[test]
+        fn holders_of_a_justify_block_agree_on_a_probation_in_a_dummy_gap() {
+            assert_holders_agree(probation_in_the_gap);
+        }
     }
 }

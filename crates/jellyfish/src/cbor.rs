@@ -26,18 +26,14 @@
 //!
 //! An [`InternalNode`]'s leaf count is recomputed from its children rather than stored.
 //!
-//! # Trusted decoding
+//! # Validation
 //!
-//! The tree node types ([`NodeKey`], [`NodeType`], [`Child`], [`InternalNode`], [`LeafNode`],
-//! [`Node`], [`StaleTreeNode`] and [`TreeNode`]) are read from the node's own store on the tree's hot path, so they
-//! decode without validation: array lengths and internal node invariants are not checked, except that internal node
-//! children must be in strictly ascending nibble order, which [`Children`] relies on. Decoding
-//! corrupt bytes returns an error or a malformed value, never a panic. Never decode these types from untrusted input.
-//!
-//! The proof types ([`SparseMerkleLeafNode`], [`NodeInProof`] and [`SparseMerkleProofExt`]) come from provers, so
-//! they require exact definite-length arrays and reject a sibling array over [`MAX_PROOF_SIBLINGS`] from its header.
-//! [`TreeHash`] always requires 32 bytes, a standalone [`Nibble`] is range-checked, and a [`NibblePath`] is fully
-//! checked because it must fit its inline storage.
+//! Every type enforces definite-length array/map headers and its structural invariants on decode:
+//! [`TreeHash`] requires 32 bytes, [`Nibble`] is range-checked to `0..=15`, [`NibblePath`] is checked against
+//! [`MAX_NIBBLE_PATH_LEN`](crate::MAX_NIBBLE_PATH_LEN) and zero-padding invariants, [`Child`] rejects
+//! [`NodeType::Null`], [`InternalNode`] enforces strictly ascending nibbles and [`InternalNode::try_new`] invariants,
+//! and [`SparseMerkleProofExt`] rejects sibling arrays over [`MAX_PROOF_SIBLINGS`] from the array header before
+//! allocating or reading siblings.
 
 use minicbor::{
     CborLen,
@@ -96,12 +92,6 @@ fn variant(d: &mut Decoder<'_>, what: &'static str) -> Result<(u64, u32), decode
         return Err(decode::Error::message(format!("{what}: missing variant index")).at(d.position()));
     }
     Ok((len, d.u32()?))
-}
-
-/// Reads a flat enum's array header, without checking its length, and returns the variant index.
-fn variant_unchecked(d: &mut Decoder<'_>) -> Result<u32, decode::Error> {
-    d.array()?;
-    d.u32()
 }
 
 fn check_variant_len(actual: u64, expected: u64, what: &'static str, pos: usize) -> Result<(), decode::Error> {
@@ -233,7 +223,7 @@ impl<C> Encode<C> for NodeKey {
 
 impl<'b, C> Decode<'b, C> for NodeKey {
     fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
-        d.array()?;
+        expect_array(d, 2, "NodeKey")?;
         let version = d.u64()?;
         let nibble_path = NibblePath::decode(d, ctx)?;
         Ok(NodeKey::new(version, nibble_path))
@@ -274,12 +264,22 @@ impl<C> Encode<C> for NodeType {
 impl<'b, C> Decode<'b, C> for NodeType {
     fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
         let pos = d.position();
-        match variant_unchecked(d)? {
-            0 => Ok(NodeType::Leaf),
-            1 => Ok(NodeType::Null),
-            2 => Ok(NodeType::Internal {
-                leaf_count: usize::decode(d, ctx)?,
-            }),
+        let (len, index) = variant(d, "NodeType")?;
+        match index {
+            0 => {
+                check_variant_len(len, 1, "NodeType::Leaf", pos)?;
+                Ok(NodeType::Leaf)
+            },
+            1 => {
+                check_variant_len(len, 1, "NodeType::Null", pos)?;
+                Ok(NodeType::Null)
+            },
+            2 => {
+                check_variant_len(len, 2, "NodeType::Internal", pos)?;
+                Ok(NodeType::Internal {
+                    leaf_count: usize::decode(d, ctx)?,
+                })
+            },
             i => Err(unknown_variant(i, pos)),
         }
     }
@@ -306,12 +306,12 @@ impl<C> Encode<C> for Child {
 
 impl<'b, C> Decode<'b, C> for Child {
     fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
-        d.array()?;
-        Ok(Child {
-            hash: TreeHash::decode(d, ctx)?,
-            version: d.u64()?,
-            node_type: NodeType::decode(d, ctx)?,
-        })
+        expect_array(d, 3, "Child")?;
+        let hash = TreeHash::decode(d, ctx)?;
+        let version = d.u64()?;
+        let node_type_pos = d.position();
+        let node_type = NodeType::decode(d, ctx)?;
+        Child::try_new(hash, version, node_type).map_err(|e| decode::Error::message(e).at(node_type_pos))
     }
 }
 
@@ -354,13 +354,13 @@ impl<'b, C> Decode<'b, C> for InternalNode {
         for _ in 0..len {
             let nibble_pos = d.position();
             let nibble = Nibble::decode(d, ctx)?;
-            // The one structural check: `Children` relies on its nibbles ascending
+            // `Children` relies on its nibbles ascending
             children.push(nibble, Child::decode(d, ctx)?).map_err(|_| {
                 decode::Error::message("InternalNode children must be in strictly ascending nibble order")
                     .at(nibble_pos)
             })?;
         }
-        Ok(InternalNode::from_children_unchecked(children))
+        InternalNode::try_new(children).map_err(|e| decode::Error::message(e).at(pos))
     }
 }
 
@@ -388,7 +388,7 @@ impl<C, P: Encode<C>> Encode<C> for LeafNode<P> {
 
 impl<'b, C, P: Decode<'b, C>> Decode<'b, C> for LeafNode<P> {
     fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
-        d.array()?;
+        expect_array(d, 4, "LeafNode")?;
         let leaf_key = LeafKey::decode(d, ctx)?;
         let value_hash = TreeHash::decode(d, ctx)?;
         let payload = P::decode(d, ctx)?;
@@ -431,10 +431,20 @@ impl<C, P: Encode<C>> Encode<C> for Node<P> {
 impl<'b, C, P: Decode<'b, C>> Decode<'b, C> for Node<P> {
     fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
         let pos = d.position();
-        match variant_unchecked(d)? {
-            0 => Ok(Node::Internal(InternalNode::decode(d, ctx)?)),
-            1 => Ok(Node::Leaf(LeafNode::decode(d, ctx)?)),
-            2 => Ok(Node::Null),
+        let (len, index) = variant(d, "Node")?;
+        match index {
+            0 => {
+                check_variant_len(len, 2, "Node::Internal", pos)?;
+                Ok(Node::Internal(InternalNode::decode(d, ctx)?))
+            },
+            1 => {
+                check_variant_len(len, 2, "Node::Leaf", pos)?;
+                Ok(Node::Leaf(LeafNode::decode(d, ctx)?))
+            },
+            2 => {
+                check_variant_len(len, 1, "Node::Null", pos)?;
+                Ok(Node::Null)
+            },
             i => Err(unknown_variant(i, pos)),
         }
     }
@@ -465,7 +475,9 @@ impl<C> Encode<C> for StaleTreeNode {
 impl<'b, C> Decode<'b, C> for StaleTreeNode {
     fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
         let pos = d.position();
-        match variant_unchecked(d)? {
+        let (len, index) = variant(d, "StaleTreeNode")?;
+        check_variant_len(len, 2, "StaleTreeNode", pos)?;
+        match index {
             0 => Ok(StaleTreeNode::Node(NodeKey::decode(d, ctx)?)),
             1 => Ok(StaleTreeNode::Subtree(NodeKey::decode(d, ctx)?)),
             i => Err(unknown_variant(i, pos)),
@@ -493,8 +505,12 @@ impl<C, P: Encode<C>> Encode<C> for TreeNode<P> {
 impl<'b, C, P: Decode<'b, C>> Decode<'b, C> for TreeNode<P> {
     fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
         let pos = d.position();
-        match variant_unchecked(d)? {
-            0 => Ok(TreeNode::V1(Node::decode(d, ctx)?)),
+        let (len, index) = variant(d, "TreeNode")?;
+        match index {
+            0 => {
+                check_variant_len(len, 2, "TreeNode::V1", pos)?;
+                Ok(TreeNode::V1(Node::decode(d, ctx)?))
+            },
             i => Err(unknown_variant(i, pos)),
         }
     }
@@ -827,5 +843,88 @@ mod tests {
         Encoder::new(&mut buf).array(1).unwrap().u32(3).unwrap();
         decode_err::<Node<u32>>(&buf);
         decode_err::<NodeType>(&buf);
+    }
+
+    #[test]
+    fn rejects_malformed_tree_node_array_lengths() {
+        // NodeKey with 3 elements instead of 2
+        let mut buf = Vec::new();
+        let mut e = Encoder::new(&mut buf);
+        e.array(3).unwrap().u64(1).unwrap();
+        NibblePath::empty().encode(&mut e, &mut ()).unwrap();
+        e.u8(0).unwrap();
+        assert!(decode_err::<NodeKey>(&buf).contains("expected an array of 2"));
+
+        // NodeType::Leaf with 2 elements instead of 1
+        let mut buf = Vec::new();
+        Encoder::new(&mut buf).array(2).unwrap().u32(0).unwrap().u8(9).unwrap();
+        assert!(decode_err::<NodeType>(&buf).contains("expected a variant array of 1"));
+
+        // Child with 4 elements instead of 3
+        let mut buf = Vec::new();
+        let mut e = Encoder::new(&mut buf);
+        e.array(4).unwrap();
+        hash(1).encode(&mut e, &mut ()).unwrap();
+        e.u64(1).unwrap();
+        NodeType::Leaf.encode(&mut e, &mut ()).unwrap();
+        e.u8(0).unwrap();
+        assert!(decode_err::<Child>(&buf).contains("expected an array of 3"));
+
+        // LeafNode with indefinite-length array
+        let mut buf = Vec::new();
+        Encoder::new(&mut buf).begin_array().unwrap();
+        assert!(decode_err::<LeafNode<u32>>(&buf).contains("definite-length"));
+
+        // Node::Null with 2 elements instead of 1
+        let mut buf = Vec::new();
+        Encoder::new(&mut buf).array(2).unwrap().u32(2).unwrap().u8(0).unwrap();
+        assert!(decode_err::<Node<u32>>(&buf).contains("expected a variant array of 1"));
+
+        // StaleTreeNode with 3 elements instead of 2
+        let mut buf = Vec::new();
+        let mut e = Encoder::new(&mut buf);
+        e.array(3).unwrap().u32(0).unwrap();
+        NodeKey::new_empty_path(1).encode(&mut e, &mut ()).unwrap();
+        e.u8(0).unwrap();
+        assert!(decode_err::<StaleTreeNode>(&buf).contains("expected a variant array of 2"));
+
+        // TreeNode with 3 elements instead of 2
+        let mut buf = Vec::new();
+        let mut e = Encoder::new(&mut buf);
+        e.array(3).unwrap().u32(0).unwrap();
+        Node::<u32>::Null.encode(&mut e, &mut ()).unwrap();
+        e.u8(0).unwrap();
+        assert!(decode_err::<TreeNode<u32>>(&buf).contains("expected a variant array of 2"));
+    }
+
+    #[test]
+    fn rejects_invalid_internal_node_and_null_child_in_cbor() {
+        // Child with NodeType::Null
+        let mut buf = Vec::new();
+        let mut e = Encoder::new(&mut buf);
+        e.array(3).unwrap();
+        hash(1).encode(&mut e, &mut ()).unwrap();
+        e.u64(1).unwrap();
+        NodeType::Null.encode(&mut e, &mut ()).unwrap();
+        assert!(decode_err::<Child>(&buf).contains("Null"));
+
+        // InternalNode with a single leaf child (must be collapsed into the leaf)
+        let leaf_child = Child::try_new(hash(1), 1, NodeType::Leaf).unwrap();
+        let mut buf = Vec::new();
+        let mut e = Encoder::new(&mut buf);
+        e.map(1).unwrap().u8(0).unwrap();
+        leaf_child.encode(&mut e, &mut ()).unwrap();
+        assert!(decode_err::<InternalNode>(&buf).contains("single leaf child"));
+
+        // InternalNode whose children's leaf counts overflow usize
+        let max_child = Child::try_new(hash(1), 1, NodeType::Internal { leaf_count: usize::MAX }).unwrap();
+        let mut buf = Vec::new();
+        let mut e = Encoder::new(&mut buf);
+        e.map(2).unwrap();
+        e.u8(0).unwrap();
+        max_child.encode(&mut e, &mut ()).unwrap();
+        e.u8(1).unwrap();
+        leaf_child.encode(&mut e, &mut ()).unwrap();
+        assert!(decode_err::<InternalNode>(&buf).contains("overflow"));
     }
 }

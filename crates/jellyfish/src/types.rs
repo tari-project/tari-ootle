@@ -377,11 +377,31 @@ impl SparseMerkleProofExt {
                 if element_key.common_prefix_bits_len(leaf.key()) < self.siblings.len() {
                     return Err(JmtProofVerifyError::InvalidNonInclusionProof);
                 }
+                if matches!(
+                    self.siblings.first(),
+                    Some(NodeInProof::Other(h)) if *h == SPARSE_MERKLE_PLACEHOLDER_HASH
+                ) {
+                    return Err(JmtProofVerifyError::InvalidNonInclusionProof);
+                }
+                self.verify_non_inclusion_siblings(element_key)?;
             },
             (None, None) => {
                 // This is a non-inclusion proof. The proof intends to show that if a leaf node
                 // representing `element_key` is inserted, it will show up at a currently empty
-                // position. `sibling` should prove the route from this empty position to the root.
+                // position. `siblings` should prove the route from this empty position to the root.
+                match self.siblings.first() {
+                    Some(NodeInProof::Leaf(sibling_leaf)) if sibling_leaf.key() == element_key => {
+                        return Err(JmtProofVerifyError::ExpectedNonInclusionProof);
+                    },
+                    Some(NodeInProof::Leaf(_)) => {
+                        return Err(JmtProofVerifyError::InvalidNonInclusionProof);
+                    },
+                    Some(NodeInProof::Other(h)) if *h == SPARSE_MERKLE_PLACEHOLDER_HASH => {
+                        return Err(JmtProofVerifyError::InvalidNonInclusionProof);
+                    },
+                    Some(NodeInProof::Other(_)) | None => {},
+                }
+                self.verify_non_inclusion_siblings(element_key)?;
             },
         }
 
@@ -393,6 +413,22 @@ impl SparseMerkleProofExt {
             });
         }
 
+        Ok(())
+    }
+
+    fn verify_non_inclusion_siblings(&self, element_key: &LeafKey) -> Result<(), JmtProofVerifyError> {
+        let num_siblings = self.siblings.len();
+        for (i, sibling) in self.siblings.iter().enumerate() {
+            if let NodeInProof::Leaf(sibling_leaf) = sibling {
+                if sibling_leaf.key() == element_key {
+                    return Err(JmtProofVerifyError::ExpectedNonInclusionProof);
+                }
+                let bit_depth = num_siblings - 1 - i;
+                if element_key.common_prefix_bits_len(sibling_leaf.key()) != bit_depth {
+                    return Err(JmtProofVerifyError::InvalidNonInclusionProof);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -991,6 +1027,10 @@ impl Iterator for NibbleBitIterator<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         self.pos.next().and_then(|i| self.nibble_path.get_bit(i))
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.pos.size_hint()
+    }
 }
 
 /// Support iterating bits in reversed order.
@@ -999,6 +1039,8 @@ impl DoubleEndedIterator for NibbleBitIterator<'_> {
         self.pos.next_back().and_then(|i| self.nibble_path.get_bit(i))
     }
 }
+
+impl ExactSizeIterator for NibbleBitIterator<'_> {}
 
 /// NibbleIterator iterates a nibble path by nibble.
 #[derive(Debug)]
@@ -1025,7 +1067,13 @@ impl Iterator for NibbleIterator<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         self.pos.next().and_then(|i| self.nibble_path.get_nibble(i))
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.pos.size_hint()
+    }
 }
+
+impl ExactSizeIterator for NibbleIterator<'_> {}
 
 impl Peekable for NibbleIterator<'_> {
     /// Returns the `next()` value without advancing the iterator.
@@ -1232,6 +1280,7 @@ pub enum NodeType {
 
 /// Each child of [`InternalNode`] encapsulates a nibble forking at this node.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ChildRaw")]
 pub struct Child {
     /// The hash value of this child node.
     pub hash: TreeHash,
@@ -1242,6 +1291,21 @@ pub struct Child {
     /// Indicates if the child is a leaf, or if it's an internal node, the total number of leaves
     /// under it (though it can be unknown during migration).
     pub node_type: NodeType,
+}
+
+#[derive(Deserialize)]
+struct ChildRaw {
+    hash: TreeHash,
+    version: Version,
+    node_type: NodeType,
+}
+
+impl TryFrom<ChildRaw> for Child {
+    type Error = InternalNodeError;
+
+    fn try_from(raw: ChildRaw) -> Result<Self, Self::Error> {
+        Self::try_new(raw.hash, raw.version, raw.node_type)
+    }
 }
 
 impl Child {
@@ -1518,12 +1582,31 @@ impl InternalNode {
         Ok(Self { children, leaf_count })
     }
 
-    /// Builds a node from trusted storage without the checks in [`Self::try_new`].
-    #[cfg(feature = "minicbor")]
-    pub(crate) fn from_children_unchecked(children: Children) -> Self {
-        let leaf_count = children
-            .values()
-            .fold(0usize, |acc, child| acc.saturating_add(child.leaf_count()));
+    pub(crate) fn validate(&self) -> Result<(), JmtStorageError> {
+        let mut leaf_count = 0usize;
+        for child in self.children.values() {
+            if matches!(child.node_type, NodeType::Null) {
+                return Err(JmtStorageError::InconsistentState);
+            }
+            leaf_count = leaf_count
+                .checked_add(child.leaf_count())
+                .ok_or(JmtStorageError::InconsistentState)?;
+        }
+        match self.children.values().next() {
+            None => return Err(JmtStorageError::InconsistentState),
+            Some(child) if self.children.len() == 1 && child.is_leaf() => {
+                return Err(JmtStorageError::InconsistentState);
+            },
+            Some(_) => {},
+        }
+        if leaf_count != self.leaf_count {
+            return Err(JmtStorageError::InconsistentState);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_unchecked_for_test(children: Children, leaf_count: usize) -> Self {
         Self { children, leaf_count }
     }
 
@@ -1702,6 +1785,7 @@ impl InternalNode {
         reader: Option<&R>,
         scheme: JmtHashScheme,
     ) -> Result<(Option<NodeKey>, Vec<NodeInProof>), JmtStorageError> {
+        self.validate()?;
         let mut siblings = vec![];
         let (existence_bitmap, leaf_bitmap) = self.generate_bitmaps();
 
@@ -2283,5 +2367,121 @@ mod tests {
         let path = NibblePath::new_even(&[0xa5]).unwrap();
         let bits = path.bits().collect::<Vec<_>>();
         assert_eq!(bits, [true, false, true, false, false, true, false, true]);
+    }
+
+    #[test]
+    fn nibble_iterators_report_exact_remaining_lengths() {
+        let path = NibblePath::new_odd(&[0xab, 0xc0]).unwrap();
+        let mut nibbles = path.nibbles();
+        assert_eq!(nibbles.size_hint(), (3, Some(3)));
+        assert_eq!(nibbles.next(), Some(nibble(0xa)));
+        assert_eq!(nibbles.size_hint(), (2, Some(2)));
+        assert_eq!(nibbles.visited_nibbles().size_hint(), (1, Some(1)));
+        assert_eq!(nibbles.remaining_nibbles().size_hint(), (2, Some(2)));
+
+        let mut bits = nibbles.bits();
+        assert_eq!(bits.size_hint(), (8, Some(8)));
+        assert_eq!(bits.next(), Some(true));
+        assert_eq!(bits.next_back(), Some(false));
+        assert_eq!(bits.size_hint(), (6, Some(6)));
+    }
+
+    #[test]
+    fn it_rejects_null_child_when_deserializing_child() {
+        let valid = leaf_child();
+        let mut json = serde_json::to_value(&valid).unwrap();
+        assert_eq!(serde_json::from_value::<Child>(json.clone()).unwrap(), valid);
+
+        *json.pointer_mut("/node_type").unwrap() = "Null".into();
+        serde_json::from_value::<Child>(json).unwrap_err();
+    }
+
+    #[test]
+    fn it_rejects_non_inclusion_proofs_with_contradictory_or_misplaced_leaf_siblings() {
+        // Build two keys sharing bit 0 (`0`), differing at bit 1 (`00..` vs `01..`).
+        let mut k1_bytes = [0u8; 32];
+        k1_bytes[31] = 1;
+        let mut k2_bytes = [0u8; 32];
+        k2_bytes[0] = 0b0100_0000;
+        k2_bytes[31] = 2;
+        let k1 = LeafKey::new(TreeHash::new(k1_bytes));
+        let k2 = LeafKey::new(TreeHash::new(k2_bytes));
+        assert_eq!(k1.common_prefix_bits_len(&k2), 1);
+
+        let v1 = jmt_node_hash(&10u64);
+        let v2 = jmt_node_hash(&20u64);
+        let leaf1 = SparseMerkleLeafNode::new(k1, v1);
+        let leaf2 = SparseMerkleLeafNode::new(k2, v2);
+
+        // Adversarial root placing `leaf1` (bit 0 = 0) and `leaf2` (bit 0 = 0) at depth 0:
+        // `leaf2` is inside `siblings` while `k2` itself is claimed absent.
+        let root_with_k2_in_sibling =
+            SparseMerkleInternalNode::new(leaf1.hash(JmtHashScheme::V1), leaf2.hash(JmtHashScheme::V1))
+                .hash(JmtHashScheme::V1);
+        let contradictory = SparseMerkleProofExt::new(Some(leaf1.clone()), vec![NodeInProof::Leaf(leaf2.clone())]);
+        assert!(matches!(
+            contradictory.verify_exclusion(JmtHashScheme::V1, &root_with_k2_in_sibling, &k2),
+            Err(JmtProofVerifyError::ExpectedNonInclusionProof)
+        ));
+        assert!(matches!(
+            contradictory.verify_exclusion_or_empty_tree(JmtHashScheme::V1, &root_with_k2_in_sibling, &k2),
+            Err(JmtProofVerifyError::ExpectedNonInclusionProof)
+        ));
+
+        // Third key also starting with bit 0 = 0 (`011..`): `leaf2` at depth 0 (`bit_depth == 0`) shares bit 0 with
+        // `k3` (`common_prefix_bits_len >= 1 != 0`), so `leaf2` cannot sit in the `1..` sibling half at depth 0.
+        let mut k3_bytes = [0u8; 32];
+        k3_bytes[0] = 0b0110_0000;
+        let k3 = LeafKey::new(TreeHash::new(k3_bytes));
+        assert_eq!(k3.common_prefix_bits_len(&k1), 1);
+        assert_eq!(k3.common_prefix_bits_len(&k2), 2);
+        assert!(matches!(
+            contradictory.verify_exclusion(JmtHashScheme::V1, &root_with_k2_in_sibling, &k3),
+            Err(JmtProofVerifyError::InvalidNonInclusionProof)
+        ));
+    }
+
+    #[test]
+    fn it_rejects_uncollapsed_bottom_siblings_in_non_inclusion_proofs() {
+        let k_query = LeafKey::new(TreeHash::new([0x00; 32]));
+        let mut k_same_half_bytes = [0u8; 32];
+        k_same_half_bytes[0] = 0b0100_0000;
+        let k_same_half = LeafKey::new(TreeHash::new(k_same_half_bytes));
+        let k_other_half = LeafKey::new(TreeHash::new([0x80; 32]));
+        let leaf_same = SparseMerkleLeafNode::new(k_same_half, jmt_node_hash(&1u64));
+        let leaf_other = SparseMerkleLeafNode::new(k_other_half, jmt_node_hash(&2u64));
+
+        // 1. `(None, [Other(placeholder)])` -> uncollapsed empty binary subtree `Internal(0, 0)`
+        let empty_pair_root =
+            SparseMerkleInternalNode::new(SPARSE_MERKLE_PLACEHOLDER_HASH, SPARSE_MERKLE_PLACEHOLDER_HASH)
+                .hash(JmtHashScheme::V1);
+        let uncollapsed_empty =
+            SparseMerkleProofExt::new(None, vec![NodeInProof::Other(SPARSE_MERKLE_PLACEHOLDER_HASH)]);
+        assert!(matches!(
+            uncollapsed_empty.verify_exclusion(JmtHashScheme::V1, &empty_pair_root, &k_query),
+            Err(JmtProofVerifyError::InvalidNonInclusionProof)
+        ));
+
+        // 2. `(None, [Leaf(leaf_other)])` -> uncollapsed single-leaf subtree `Internal(0, leaf_other)`
+        let single_leaf_empty_root =
+            SparseMerkleInternalNode::new(SPARSE_MERKLE_PLACEHOLDER_HASH, leaf_other.hash(JmtHashScheme::V1))
+                .hash(JmtHashScheme::V1);
+        let uncollapsed_leaf_in_empty = SparseMerkleProofExt::new(None, vec![NodeInProof::Leaf(leaf_other)]);
+        assert!(matches!(
+            uncollapsed_leaf_in_empty.verify_exclusion(JmtHashScheme::V1, &single_leaf_empty_root, &k_query),
+            Err(JmtProofVerifyError::InvalidNonInclusionProof)
+        ));
+
+        // 3. `(Some(leaf_same), [Other(placeholder)])` -> uncollapsed single-leaf subtree `Internal(leaf_same, 0)`
+        let leaf_with_zero_root =
+            SparseMerkleInternalNode::new(leaf_same.hash(JmtHashScheme::V1), SPARSE_MERKLE_PLACEHOLDER_HASH)
+                .hash(JmtHashScheme::V1);
+        let uncollapsed_leaf_with_zero = SparseMerkleProofExt::new(Some(leaf_same), vec![NodeInProof::Other(
+            SPARSE_MERKLE_PLACEHOLDER_HASH,
+        )]);
+        assert!(matches!(
+            uncollapsed_leaf_with_zero.verify_exclusion(JmtHashScheme::V1, &leaf_with_zero_root, &k_query),
+            Err(JmtProofVerifyError::InvalidNonInclusionProof)
+        ));
     }
 }

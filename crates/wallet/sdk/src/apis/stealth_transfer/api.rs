@@ -58,6 +58,7 @@ use crate::{
         AccountWithAddress,
         KeyBranch,
         KeyId,
+        OutgoingOutputMemo,
         StealthUtxoSpendKeyId,
         WalletLockDropGuard,
         WalletLockId,
@@ -161,6 +162,7 @@ impl<'a, TSpec: WalletSdkSpec> StealthTransferApi<'a, TSpec> {
         let mut signing_keys = Vec::new();
         let mut utxo_signers = Vec::new();
         let mut wallet_outputs = Vec::new();
+        let mut outgoing_memos = Vec::new();
         for (spec, checked) in specs.iter().zip(checked) {
             let sender_key_id = checked.sender_key_id;
             let (statement, signing_key_id, inputs, change_amount) =
@@ -168,6 +170,13 @@ impl<'a, TSpec: WalletSdkSpec> StealthTransferApi<'a, TSpec> {
 
             let blinded_outputs = spec.outputs.iter().filter(|o| o.blinded_amount > 0);
             for (requested, created) in blinded_outputs.zip(&statement.outputs_statement.outputs) {
+                if let Some(memo) = &requested.memo {
+                    outgoing_memos.push(OutgoingOutputMemo {
+                        resource_address: spec.resource_address,
+                        commitment: created.output.commitment,
+                        memo: memo.clone(),
+                    });
+                }
                 if !matches!(requested.pay_to, PayTo::StealthPublicKey) {
                     continue;
                 }
@@ -213,6 +222,7 @@ impl<'a, TSpec: WalletSdkSpec> StealthTransferApi<'a, TSpec> {
             self.outputs_api
                 .add_unconfirmed_output(lock_id, &account, resource_address, &output, amount, memo)?;
         }
+        self.outputs_api.add_outgoing_output_memos(lock_id, &outgoing_memos)?;
 
         Ok(TransferStatements {
             statements,
@@ -1102,6 +1112,21 @@ impl<'a, TSpec: WalletSdkSpec> StealthTransferApi<'a, TSpec> {
                     RevealedOutput::new(output_revealed_amount, signer.public_key().to_byte_type())
                 }),
             })?;
+
+            let outgoing_memos: Vec<OutgoingOutputMemo> = params
+                .outputs
+                .iter()
+                .filter(|o| o.blinded_amount > 0)
+                .zip(&transfer_statement.outputs_statement.outputs)
+                .filter_map(|(requested, created)| {
+                    requested.memo.as_ref().map(|memo| OutgoingOutputMemo {
+                        resource_address: params.resource_address,
+                        commitment: created.output.commitment,
+                        memo: memo.clone(),
+                    })
+                })
+                .collect();
+            self.outputs_api.add_outgoing_output_memos(lock.id(), &outgoing_memos)?;
 
             // Add the unconfirmed change output to the wallet store
             // NOTE: we can get the nth element because outputs are guaranteed to be in the order we pass them to

@@ -8,9 +8,21 @@ use serde::{Deserialize, Serialize};
 use tari_consensus_types::ProposalCertificate;
 use tari_engine_types::{commit_result::FinalizeResult, substate::SubstateDiff};
 use tari_ootle_transaction::{PrunedTransaction, TransactionId};
+use tari_ootle_wallet_crypto::memo::Memo;
+use tari_template_lib::types::{ResourceAddress, crypto::PedersenCommitmentBytes};
 use time::PrimitiveDateTime;
 
 use crate::models::NewAccountData;
+
+/// A memo recorded for an outgoing stealth output created by this wallet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "wallet-types/"))]
+pub struct OutgoingOutputMemo {
+    pub resource_address: ResourceAddress,
+    #[cfg_attr(feature = "ts", ts(type = "string"))]
+    pub commitment: PedersenCommitmentBytes,
+    pub memo: Memo,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -37,6 +49,9 @@ pub struct WalletTransaction {
     pub submitted_at: Option<PrimitiveDateTime>,
     #[cfg_attr(feature = "ts", ts(type = "string"))]
     pub last_update_time: PrimitiveDateTime,
+    /// Memos attached to outgoing stealth outputs created by this wallet in this transaction.
+    #[serde(default)]
+    pub outgoing_memos: Vec<OutgoingOutputMemo>,
 }
 
 impl WalletTransaction {

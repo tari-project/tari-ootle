@@ -40,6 +40,7 @@ use crate::{
         NewAccountData,
         NewSigningRequest,
         NonFungibleToken,
+        OutgoingOutputMemo,
         OutputStatus,
         ProvenUp,
         SigningRequestId,
@@ -361,6 +362,15 @@ pub trait WalletStoreWriter: CommittableStore {
     /// diff are finalised (marked as unspent/funds removed/added as necessary). Any objects not included in the diff
     /// are reverted and released from the lock. This is used when a transaction is committed.
     fn locks_unlock_finalized(&mut self, lock_id: WalletLockId, diff: &SubstateDiff) -> Result<(), WalletStorageError>;
+
+    /// Records memos for outgoing stealth outputs created under `lock_id`. When `lock_id` is linked to a
+    /// transaction, these memos are attached to that transaction and survive lock finalization. Releasing an
+    /// unlinked lock removes them.
+    fn outgoing_output_memos_insert(
+        &mut self,
+        lock_id: WalletLockId,
+        memos: &[OutgoingOutputMemo],
+    ) -> Result<(), WalletStorageError>;
 
     // Non fungible tokens
     fn non_fungible_token_upsert(&mut self, non_fungible_token: &NonFungibleToken) -> Result<(), WalletStorageError>;

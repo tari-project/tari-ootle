@@ -55,6 +55,9 @@ pub enum AccountsSubcommand {
 pub struct CreateArgs {
     #[clap(long, alias = "name")]
     pub account_name: Option<String>,
+    /// Make this the default account. When omitted, the wallet daemon makes the account the default only if there is
+    /// no default account yet.
+    #[clap(long, short = 'd', alias = "default")]
     pub is_default: bool,
     #[clap(long, short, alias = "key")]
     pub key_id: Option<u64>,
@@ -104,14 +107,16 @@ impl AccountsSubcommand {
     }
 }
 
+fn to_create_request(args: CreateArgs) -> AccountsCreateRequest {
+    AccountsCreateRequest {
+        account_name: args.account_name,
+        is_default: args.is_default.then_some(true),
+        key_index: args.key_id,
+    }
+}
+
 async fn handle_create(args: CreateArgs, client: &mut WalletDaemonClient) -> Result<(), anyhow::Error> {
-    let resp = client
-        .create_account(AccountsCreateRequest {
-            account_name: args.account_name,
-            is_default: Some(args.is_default),
-            key_index: args.key_id,
-        })
-        .await?;
+    let resp = client.create_account(to_create_request(args)).await?;
 
     println!();
     println!("✅ Account created (Locally, not on-chain)");
@@ -235,4 +240,39 @@ async fn handle_get(args: GetArgs, client: &mut WalletDaemonClient) -> Result<()
     println!();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::{cli::Cli, command::Command};
+
+    fn parse_create_args(args: &[&str]) -> CreateArgs {
+        let cli = Cli::try_parse_from(["tari_ootle_wallet_cli", "accounts", "create"].iter().chain(args)).unwrap();
+        match cli.command {
+            Command::Accounts(AccountsSubcommand::Create(args)) => args,
+            other => panic!("expected accounts create, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_parses_without_default_flag_and_leaves_default_to_daemon() {
+        let args = parse_create_args(&["--name", "my_account"]);
+        assert_eq!(args.account_name.as_deref(), Some("my_account"));
+        assert!(!args.is_default);
+
+        let request = to_create_request(args);
+        assert_eq!(request.is_default, None);
+    }
+
+    #[test]
+    fn create_accepts_default_flag_spellings() {
+        for flag in ["--is-default", "--default", "-d"] {
+            let args = parse_create_args(&["--name", "my_account", flag]);
+            assert!(args.is_default, "{flag} should set is_default");
+            assert_eq!(to_create_request(args).is_default, Some(true));
+        }
+    }
 }

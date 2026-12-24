@@ -205,7 +205,8 @@ where
                 // Record a terminal abort locally so the recent-transactions listing — which reads
                 // only local state — reflects it instead of showing the transaction as pending
                 // indefinitely. Committed transactions are surfaced via their synced receipt, so
-                // only aborts need recording here.
+                // only aborts need recording here; a stale mempool rejection on a committed row is
+                // cleared once on the first poll before the result is retired.
                 if finalized.final_decision.is_abort() {
                     // Record the abort only once. Re-recording it on every read would needlessly
                     // take SQLite's single write lock and contend with other writers under load.
@@ -237,6 +238,8 @@ where
                             ),
                         }
                     }
+                } else if !self.is_result_retired(&transaction_id) {
+                    self.clear_stale_local_rejection(transaction_id).await;
                 }
 
                 // The committee answered ahead of this indexer's own transition stream. A caller
@@ -300,6 +303,37 @@ where
         }
     }
 
+    /// Clears any mempool rejection recorded on an earlier attempt once the transaction is known
+    /// to have committed. Best-effort: read/write failures and timeouts only warn, because receipt
+    /// sync also clears the rejection columns.
+    async fn clear_stale_local_rejection(&self, transaction_id: TransactionId) {
+        let status = match self
+            .store
+            .with_read_tx(move |tx| tx.get_transaction_rejection_status(transaction_id))
+            .await
+        {
+            Ok(status) => status,
+            Err(e) => {
+                warn!(target: LOG_TARGET, "Failed to check local rejection of {transaction_id}: {e}");
+                return;
+            },
+        };
+        if matches!(status, TransactionRejectionStatus::Rejected { .. }) {
+            let clear = self
+                .store
+                .with_write_tx(move |tx| tx.clear_transaction_rejection(transaction_id));
+            match time::timeout(LOCAL_RECORD_TIMEOUT, clear).await {
+                Ok(Ok(())) => {},
+                Ok(Err(e)) => warn!(target: LOG_TARGET, "Failed to clear the rejection of {transaction_id}: {e}"),
+                Err(_) => warn!(
+                    target: LOG_TARGET,
+                    "Answered the result of {transaction_id} without clearing its rejection: the write did not complete within {}ms",
+                    LOCAL_RECORD_TIMEOUT.as_millis()
+                ),
+            }
+        }
+    }
+
     pub async fn list_recent_transactions(
         &self,
         last_id: Option<TransactionId>,
@@ -330,11 +364,16 @@ where
 #[cfg(test)]
 mod tests {
     use tari_common_types::types::PrivateKey;
-    use tari_template_lib_types::{Amount, ComponentAddress};
+    use tari_engine_types::{
+        fees::FeeReceipt,
+        substate::SubstateDiff,
+        transaction_receipt::{DiffSummary, FinalizeOutcome, TransactionReceipt},
+    };
+    use tari_template_lib_types::{Amount, ComponentAddress, Hash32};
 
     use super::*;
     use crate::{
-        network_client::tests::{Answer, FakeCommittee, FakeEpochManager, aborted_of, network},
+        network_client::tests::{Answer, FakeCommittee, FakeEpochManager, aborted_of, committed_of, network},
         network_state_sync::ShardWatermarks,
         storage_sqlite::{SqliteIndexerStore, temp_store},
         store::IndexerStoreReader,
@@ -434,6 +473,124 @@ mod tests {
             .await
             .unwrap();
         assert!(entry.is_some());
+        assert!(matches!(status, TransactionRejectionStatus::NotRejected), "{status:?}");
+    }
+
+    fn committed_receipt(epoch: Epoch) -> TransactionReceipt {
+        let diff = SubstateDiff::new();
+        TransactionReceipt {
+            outcome: FinalizeOutcome::Commit,
+            diff_summary: DiffSummary::from_diff(Network::LocalNet, &diff, epoch),
+            fee_withdrawals: Box::new([]),
+            events: Box::new([]),
+            fee_receipt: FeeReceipt::default(),
+            epoch,
+            intent_commitment: Hash32::zero(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_committed_result_clears_a_recorded_rejection() {
+        let (_dir, store) = temp_store().await;
+        let transaction = transaction(11);
+        let id = transaction.calculate_id();
+        store
+            .with_write_tx(move |tx| {
+                tx.upsert_submitted_transaction(&transaction, Epoch(100))?;
+                tx.set_transaction_rejected(id, "template not found")
+            })
+            .await
+            .unwrap();
+
+        let committed_manager = manager_answering(store.clone(), committed_of(id));
+        let result = committed_manager.get_transaction_result(id).await.unwrap();
+        assert!(
+            matches!(&result, IndexerTransactionFinalizedResult::Finalized { final_decision, .. } if final_decision.is_commit())
+        );
+
+        let (entry, status) = store
+            .with_read_tx(move |tx| {
+                Ok::<_, StorageError>((tx.get_transaction(id)?, tx.get_transaction_rejection_status(id)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(entry.unwrap().rejected_reason, None);
+        assert!(matches!(status, TransactionRejectionStatus::NotRejected), "{status:?}");
+
+        let fallback = manager(store).get_transaction_result(id).await.unwrap();
+        assert!(matches!(fallback, IndexerTransactionFinalizedResult::Pending));
+    }
+
+    #[tokio::test]
+    async fn a_retired_commit_skips_local_rejection_reconcile() {
+        let (_dir, store) = temp_store().await;
+        let transaction = transaction(13);
+        let id = transaction.calculate_id();
+        store
+            .with_write_tx(move |tx| tx.upsert_submitted_transaction(&transaction, Epoch(100)))
+            .await
+            .unwrap();
+
+        let committed_manager = manager_answering(store.clone(), committed_of(id));
+        committed_manager.get_transaction_result(id).await.unwrap();
+        assert!(committed_manager.is_result_retired(&id));
+
+        store
+            .with_write_tx(move |tx| tx.set_transaction_rejected(id, "late rejection"))
+            .await
+            .unwrap();
+
+        let result = committed_manager.get_transaction_result(id).await.unwrap();
+        assert!(
+            matches!(&result, IndexerTransactionFinalizedResult::Finalized { final_decision, .. } if final_decision.is_commit())
+        );
+
+        let status = store
+            .with_read_tx(move |tx| tx.get_transaction_rejection_status(id))
+            .await
+            .unwrap();
+        assert!(matches!(status, TransactionRejectionStatus::Rejected { .. }), "{status:?}");
+    }
+
+    #[tokio::test]
+    async fn a_synced_receipt_clears_a_recorded_rejection_and_blocks_later_rejection() {
+        let (_dir, store) = temp_store().await;
+        let transaction = transaction(12);
+        let id = transaction.calculate_id();
+        store
+            .with_write_tx(move |tx| {
+                tx.upsert_submitted_transaction(&transaction, Epoch(100))?;
+                tx.set_transaction_rejected(id, "template not found")
+            })
+            .await
+            .unwrap();
+
+        let receipts = [(id.into_receipt_address(), committed_receipt(Epoch(3)))];
+        store
+            .with_write_tx(move |tx| tx.batch_insert_transaction_receipts(receipts, &[]))
+            .await
+            .unwrap();
+
+        let (entry, status) = store
+            .with_read_tx(move |tx| {
+                Ok::<_, StorageError>((tx.get_transaction(id)?, tx.get_transaction_rejection_status(id)?))
+            })
+            .await
+            .unwrap();
+        let entry = entry.unwrap();
+        assert!(entry.summary.is_some());
+        assert_eq!(entry.rejected_reason, None);
+        assert!(matches!(status, TransactionRejectionStatus::NotRejected), "{status:?}");
+
+        store
+            .with_write_tx(move |tx| tx.set_transaction_rejected(id, "input substate is down"))
+            .await
+            .unwrap();
+
+        let status = store
+            .with_read_tx(move |tx| tx.get_transaction_rejection_status(id))
+            .await
+            .unwrap();
         assert!(matches!(status, TransactionRejectionStatus::NotRejected), "{status:?}");
     }
 }

@@ -491,10 +491,16 @@ where
                 amount,
                 output_bucket,
             } => {
+                if !amount.is_positive() {
+                    return Err(RuntimeError::InvalidAmount {
+                        amount,
+                        reason: "TakeFromBucket amount must be positive".to_string(),
+                    }
+                    .into());
+                }
                 let runtime_mut = runtime.interface();
-                let item = runtime_mut.workspace_invoke(WorkspaceAction::Get, invoke_args![input_bucket].into())?;
-
-                let bucket_ref = BucketRef::Ref(item.decode()?);
+                let bucket_id = Self::resolve_workspace_bucket(runtime_mut, "input_bucket", input_bucket)?;
+                let bucket_ref = BucketRef::Ref(bucket_id);
                 let bucket = runtime_mut.bucket_invoke(bucket_ref, BucketAction::Take, invoke_args![amount].into())?;
                 let prev_bucket_val = runtime_mut
                     .bucket_invoke(
@@ -513,10 +519,9 @@ where
             },
             Instruction::PutIntoBucket { src, dest } => {
                 let runtime_mut = runtime.interface();
-                let src_item = runtime_mut.workspace_invoke(WorkspaceAction::Get, invoke_args![src].into())?;
-                let src_bucket_id: BucketId = src_item.decode()?;
-                let dest_item = runtime_mut.workspace_invoke(WorkspaceAction::Get, invoke_args![dest].into())?;
-                let dest_bucket_ref = BucketRef::Ref(dest_item.decode()?);
+                let src_bucket_id = Self::resolve_workspace_bucket(runtime_mut, "src", src)?;
+                let dest_bucket_id = Self::resolve_workspace_bucket(runtime_mut, "dest", dest)?;
+                let dest_bucket_ref = BucketRef::Ref(dest_bucket_id);
                 runtime_mut.bucket_invoke(dest_bucket_ref, BucketAction::Join, invoke_args![src_bucket_id].into())?;
                 Ok(None)
             },
@@ -586,6 +591,18 @@ where
         Ok(None)
     }
 
+    fn resolve_workspace_bucket(
+        runtime: &dyn RuntimeInterface,
+        argument: &'static str,
+        id: WorkspaceOffsetId,
+    ) -> Result<BucketId, RuntimeError> {
+        let value = runtime.resolve_workspace_id(&id)?;
+        tari_bor::from_value(&value).map_err(|e| RuntimeError::InvalidArgument {
+            argument,
+            reason: format!("Expected workspace id {id} to be a BucketId: {e}"),
+        })
+    }
+
     fn stealth_transfer(
         runtime: &Runtime,
         resource_address: ResourceAddressRef,
@@ -593,14 +610,7 @@ where
         revealed_funds_bucket: Option<WorkspaceOffsetId>,
     ) -> Result<Option<IndexedValue>, TransactionErrorKind> {
         let revealed_funds_bucket = revealed_funds_bucket
-            .map(|id| {
-                runtime.interface().resolve_workspace_id(&id).and_then(|r| {
-                    tari_bor::from_value(&r).map_err(|e| RuntimeError::InvalidArgument {
-                        argument: "revealed_funds_bucket",
-                        reason: format!("Expected workspace id {id} to be a BucketId: {e}"),
-                    })
-                })
-            })
+            .map(|id| Self::resolve_workspace_bucket(runtime.interface(), "revealed_funds_bucket", id))
             .transpose()?;
         let maybe_bucket = runtime
             .interface()

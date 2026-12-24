@@ -1066,3 +1066,197 @@ fn moving_non_fungible_ids_is_charged_per_id() {
         "proving {large} ids rather than {small} must cost exactly the difference in moves"
     );
 }
+
+fn workspace_item_charge(len: u32) -> u64 {
+    let (bytes, items) = returned_items(len);
+    limits::engine_arg_points(bytes, items)
+}
+
+/// `TakeFromBucket` and `PutIntoBucket` resolve their workspace operands on the host before checking
+/// whether they hold a `BucketId`. Walking, cloning, or decoding an arbitrary workspace value must
+/// be metered per byte and per CBOR item via `resolve_workspace_id`, matching call and stealth
+/// workspace arguments.
+#[test]
+fn bucket_instructions_charge_workspace_resolution_per_byte_and_item() {
+    use tari_engine_types::commit_result::ExecutionFailureCode;
+    use tari_template_lib::types::constants::TARI_TOKEN;
+    use tari_template_test_tooling::support::assert_error::assert_reject_reason_with_code;
+
+    let mut test = TemplateTest::new(CRATE_PATH, TEMPLATE_PATHS);
+    let template = test.get_template_address(TEMPLATE_NAME);
+    let (account, owner_proof, key) = test.create_funded_account();
+    let (small, large) = (1u32, 10_000u32);
+
+    let mut take_points = |len: u32| {
+        let result = test
+            .try_execute(
+                Transaction::builder_localnet(Epoch(1))
+                    .call_function(template, "return_items", args![len])
+                    .put_last_instruction_output_on_workspace("not_a_bucket")
+                    .take_from_bucket("not_a_bucket", 1u64, "out")
+                    .build_and_seal(test.secret_key()),
+                vec![],
+            )
+            .unwrap();
+        assert_reject_reason_with_code(
+            result.expect_failure().clone(),
+            "Expected workspace id",
+            ExecutionFailureCode::InvalidArgument,
+        );
+        result.native_execution_points
+    };
+
+    let small_take = take_points(small);
+    let large_take = take_points(large);
+    let expected_delta = return_value_charge(large) + literal_arg_charge(large) + workspace_item_charge(large) -
+        return_value_charge(small) -
+        literal_arg_charge(small) -
+        workspace_item_charge(small);
+    assert_eq!(
+        large_take - small_take,
+        expected_delta,
+        "TakeFromBucket on {large} workspace items rather than {small} must charge workspace resolution per item"
+    );
+
+    // Also verify `PutIntoBucket`'s `dest` operand when `src` is a valid bucket.
+    let mut put_dest_points = |len: u32| {
+        let result = test
+            .try_execute(
+                Transaction::builder_localnet(Epoch(1))
+                    .call_method(account, "withdraw", args![TARI_TOKEN, 10u64])
+                    .put_last_instruction_output_on_workspace("src_bucket")
+                    .call_function(template, "return_items", args![len])
+                    .put_last_instruction_output_on_workspace("bad_dest")
+                    .put_into_bucket("src_bucket", "bad_dest")
+                    .build_and_seal(&key),
+                vec![owner_proof.clone()],
+            )
+            .unwrap();
+        assert_reject_reason_with_code(
+            result.expect_failure().clone(),
+            "Expected workspace id",
+            ExecutionFailureCode::InvalidArgument,
+        );
+        result.native_execution_points
+    };
+
+    let small_put = put_dest_points(small);
+    let large_put = put_dest_points(large);
+    assert_eq!(
+        large_put - small_put,
+        expected_delta,
+        "PutIntoBucket on {large} dest workspace items rather than {small} must charge workspace resolution per item"
+    );
+}
+
+/// Resolving an oversized workspace entry in `TakeFromBucket` or `PutIntoBucket` must bound its item
+/// scan to the remaining compute allowance and fail out of compute rather than cloning/encoding the
+/// full workspace value unmetered.
+#[test]
+fn unaffordable_workspace_item_in_bucket_instructions_fails_out_of_compute() {
+    let mut test = TemplateTest::new(CRATE_PATH, TEMPLATE_PATHS);
+    let template = test.get_template_address(TEMPLATE_NAME);
+    let (account, owner_proof, key) = test.create_funded_account();
+    let mut fee_table = FeeTable::zero_rated();
+    fee_table.per_wasm_point_cost = 1;
+    fee_table.wasm_points_cost_divisor = 1;
+    test.set_fee_table(fee_table);
+    test.enable_fees();
+
+    // 20,000 items fits inside FREE_COMPUTE_GRACE_POINTS (32M) on return (~20M points), leaving ~12M
+    // headroom, whereas resolving it as an engine/workspace argument costs ~32.08M points.
+    let len = 20_000u32;
+    let per_item = limits::NativeExecutionPoints::PER_ENGINE_ARG_ITEM;
+
+    for is_take in [true, false] {
+        let tx = Transaction::builder_localnet(Epoch(1))
+            .with_fee_instructions_builder(|builder| {
+                let builder = builder
+                    .call_function(template, "return_items", args![len])
+                    .put_last_instruction_output_on_workspace("oversized");
+                if is_take {
+                    builder.take_from_bucket("oversized", 1u64, "out")
+                } else {
+                    builder.put_into_bucket("oversized", "oversized")
+                }
+            })
+            .build_and_seal(test.secret_key());
+
+        let reason = test.execute_expect_failure(tx, vec![]);
+        assert_reject_reason(
+            reason.clone(),
+            format!(
+                "requiring {} points exceeds the fee intent's",
+                limits::engine_arg_points(0, 1)
+            ),
+        );
+        let message = reason.to_string();
+        let consumed: u64 = message
+            .split("compute credit: ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|consumed| consumed.parse().ok())
+            .unwrap_or_else(|| panic!("no consumed points in {message}"));
+        assert!(
+            consumed > limits::FREE_COMPUTE_GRACE_POINTS - per_item,
+            "the items read before failing must be paid for: {consumed} of {} consumed",
+            limits::FREE_COMPUTE_GRACE_POINTS
+        );
+    }
+
+    // In the main intent, underfunding the workspace resolution reports InsufficientFeesPaid.
+    let baseline = test
+        .try_execute(
+            Transaction::builder_localnet(Epoch(1))
+                .pay_fee_from_component(account, 40_000_000u64)
+                .call_function(template, "return_items", args![len])
+                .put_last_instruction_output_on_workspace("oversized")
+                .build_and_seal(&key),
+            vec![owner_proof.clone()],
+        )
+        .unwrap();
+    baseline.expect_success();
+    let tight_fee = baseline.finalize.fee_receipt.total_fees_charged() + 1_000_000;
+
+    let underfunded = test.execute_expect_commit(
+        Transaction::builder_localnet(Epoch(1))
+            .pay_fee_from_component(account, tight_fee)
+            .call_function(template, "return_items", args![len])
+            .put_last_instruction_output_on_workspace("oversized")
+            .take_from_bucket("oversized", 1u64, "out")
+            .build_and_seal(&key),
+        vec![owner_proof],
+    );
+    assert!(
+        matches!(underfunded.expect_failure(), RejectReason::InsufficientFeesPaid(_)),
+        "expected InsufficientFeesPaid, got: {:?}",
+        underfunded.finalize.result
+    );
+}
+
+#[test]
+fn take_from_bucket_rejects_zero_amount() {
+    use tari_engine_types::commit_result::ExecutionFailureCode;
+    use tari_template_lib::types::constants::TARI_TOKEN;
+    use tari_template_test_tooling::support::assert_error::assert_reject_reason_with_code;
+
+    let mut test = TemplateTest::new_builtin_only();
+    let (alice, alice_proof, alice_sk) = test.create_funded_account();
+
+    let reason = test.execute_expect_failure(
+        Transaction::builder_localnet(Epoch(1))
+            .call_method(alice, "withdraw", args![TARI_TOKEN, 100u64])
+            .put_last_instruction_output_on_workspace("coins")
+            .take_from_bucket("coins", Amount::zero(), "empty_slice")
+            .call_method(alice, "deposit", args![Workspace("coins")])
+            .call_method(alice, "deposit", args![Workspace("empty_slice")])
+            .build_and_seal(&alice_sk),
+        vec![alice_proof],
+    );
+
+    assert_reject_reason_with_code(
+        reason,
+        "TakeFromBucket amount must be positive",
+        ExecutionFailureCode::InvalidArgument,
+    );
+}

@@ -73,6 +73,7 @@ const REPLAY_LIMITS: ReplayLimits = ReplayLimits {
     ),
     responses(
         (status = 200, description = "SSE stream of transaction events"),
+        (status = BAD_REQUEST, description = "Invalid request parameters", body = ErrorResponse),
         (status = 410, description = "Events after the resume cursor have been pruned", body = ErrorResponse),
     )
 )]
@@ -81,20 +82,7 @@ pub async fn sse_transaction_events(
     headers: HeaderMap,
     Query(req): Query<StreamTransactionEventsRequest>,
 ) -> HandlerResult<Response> {
-    // Resolve after_id: prefer Last-Event-ID header (SSE spec), fall back to query param
-    let after_id = headers
-        .get("Last-Event-ID")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<i64>().ok())
-        .or(req.after_id);
-
-    let filter = EventFilter {
-        topic: req.topic.map(|s| s.into_boxed_str()),
-        entity_id: None,
-        substate_id: req.substate_id,
-        template_address: req.template_address,
-        resource_address: req.resource_address,
-    };
+    let (after_id, filter) = parse_stream_request(&headers, req)?;
 
     if let Some(id) = after_id {
         let pruned_through = context
@@ -136,6 +124,52 @@ pub async fn sse_transaction_events(
         .insert(header::VARY, HeaderValue::from_static("last-event-id"));
     disable_proxy_buffering(response.headers_mut());
     Ok(response)
+}
+
+fn parse_stream_request(
+    headers: &HeaderMap,
+    req: StreamTransactionEventsRequest,
+) -> Result<(Option<i64>, EventFilter), ErrorResponse> {
+    // Prefer Last-Event-ID header (SSE spec); an empty header carries no cursor and falls back to the query param.
+    let header_after_id = match headers.get("Last-Event-ID") {
+        Some(value) => {
+            let raw = value
+                .to_str()
+                .map_err(|_| ErrorResponse::bad_request("Invalid Last-Event-ID header: must be valid UTF-8"))?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let parsed = trimmed.parse::<i64>().map_err(|_| {
+                    ErrorResponse::bad_request(format!(
+                        "Invalid Last-Event-ID header '{trimmed}': expected a non-negative integer event ID"
+                    ))
+                })?;
+                Some(parsed)
+            }
+        },
+        None => None,
+    };
+
+    let after_id = header_after_id.or(req.after_id);
+    if after_id.is_some_and(|id| id < 0) {
+        return Err(ErrorResponse::bad_request("after_id must be non-negative"));
+    }
+
+    let filter = EventFilter {
+        topic: req
+            .topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Box::from),
+        entity_id: None,
+        substate_id: req.substate_id,
+        template_address: req.template_address,
+        resource_address: req.resource_address,
+    };
+
+    Ok((after_id, filter))
 }
 
 /// Stream that only forwards live broadcast events (no replay).
@@ -194,6 +228,19 @@ async fn run_replay_then_live(
     let query = replay_query(&filter, limits.wildcard_scan_limit);
     let mut highest_id = match replay_stored(&store, &query, after_id, limits.page_size, limits.max_pages, tx).await? {
         Replay::CaughtUp(id) => id,
+        Replay::LimitReached { cursor, sent_cursor } => {
+            if !sent_cursor &&
+                cursor > after_id &&
+                tx.send(Ok(sse::Event::default().id(cursor.to_string()))).await.is_err()
+            {
+                return Ok(());
+            }
+            info!(
+                target: LOG_TARGET,
+                "SSE replay reached page budget at id={cursor}, ending the stream so the client can resume"
+            );
+            return Ok(());
+        },
         Replay::Disconnected => return Ok(()),
         Replay::Pruned => {
             info!(target: LOG_TARGET, "SSE replay reached pruned events, ending the stream");
@@ -203,8 +250,8 @@ async fn run_replay_then_live(
 
     debug!(target: LOG_TARGET, "SSE replay complete (highest_id={})", highest_id);
 
-    // Phase 2: Live stream with dedup
-    let mut received_live = false;
+    // Phase 2: Live stream with dedup. Phase 1 only enters this loop once it has caught up to the
+    // end of stored events, so any broadcast lag here spans live drops and runs to completion.
     loop {
         match broadcast_rx.recv().await {
             Ok(tx_event) => {
@@ -215,7 +262,6 @@ async fn run_replay_then_live(
                 // Every received event advances the cursor, matched or not, so a lag catch-up
                 // starts at the last event received.
                 highest_id = tx_event.id;
-                received_live = true;
                 if !filter.matches(&tx_event.event) {
                     continue;
                 }
@@ -227,12 +273,21 @@ async fn run_replay_then_live(
             },
             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                 warn!(target: LOG_TARGET, "SSE broadcast lagged by {} events, catching up from DB (highest_id={})", n, highest_id);
-                // Once a live event has arrived, the catch-up spans only the events the broadcast
-                // dropped, so it runs to the end: stopping early would lose them without telling
-                // the client. Before that, it continues the reconnect replay and keeps its budget.
-                let max_pages = if received_live { u32::MAX } else { limits.max_pages };
-                match replay_stored(&store, &query, highest_id, limits.page_size, max_pages, tx).await? {
+                match replay_stored(&store, &query, highest_id, limits.page_size, u32::MAX, tx).await? {
                     Replay::CaughtUp(caught_up_to) => highest_id = caught_up_to,
+                    Replay::LimitReached { cursor, sent_cursor } => {
+                        if !sent_cursor &&
+                            cursor > highest_id &&
+                            tx.send(Ok(sse::Event::default().id(cursor.to_string()))).await.is_err()
+                        {
+                            return Ok(());
+                        }
+                        info!(
+                            target: LOG_TARGET,
+                            "SSE lag catch-up reached page budget at id={cursor}, ending the stream"
+                        );
+                        return Ok(());
+                    },
                     Replay::Disconnected => return Ok(()),
                     Replay::Pruned => {
                         info!(target: LOG_TARGET, "SSE lag catch-up reached pruned events, ending the stream");
@@ -249,8 +304,14 @@ async fn run_replay_then_live(
 
 #[derive(Debug, PartialEq, Eq)]
 enum Replay {
-    /// The client has been brought up to this event id.
+    /// The client has been brought up to the end of stored events at this event id.
     CaughtUp(i64),
+    /// The replay reached `max_pages` at `cursor` before `next_cursor` cleared. `sent_cursor` is
+    /// true when `cursor` was already delivered on an event frame's `id:` line.
+    LimitReached {
+        cursor: i64,
+        sent_cursor: bool,
+    },
     Disconnected,
     /// Retention pruned an event above the client's position before the replay could send it. Ending
     /// the stream makes the client reconnect from its last event id, which is then refused.
@@ -268,6 +329,7 @@ async fn replay_stored(
     tx: &tokio::sync::mpsc::Sender<Result<sse::Event, axum::Error>>,
 ) -> Result<Replay, anyhow::Error> {
     let mut highest_id = after_id;
+    let mut last_sent_id = None;
     for _ in 0..max_pages {
         let Some(page) = store
             .get_unpruned_events_after_id(query.clone(), highest_id, page_size)
@@ -282,14 +344,18 @@ async fn replay_stored(
             if tx.send(sse_event).await.is_err() {
                 return Ok(Replay::Disconnected);
             }
+            last_sent_id = Some(stored.id);
         }
 
         match page.next_cursor {
             Some(cursor) => highest_id = cursor,
-            None => break,
+            None => return Ok(Replay::CaughtUp(highest_id)),
         }
     }
-    Ok(Replay::CaughtUp(highest_id))
+    Ok(Replay::LimitReached {
+        cursor: highest_id,
+        sent_cursor: last_sent_id == Some(highest_id),
+    })
 }
 
 fn replay_query(filter: &EventFilter, wildcard_scan_limit: u32) -> EventQuery {
@@ -490,5 +556,170 @@ mod tests {
         })
         .await
         .expect("the replay task outlived its response stream");
+    }
+
+    async fn render_sse_frame(event: sse::Event) -> String {
+        let stream = futures::stream::iter([Ok::<_, std::convert::Infallible>(event)]);
+        let body = Sse::new(stream).into_response().into_body();
+        String::from_utf8(axum::body::to_bytes(body, usize::MAX).await.unwrap().to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_replay_past_the_page_limit_ends_instead_of_skipping_to_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("indexer.db");
+        let store = SqliteIndexerStore::try_create(db_path.clone()).unwrap();
+        insert_test_events(&db_path, &["a.hit"; 3]);
+
+        let limits = ReplayLimits {
+            page_size: 2,
+            max_pages: 1,
+            wildcard_scan_limit: 2,
+        };
+        let (publisher, broadcast_rx) = broadcast::channel(4);
+        let (tx, mut rx) = mpsc::channel(256);
+        tokio::spawn(async move {
+            run_replay_then_live(
+                ReadOnlyStore::new(store),
+                broadcast_rx,
+                EventFilter::default(),
+                0,
+                limits,
+                &tx,
+            )
+            .await
+        });
+
+        assert_eq!(next_event_id(&mut rx).await.as_deref(), Some("1"));
+        assert_eq!(next_event_id(&mut rx).await.as_deref(), Some("2"));
+
+        insert_test_events(&db_path, &["a.hit"]);
+        drop(publisher.send(live_event(4, "a.hit")));
+
+        assert_eq!(
+            next_event_id(&mut rx).await,
+            None,
+            "stream must close at the replay limit so reconnect fetches event 3 instead of skipping to live event 4"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wildcard_replay_hitting_the_page_limit_with_no_matches_advances_cursor_and_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("indexer.db");
+        let store = SqliteIndexerStore::try_create(db_path.clone()).unwrap();
+        insert_test_events(&db_path, &["common.miss", "common.miss", "common.miss", "rare.hit"]);
+
+        let limits = ReplayLimits {
+            page_size: 2,
+            max_pages: 1,
+            wildcard_scan_limit: 2,
+        };
+        let (publisher, broadcast_rx) = broadcast::channel(4);
+        let (tx, mut rx) = mpsc::channel(256);
+        let filter = EventFilter {
+            topic: Some("rare.*".into()),
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            run_replay_then_live(ReadOnlyStore::new(store), broadcast_rx, filter, 0, limits, &tx).await
+        });
+
+        insert_test_events(&db_path, &["rare.hit"]);
+        drop(publisher.send(live_event(5, "rare.hit")));
+
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("stream hung")
+            .expect("expected cursor checkpoint frame")
+            .unwrap();
+        let text = render_sse_frame(first).await;
+        assert!(text.contains("id: 2"), "expected cursor id 2, got {text:?}");
+        assert!(
+            !text.contains("data:"),
+            "cursor checkpoint frame must carry no data payload, got {text:?}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("stream hung")
+                .is_none(),
+            "stream must end after the cursor checkpoint rather than skipping stored event 4"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_lag_immediately_after_replay_catches_up_beyond_the_reconnect_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("indexer.db");
+        let store = SqliteIndexerStore::try_create(db_path.clone()).unwrap();
+        insert_test_events(&db_path, &["a.hit"]);
+
+        let limits = ReplayLimits {
+            page_size: 2,
+            max_pages: 1,
+            wildcard_scan_limit: 2,
+        };
+        let (publisher, broadcast_rx) = broadcast::channel(2);
+        let (tx, mut rx) = mpsc::channel(256);
+        tokio::spawn(async move {
+            run_replay_then_live(
+                ReadOnlyStore::new(store),
+                broadcast_rx,
+                EventFilter::default(),
+                0,
+                limits,
+                &tx,
+            )
+            .await
+        });
+
+        assert_eq!(next_event_id(&mut rx).await.as_deref(), Some("1"));
+
+        insert_test_events(&db_path, &["a.hit"; 6]);
+        for id in 2..=7 {
+            publisher.send(live_event(id, "a.hit")).unwrap();
+        }
+
+        let mut received = Vec::new();
+        for _ in 2..=7 {
+            received.push(next_event_id(&mut rx).await.expect("missing event"));
+        }
+        assert_eq!(received, ["2", "3", "4", "5", "6", "7"]);
+    }
+
+    #[test]
+    fn parse_stream_request_validates_cursors_and_normalizes_blank_topics() {
+        let empty_req = || StreamTransactionEventsRequest {
+            topic: None,
+            substate_id: None,
+            template_address: None,
+            resource_address: None,
+            after_id: None,
+        };
+
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert("Last-Event-ID", HeaderValue::from_static("not-an-integer"));
+        let err = parse_stream_request(&bad_headers, empty_req()).unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+
+        let mut neg_headers = HeaderMap::new();
+        neg_headers.insert("Last-Event-ID", HeaderValue::from_static("-1"));
+        let err = parse_stream_request(&neg_headers, empty_req()).unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+
+        let mut req_neg = empty_req();
+        req_neg.after_id = Some(-5);
+        let err = parse_stream_request(&HeaderMap::new(), req_neg).unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+
+        let mut blank_header = HeaderMap::new();
+        blank_header.insert("Last-Event-ID", HeaderValue::from_static("   "));
+        let mut req_with_cursor = empty_req();
+        req_with_cursor.after_id = Some(7);
+        req_with_cursor.topic = Some("   ".to_string());
+        let (after_id, filter) = parse_stream_request(&blank_header, req_with_cursor).unwrap();
+        assert_eq!(after_id, Some(7));
+        assert!(filter.is_match_all(), "blank topic must normalize to None: {filter:?}");
     }
 }

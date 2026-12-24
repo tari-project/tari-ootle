@@ -13,6 +13,7 @@ use chacha20poly1305::{
     consts::U32,
 };
 use digest::FixedOutput;
+use log::debug;
 use ootle_byte_type::ToByteType;
 use rand::Rng;
 use tari_crypto::{
@@ -27,6 +28,8 @@ use tari_utilities::{ByteArray, safe_array::SafeArray};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{DecryptedData, MaskAndValue, WalletCryptoError, kdfs::EncryptedDataKey, memo::Memo};
+
+const LOG_TARGET: &str = "tari::ootle::wallet_crypto::encrypted_data";
 
 pub fn unblind_output(
     output_commitment: &PedersenCommitmentBytes,
@@ -265,17 +268,24 @@ fn decrypt_inner(
         RistrettoSecretKey::from_canonical_bytes(mask_bytes).map_err(|_| WalletCryptoError::FailedDecryptData {
             details: "Decrypted mask is not a canonical scalar".to_string(),
         })?;
-    let mut memo_bytes = bytes
+    let memo_bytes = bytes
         .get(EncryptedData::SIZE_VALUE + EncryptedData::SIZE_MASK..)
         .expect("invariant violation: bytes length is less than SIZE_VALUE + SIZE_MASK");
 
     let memo = if skip_memo || memo_bytes.is_empty() {
         None
     } else {
-        // Note any remaining bytes after memo decoding are discarded
-        let memo = Memo::decode_from(&mut memo_bytes).map_err(|e| WalletCryptoError::FailedDecryptData {
-            details: format!("Failed to decode memo: {}", e),
-        })?;
+        // The value and mask of an authenticated payload are always returned; a memo region that does not
+        // decode is returned as Memo::Bytes of the raw region.
+        let mut reader = memo_bytes;
+        let memo = Memo::decode_from(&mut reader).unwrap_or_else(|e| {
+            debug!(
+                target: LOG_TARGET,
+                "Malformed memo in encrypted data, preserving raw bytes: {}", e
+            );
+            let raw = memo_bytes.get(..Memo::MAX_BYTES_LENGTH).unwrap_or(memo_bytes);
+            Memo::new_bytes(raw).expect("length checked (raw.len() <= MAX_BYTES_LENGTH)")
+        });
         Some(memo)
     };
     Ok((value, mask, memo))
@@ -474,5 +484,80 @@ mod tests {
         assert!(matches!(err, WalletCryptoError::FailedDecryptData { .. }), "{err:?}");
         let err = unblind_output(&commitment, &encrypted, &key, false).unwrap_err();
         assert!(matches!(err, WalletCryptoError::FailedDecryptData { .. }), "{err:?}");
+    }
+
+    fn encrypt_raw_memo_region(
+        encryption_key: &RistrettoSecretKey,
+        commitment: &PedersenCommitmentBytes,
+        amount: u64,
+        mask: &RistrettoSecretKey,
+        raw_memo: &[u8],
+    ) -> EncryptedData {
+        let nonce_bytes = [11u8; EncryptedData::SIZE_NONCE];
+        let nonce = XNonce::from_slice(&nonce_bytes);
+        let aead_key = inner_encrypted_data_kdf_aead(encryption_key, commitment);
+        let cipher = XChaCha20Poly1305::new(GenericArray::from_slice(aead_key.reveal()));
+
+        let mut bytes = vec![0u8; EncryptedData::min_size() + raw_memo.len()];
+        let payload = &mut bytes[EncryptedData::payload_offset()..];
+        payload[..EncryptedData::SIZE_VALUE].copy_from_slice(&amount.to_le_bytes());
+        payload[EncryptedData::SIZE_VALUE..EncryptedData::SIZE_VALUE + EncryptedData::SIZE_MASK]
+            .copy_from_slice(mask.as_bytes());
+        payload[EncryptedData::SIZE_VALUE + EncryptedData::SIZE_MASK..].copy_from_slice(raw_memo);
+
+        let tag = cipher
+            .encrypt_in_place_detached(nonce, ENCRYPTED_DATA_TAG, payload)
+            .unwrap();
+        bytes[..EncryptedData::SIZE_TAG].copy_from_slice(&tag);
+        bytes[EncryptedData::SIZE_TAG..EncryptedData::payload_offset()].copy_from_slice(&nonce_bytes);
+        EncryptedData::try_from(bytes).unwrap()
+    }
+
+    #[test]
+    fn unblind_output_recovers_value_and_mask_with_malformed_memo_region() {
+        let key = RistrettoSecretKey::random(&mut rand::rng());
+        let amount = 250u64;
+        let mask = RistrettoSecretKey::random(&mut rand::rng());
+        let commitment = get_commitment_factory().commit_value(&mask, amount).to_byte_type();
+
+        // 0x12 (DestinationTagAndBytes) whose inner destination-tag length prefix overruns the payload.
+        let mut bad_dest_tag = vec![0u8; 32];
+        bad_dest_tag[..5].copy_from_slice(&[0x12, 0x03, 0xff, 0x01, 0x02]);
+        let encrypted = encrypt_raw_memo_region(&key, &commitment, amount, &mask, &bad_dest_tag);
+        let decrypted = unblind_output(&commitment, &encrypted, &key, false).unwrap();
+        assert_eq!(decrypted.value(), amount);
+        assert_eq!(decrypted.mask(), &mask);
+        assert_eq!(decrypted.memo(), Some(&Memo::new_bytes(bad_dest_tag).unwrap()));
+
+        // 0x13 (SenderAddress) whose destination tag length exceeds the 64-byte maximum.
+        let mut bad_sender_addr = vec![0u8; 128];
+        bad_sender_addr[0] = 0x13;
+        bad_sender_addr[1 + 64] = 65;
+        let encrypted = encrypt_raw_memo_region(&key, &commitment, amount, &mask, &bad_sender_addr);
+        let decrypted = unblind_output(&commitment, &encrypted, &key, false).unwrap();
+        assert_eq!(decrypted.value(), amount);
+        assert_eq!(decrypted.mask(), &mask);
+        assert_eq!(decrypted.memo(), Some(&Memo::new_bytes(bad_sender_addr).unwrap()));
+
+        // 0x01 (U256) in a 32-byte memo region (only 31 bytes remain after the tag).
+        let mut short_u256 = vec![0u8; 32];
+        short_u256[..5].copy_from_slice(&[0x01, 0xde, 0xad, 0xbe, 0xef]);
+        let encrypted = encrypt_raw_memo_region(&key, &commitment, amount, &mask, &short_u256);
+        let decrypted = unblind_output(&commitment, &encrypted, &key, false).unwrap();
+        assert_eq!(decrypted.value(), amount);
+        assert_eq!(decrypted.mask(), &mask);
+        assert_eq!(decrypted.memo(), Some(&Memo::new_bytes(short_u256).unwrap()));
+
+        // Max-sized 255-byte malformed memo region caps cleanly at Memo::MAX_BYTES_LENGTH (253).
+        let mut max_malformed = vec![0u8; EncryptedData::max_size() - EncryptedData::min_size()];
+        max_malformed[..5].copy_from_slice(&[0x12, 0x03, 0xff, 0x01, 0x02]);
+        let encrypted = encrypt_raw_memo_region(&key, &commitment, amount, &mask, &max_malformed);
+        let decrypted = unblind_output(&commitment, &encrypted, &key, false).unwrap();
+        assert_eq!(decrypted.value(), amount);
+        assert_eq!(decrypted.mask(), &mask);
+        assert_eq!(
+            decrypted.memo(),
+            Some(&Memo::new_bytes(&max_malformed[..Memo::MAX_BYTES_LENGTH]).unwrap())
+        );
     }
 }

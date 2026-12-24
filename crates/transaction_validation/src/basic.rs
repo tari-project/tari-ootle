@@ -64,6 +64,38 @@ impl Validator<Transaction> for BasicValidations {
             });
         }
 
+        // Custom account owner or access rules require the target account public key's signer badge; without it, a fee
+        // instruction aborts before the fee checkpoint.
+        if let Some((index, owner_public_key)) =
+            transaction
+                .fee_instructions()
+                .iter()
+                .enumerate()
+                .find_map(|(index, instr)| match instr {
+                    Instruction::CreateAccount {
+                        owner_public_key,
+                        owner_rule,
+                        access_rules,
+                        ..
+                    } if (owner_rule.is_some() || access_rules.is_some()) &&
+                        !transaction.signers_iter().any(|signer| signer == owner_public_key) =>
+                    {
+                        Some((index, *owner_public_key))
+                    },
+                    _ => None,
+                })
+        {
+            warn!(
+                target: LOG_TARGET,
+                "BasicValidations - FAIL: Fee instruction {index} creates account with custom rules for {owner_public_key} without its signature"
+            );
+            return Err(TransactionValidationError::FeeCreateAccountRulesNotSignedByOwner {
+                transaction_id: transaction.calculate_id(),
+                index,
+                owner_public_key,
+            });
+        }
+
         if transaction.instructions().iter().any(|instr| instr.is_pay_fee()) {
             warn!(target: LOG_TARGET, "BasicValidations - FAIL: Transaction contains pay fee instruction");
             return Err(TransactionValidationError::ContainsPayFeeInstruction {
@@ -253,5 +285,107 @@ mod tests {
             max_epoch: Epoch(10),
         }));
         assert!(err.is_sender_fault());
+    }
+
+    #[test]
+    fn rejects_custom_rule_create_account_in_fee_instructions_without_owner_signature() {
+        use tari_crypto::{keys::PublicKey as _, ristretto::RistrettoPublicKey, tari_utilities::ByteArray as _};
+        use tari_ootle_transaction::MainSigner;
+        use tari_template_lib::types::crypto::RistrettoPublicKeyBytes;
+
+        let pk = |sk: &PrivateKey| {
+            RistrettoPublicKeyBytes::from_bytes(RistrettoPublicKey::from_secret_key(sk).as_bytes()).unwrap()
+        };
+        let owner_sk = PrivateKey::from(10u64);
+        let owner_pk = pk(&owner_sk);
+        let other_sk = PrivateKey::from(20u64);
+        let other_pk = pk(&other_sk);
+
+        // Default-rule `CreateAccount` in `fee_instructions` remains permissionless.
+        let default_rules_tx = Transaction::builder_localnet(Epoch(10))
+            .with_fee_instructions([
+                Instruction::CreateAccount {
+                    owner_public_key: owner_pk,
+                    owner_rule: None,
+                    access_rules: None,
+                    bucket_workspace_id: None,
+                },
+                Instruction::PayFeeFromBucket {
+                    bucket: WorkspaceOffsetId::new(0),
+                },
+            ])
+            .build_and_seal(&other_sk);
+        BasicValidations::new().validate(&(), &default_rules_tx).unwrap();
+
+        // Custom-rule `CreateAccount` in `fee_instructions` signed by `owner_pk` is accepted.
+        let owner_signed_tx = Transaction::builder_localnet(Epoch(10))
+            .with_fee_instructions([
+                Instruction::CreateAccount {
+                    owner_public_key: owner_pk,
+                    owner_rule: Some(OwnerRule::None),
+                    access_rules: None,
+                    bucket_workspace_id: None,
+                },
+                Instruction::PayFeeFromBucket {
+                    bucket: WorkspaceOffsetId::new(0),
+                },
+            ])
+            .build_and_seal(&owner_sk);
+        BasicValidations::new().validate(&(), &owner_signed_tx).unwrap();
+
+        // Custom `owner_rule` or `access_rules` in `fee_instructions` without `owner_pk` signing is rejected.
+        for (owner_rule, access_rules) in [(Some(OwnerRule::None), None), (None, Some(ComponentAccessRules::new()))] {
+            let unsigned_owner_tx = Transaction::builder_localnet(Epoch(10))
+                .with_fee_instructions([
+                    Instruction::CreateAccount {
+                        owner_public_key: owner_pk,
+                        owner_rule: owner_rule.clone(),
+                        access_rules: access_rules.clone(),
+                        bucket_workspace_id: None,
+                    },
+                    Instruction::PayFeeFromBucket {
+                        bucket: WorkspaceOffsetId::new(0),
+                    },
+                ])
+                .build_and_seal(&other_sk);
+            let err = BasicValidations::new().validate(&(), &unsigned_owner_tx).unwrap_err();
+            assert!(matches!(
+                err,
+                TransactionValidationError::FeeCreateAccountRulesNotSignedByOwner {
+                    index: 0,
+                    owner_public_key,
+                    ..
+                } if owner_public_key == owner_pk
+            ));
+            assert!(err.is_sender_fault());
+
+            // An unauthorized seal by `owner_sk` confers no signer badge and must also be rejected.
+            let unauthorized_seal_tx = Transaction::builder_localnet(Epoch(10))
+                .with_main_signer(MainSigner::Authorizer(other_pk))
+                .with_fee_instructions([
+                    Instruction::CreateAccount {
+                        owner_public_key: owner_pk,
+                        owner_rule,
+                        access_rules,
+                        bucket_workspace_id: None,
+                    },
+                    Instruction::PayFeeFromBucket {
+                        bucket: WorkspaceOffsetId::new(0),
+                    },
+                ])
+                .authorize(&owner_pk, [&other_sk])
+                .seal(&owner_sk);
+            let err = BasicValidations::new()
+                .validate(&(), &unauthorized_seal_tx)
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                TransactionValidationError::FeeCreateAccountRulesNotSignedByOwner {
+                    index: 0,
+                    owner_public_key,
+                    ..
+                } if owner_public_key == owner_pk
+            ));
+        }
     }
 }

@@ -299,6 +299,16 @@ where
             PreparedTransaction::PledgeBudgetReached { total_bytes, max_bytes } => Ok(Err(
                 NoVoteReason::BlockPledgeBytesExceeded { total_bytes, max_bytes }.into(),
             )),
+            PreparedTransaction::PledgeVersionConflict {
+                substate_id,
+                pledged,
+                requested,
+            } => Ok(Err(NoVoteReason::BlockPledgesConflictingVersions {
+                substate_id,
+                pledged,
+                requested,
+            }
+            .into())),
             PreparedTransaction::InputLoadBudgetReached { total_bytes, max_bytes } => {
                 Ok(Err(NoVoteReason::BlockInputLoadBytesExceeded {
                     total_bytes,
@@ -425,15 +435,36 @@ where
                     .no_leader_fee();
                 execution
             } else {
-                // Preparing the transaction bounded what its inputs alone may pledge, so only the block budget applies
+                // Preparing the transaction bounded what its inputs alone may pledge, so no transaction limit applies
                 let pledge = substate_store.pledge_locked_inputs(
                     pledged_inputs.iter().map(VersionedSubstateId::as_versioned_ref),
                     usize::MAX,
                 )?;
-                if let InputPledge::BlockBudgetReached { total_bytes, max_bytes } = pledge {
-                    return Ok(Err(
-                        NoVoteReason::BlockPledgeBytesExceeded { total_bytes, max_bytes }.into()
-                    ));
+                match pledge {
+                    InputPledge::Pledged => {},
+                    InputPledge::ConflictingVersion {
+                        substate_id,
+                        pledged,
+                        requested,
+                    } => {
+                        return Ok(Err(NoVoteReason::BlockPledgesConflictingVersions {
+                            substate_id,
+                            pledged,
+                            requested,
+                        }
+                        .into()));
+                    },
+                    InputPledge::BlockBudgetReached { total_bytes, max_bytes } => {
+                        return Ok(Err(
+                            NoVoteReason::BlockPledgeBytesExceeded { total_bytes, max_bytes }.into()
+                        ));
+                    },
+                    InputPledge::TransactionTooLarge { bytes } => {
+                        return Err(HotStuffError::InvariantError(format!(
+                            "The {bytes} bytes of inputs transaction {transaction_id} locked were refused without a \
+                             transaction limit"
+                        )));
+                    },
                 }
                 pool_record.update_from_execution(num_preshards, num_committees, &locked.execution);
                 if locked.fee_intent_only {

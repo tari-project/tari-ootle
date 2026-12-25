@@ -1,6 +1,8 @@
 //   Copyright 2024 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
+use tari_engine_types::substate::SubstateId;
+use tari_ootle_common_types::SubstateVersion;
 use tari_ootle_storage::consensus_models::{Evidence, TransactionExecution};
 
 use crate::hotstuff::{substate_store::LockStatus, transaction_manager::LockedMultishardExecution};
@@ -14,6 +16,13 @@ pub enum PreparedTransaction {
     PledgeBudgetReached {
         total_bytes: usize,
         max_bytes: usize,
+    },
+    /// The block already pledges one of the transaction's local inputs to foreign shard groups at another version.
+    /// Nothing was locked for it. A proposer defers the transaction; a validator withholds its vote from the block.
+    PledgeVersionConflict {
+        substate_id: SubstateId,
+        pledged: SubstateVersion,
+        requested: SubstateVersion,
     },
     /// Loading the transaction's local inputs would take the block past the input bytes it may load. Nothing was
     /// locked for it. A proposer defers the transaction; a validator withholds its vote from the block.
@@ -49,7 +58,9 @@ impl PreparedTransaction {
                 LocalPreparedTransaction::EarlyAbort { .. } => &DEFAULT_LOCK_STATUS,
             },
             Self::MultiShard(multishard) => &multishard.lock_status,
-            Self::PledgeBudgetReached { .. } | Self::InputLoadBudgetReached { .. } => &DEFAULT_LOCK_STATUS,
+            Self::PledgeBudgetReached { .. } |
+            Self::PledgeVersionConflict { .. } |
+            Self::InputLoadBudgetReached { .. } => &DEFAULT_LOCK_STATUS,
             Self::InputsLocked { lock_status } => lock_status,
         }
     }
@@ -61,7 +72,9 @@ impl PreparedTransaction {
                 LocalPreparedTransaction::EarlyAbort { .. } => LockStatus::new(),
             },
             Self::MultiShard(multishard) => multishard.lock_status,
-            Self::PledgeBudgetReached { .. } | Self::InputLoadBudgetReached { .. } => LockStatus::new(),
+            Self::PledgeBudgetReached { .. } |
+            Self::PledgeVersionConflict { .. } |
+            Self::InputLoadBudgetReached { .. } => LockStatus::new(),
             Self::InputsLocked { lock_status } => lock_status,
         }
     }

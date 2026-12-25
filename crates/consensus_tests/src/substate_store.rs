@@ -841,6 +841,57 @@ fn a_locked_input_whose_down_is_committed_is_pledged_at_the_locked_version() {
     ));
 }
 
+#[test]
+fn a_block_pledges_a_substate_at_one_version() {
+    let (store, _tmp) = create_store();
+    let other = add_substate(&store, 0, SubstateVersion::ZERO);
+    let pool = add_fee_pool(&store, 100);
+    let locked = VersionedSubstateId::new(pool.clone(), SubstateVersion::ZERO);
+    let latest = locked.to_next_version();
+
+    let tx = store.create_read_tx().unwrap();
+    let mut store = create_pending_store::<TestStore>(&tx);
+    // The withdrawal updates the pool in place, so the locked version and the latest one can both be pledged
+    store.put_diff(&withdraw_diff(&pool, 10)).unwrap();
+
+    assert_eq!(
+        store
+            .pledge_locked_inputs([locked.as_versioned_ref()], usize::MAX)
+            .unwrap(),
+        InputPledge::Pledged
+    );
+    let pledge_bytes = store.pledge_bytes();
+
+    let inputs = [other.as_versioned_ref(), latest.as_versioned_ref()];
+    let conflict = InputPledge::ConflictingVersion {
+        substate_id: pool.clone(),
+        pledged: locked.version(),
+        requested: latest.version(),
+    };
+    assert_eq!(store.pledge_inputs(inputs, usize::MAX).unwrap(), conflict);
+    assert_eq!(store.pledge_locked_inputs(inputs, usize::MAX).unwrap(), conflict);
+    // Inputs too large for any block are refused as such whatever this block pledges
+    assert!(matches!(
+        store.pledge_inputs(inputs, 1).unwrap(),
+        InputPledge::TransactionTooLarge { .. }
+    ));
+    assert_eq!(store.pledge_bytes(), pledge_bytes);
+
+    // The locked version is still the one pledged, and the refused transaction's other input is not
+    assert_eq!(
+        store
+            .pledge_locked_inputs([locked.as_versioned_ref()], usize::MAX)
+            .unwrap(),
+        InputPledge::Pledged
+    );
+    assert_eq!(store.pledge_bytes(), pledge_bytes);
+    assert_eq!(
+        store.pledge_inputs([other.as_versioned_ref()], usize::MAX).unwrap(),
+        InputPledge::Pledged
+    );
+    assert!(store.pledge_bytes() > pledge_bytes);
+}
+
 /// The requirement each substate is loaded for, as a transaction declares it.
 fn requirement(id: &VersionedSubstateId) -> (SubstateRequirement, SubstateVersion) {
     (SubstateRequirement::unversioned(id.substate_id().clone()), id.version())

@@ -435,7 +435,7 @@ where
                     .no_leader_fee();
                 execution
             } else {
-                // Preparing the transaction bounded what its inputs alone may pledge, so only the block budget applies
+                // Preparing the transaction bounded what its inputs alone may pledge, so no transaction limit applies
                 let pledge = substate_store.pledge_locked_inputs(
                     pledged_inputs.iter().map(VersionedSubstateId::as_versioned_ref),
                     usize::MAX,

@@ -138,8 +138,9 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
     ///
     /// Returns what the transaction is prepared as instead if its inputs cannot be pledged, having released the locks
     /// it took in the block: an abort if they are more than any block may pledge, or a deferral if they only do not
-    /// fit in this block. Only the shard group holding the inputs measures them, so it aborts unilaterally and the
-    /// other shard groups adopt the abort from its foreign proposal.
+    /// fit in this block or the block already pledges one of them at another version. Only the shard group holding the
+    /// inputs measures them, so it aborts unilaterally and the other shard groups adopt the abort from its foreign
+    /// proposal.
     fn pledge_local_inputs<'i, TTx: StateStoreReadTransaction, I>(
         &self,
         store: &mut PendingSubstateStore<TTx>,
@@ -174,6 +175,15 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
                     LockStatus::new(),
                 )))
             },
+            InputPledge::ConflictingVersion {
+                substate_id,
+                pledged,
+                requested,
+            } => Ok(Some(PreparedTransaction::PledgeVersionConflict {
+                substate_id,
+                pledged,
+                requested,
+            })),
             InputPledge::BlockBudgetReached { total_bytes, max_bytes } => {
                 Ok(Some(PreparedTransaction::PledgeBudgetReached {
                     total_bytes,

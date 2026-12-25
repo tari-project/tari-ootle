@@ -2,7 +2,8 @@
 //   SPDX-License-Identifier: BSD-3-Clause
 
 use tari_consensus_types::{BlockId, Decision};
-use tari_ootle_common_types::{Epoch, ShardGroup, ValidatorSetHash, displayable::Displayable};
+use tari_engine_types::substate::SubstateId;
+use tari_ootle_common_types::{Epoch, ShardGroup, SubstateVersion, ValidatorSetHash, displayable::Displayable};
 use tari_ootle_transaction::TransactionId;
 use tari_sidechain::FixedHash;
 
@@ -155,6 +156,12 @@ pub enum NoVoteReason {
          {max_bytes}"
     )]
     BlockPledgeBytesExceeded { total_bytes: usize, max_bytes: usize },
+    #[error("Block pledges {substate_id} to foreign shard groups at both version {pledged} and version {requested}")]
+    BlockPledgesConflictingVersions {
+        substate_id: SubstateId,
+        pledged: SubstateVersion,
+        requested: SubstateVersion,
+    },
     #[error(
         "Block loads {total_bytes} bytes of input substates to execute its transactions, exceeding the maximum \
          {max_bytes}"
@@ -258,6 +265,7 @@ impl NoVoteReason {
             Self::BlockExecutionPointsExceeded { .. } => "BlockExecutionPointsExceeded",
             Self::BlockShardOutputBytesExceeded { .. } => "BlockShardOutputBytesExceeded",
             Self::BlockPledgeBytesExceeded { .. } => "BlockPledgeBytesExceeded",
+            Self::BlockPledgesConflictingVersions { .. } => "BlockPledgesConflictingVersions",
             Self::BlockInputLoadBytesExceeded { .. } => "BlockInputLoadBytesExceeded",
             Self::BlockForeignProposalBytesExceeded { .. } => "BlockForeignProposalBytesExceeded",
             Self::ConflictingTransactionProposed { .. } => "ConflictingTransactionProposed",

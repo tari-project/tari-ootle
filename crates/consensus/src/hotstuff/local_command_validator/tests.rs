@@ -123,12 +123,14 @@ struct Script {
     extra_downs: Vec<VersionedSubstateId>,
     /// Substates the execution reports reading at version zero besides the inputs it is given.
     extra_reads: Vec<SubstateId>,
+    /// Inputs the execution reads without writing, besides those that are always read-only.
+    read_inputs: Vec<SubstateId>,
     /// A committed execution settles a fee intent that creates only the receipt.
     fee_intent: bool,
 }
 
-/// Stands in for the engine: a transaction executes as its script says, writing every input it is given that is not
-/// read-only.
+/// Stands in for the engine: a transaction executes as its script says, writing every input it is given that is
+/// neither read-only nor one the script only reads.
 #[derive(Debug, Clone, Default)]
 struct ScriptedExecutor {
     scripts: Arc<Mutex<HashMap<TransactionId, Script>>>,
@@ -162,7 +164,9 @@ impl BlockTransactionExecutor<TestStore> for ScriptedExecutor {
         let inputs = resolved_inputs
             .iter()
             .map(|(requirement, substate)| {
-                let lock_type = if requirement.substate_id().is_read_only() {
+                let is_read =
+                    requirement.substate_id().is_read_only() || script.read_inputs.contains(requirement.substate_id());
+                let lock_type = if is_read {
                     SubstateLockType::Read
                 } else {
                     SubstateLockType::Write
@@ -2686,6 +2690,188 @@ mod local_accept_from_local_prepared {
         assert_voted(&evaluation, TransactionPoolStage::LocalAccepted, true);
         assert_eq!(evaluation.decisions, vec![Decision::Commit]);
         assert_eq!(evaluation.pledge_bytes, proposal.pledge_bytes);
+    }
+}
+
+/// Cross-shard transactions that read one validator fee pool at different versions, because a leader fee deposit
+/// updated the pool in place after the first of them prepared. A block pledge carries one version of each substate, so
+/// one block cannot pledge both.
+mod pledges_of_a_fee_pool_updated_in_place {
+    use super::*;
+
+    struct Readers {
+        replica: Replica,
+        pool: SubstateId,
+        /// The transaction that locked the pool's first version when it prepared in the parent block.
+        first: TransactionId,
+        first_accept: Command,
+        /// The New transaction that reads the version the deposit put up.
+        second: TransactionId,
+        second_prepare: Command,
+    }
+
+    fn readers_either_side_of_a_deposit() -> Readers {
+        let (local, _) = local_and_foreign_halves();
+        let replica = Replica::in_committee(local, 2);
+        let claim_key = RistrettoPublicKeyBytes::default();
+        let pool = replica.add_fee_pool(&claim_key, 1_000);
+        let [first_output, second_output] = foreign_outputs();
+
+        let first = pool_reader(&replica, 1, &pool, first_output);
+        let first_prepare = multishard_atom(&replica.honest_new_multishard_command(&first));
+        assert_pledges_pool_at(&first_prepare, &pool, SubstateVersion::ZERO);
+        replica.prepare_in_parent(&first_prepare);
+        replica.deposit_leader_fee_in_parent(&claim_key, 2_000);
+
+        let second = pool_reader(&replica, 2, &pool, second_output);
+        let second_prepare = replica.honest_new_multishard_command(&second);
+        assert!(second_prepare.is_local_prepare(), "{second_prepare}");
+        assert_pledges_pool_at(&multishard_atom(&second_prepare), &pool, SubstateVersion::new(1));
+
+        Readers {
+            replica,
+            pool,
+            first,
+            first_accept: accept_after(first_prepare),
+            second,
+            second_prepare,
+        }
+    }
+
+    /// Components in the foreign shard group for the readers to create, so that it is output-only for each of them.
+    fn foreign_outputs() -> [SubstateId; 2] {
+        let (_, foreign) = local_and_foreign_halves();
+        let mut outputs = (0x20..=u8::MAX).map(component_id).filter(|id| {
+            foreign.contains(&VersionedSubstateId::new(id.clone(), SubstateVersion::ZERO).to_shard(NUM_PRESHARDS))
+        });
+        [outputs.next().unwrap(), outputs.next().unwrap()]
+    }
+
+    fn pool_reader(replica: &Replica, seed: u64, pool: &SubstateId, output: SubstateId) -> TransactionId {
+        replica.pool_transaction(seed, &[pool], Script {
+            commit: true,
+            read_inputs: vec![pool.clone()],
+            new_outputs: vec![output],
+            ..Default::default()
+        })
+    }
+
+    fn accept_after(prepare: MultiShardAtom) -> Command {
+        let involved = NonZeroU64::new(prepare.evidence.num_shard_groups() as u64).unwrap();
+        Command::LocalAccept(MultiShardAtom {
+            leader_fee: Some(calculate_leader_fee(FEE, exhaust_burn(), involved)),
+            ..prepare
+        })
+    }
+
+    fn assert_pledges_pool_at(atom: &MultiShardAtom, pool: &SubstateId, version: SubstateVersion) {
+        let (local, _) = local_and_foreign_halves();
+        let pledged = atom
+            .evidence
+            .get(&local)
+            .unwrap()
+            .all_pledged_inputs_iter()
+            .find(|(id, _)| *id == pool)
+            .map(|(_, lock)| lock.version);
+        assert_eq!(pledged, Some(version));
+    }
+
+    fn assert_conflicting_versions(evaluation: &Evaluation, pool: &SubstateId, versions: [SubstateVersion; 2]) {
+        assert!(
+            matches!(
+                &evaluation.no_vote,
+                Some(NoVoteReason::BlockPledgesConflictingVersions { substate_id, pledged, requested })
+                    if substate_id == pool && [*pledged, *requested] == versions
+            ),
+            "{:?}",
+            evaluation.no_vote
+        );
+        assert_eq!(evaluation.stages.len(), 1, "only the first command is voted for");
+    }
+
+    #[test]
+    fn a_prepare_and_an_accept_that_pledge_different_versions_are_refused_in_one_block() {
+        let readers = readers_either_side_of_a_deposit();
+        let (v0, v1) = (SubstateVersion::ZERO, SubstateVersion::new(1));
+        let accept = readers.first_accept;
+        let prepare = readers.second_prepare;
+
+        // Either is voted for in a block without the other
+        let evaluation = readers.replica.evaluate(std::slice::from_ref(&accept));
+        assert_voted(&evaluation, TransactionPoolStage::LocalAccepted, true);
+        let evaluation = readers.replica.evaluate(std::slice::from_ref(&prepare));
+        assert_voted(&evaluation, TransactionPoolStage::LocalPrepared, true);
+
+        let evaluation = readers.replica.evaluate(&[accept.clone(), prepare.clone()]);
+        assert_conflicting_versions(&evaluation, &readers.pool, [v0, v1]);
+
+        let evaluation = readers.replica.evaluate(&[prepare, accept]);
+        assert_conflicting_versions(&evaluation, &readers.pool, [v1, v0]);
+    }
+
+    #[test]
+    fn two_accepts_that_pledge_different_versions_are_refused_in_one_block() {
+        let mut readers = readers_either_side_of_a_deposit();
+        readers.replica.extend();
+        readers.replica.store_in_parent(&readers.second_prepare);
+        let second_accept = accept_after(multishard_atom(&readers.second_prepare));
+
+        let evaluation = readers.replica.evaluate(&[readers.first_accept, second_accept]);
+
+        assert_conflicting_versions(&evaluation, &readers.pool, [
+            SubstateVersion::ZERO,
+            SubstateVersion::new(1),
+        ]);
+    }
+
+    /// Whichever of the two the proposer reaches first is in the block. The other is left out and adds nothing to the
+    /// block's pledge.
+    #[test]
+    fn a_proposer_defers_the_transaction_that_would_pledge_a_second_version() {
+        let readers = readers_either_side_of_a_deposit();
+        let replica = &readers.replica;
+        let block = &replica.candidate;
+        for [included, deferred] in [[readers.first, readers.second], [readers.second, readers.first]] {
+            replica
+                .store
+                .with_read_tx(|tx| {
+                    let mut substate_store = PendingSubstateStore::init(tx, block.as_leaf(), NUM_PRESHARDS)?;
+                    let change_set = ProposedBlockChangeSet::new(block.as_leaf());
+                    let sequencer = CommandSequencer::for_proposal(
+                        &replica.manager,
+                        &replica.committee,
+                        block.as_leaf(),
+                        block.epoch(),
+                        block.to_locked_epoch(),
+                        usize::MAX,
+                    );
+                    let mut sequence = |id: &TransactionId| {
+                        let sequencing = sequencer
+                            .sequence(replica.pending_record(id), false, &mut substate_store, &change_set)
+                            .unwrap();
+                        (sequencing, substate_store.pledge_bytes())
+                    };
+
+                    let (sequencing, pledge_bytes) = sequence(&included);
+                    assert!(sequencing.is_ok(), "{sequencing:?}");
+
+                    let (sequencing, pledge_bytes_after) = sequence(&deferred);
+                    assert!(
+                        matches!(
+                            &sequencing,
+                            Err(refusal) if matches!(
+                                &refusal.reason,
+                                NoVoteReason::BlockPledgesConflictingVersions { substate_id, .. }
+                                    if *substate_id == readers.pool
+                            )
+                        ),
+                        "{sequencing:?}"
+                    );
+                    assert_eq!(pledge_bytes_after, pledge_bytes);
+                    Ok::<_, StorageError>(())
+                })
+                .unwrap();
+        }
     }
 }
 

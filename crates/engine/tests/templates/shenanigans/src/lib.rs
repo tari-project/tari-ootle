@@ -366,8 +366,8 @@ mod template {
             let _allocation = CallerContext::allocate_component_address(None);
         }
 
-        /// Calls a victim whose frame leaves an allocation behind, then names that allocation by id and creates a
-        /// component at the address the victim reserved.
+        /// Calls a victim whose frame leaves an allocation behind. The victim's frame fails on exit before the
+        /// subsequent attempt to reference that allocation id can execute.
         pub fn call_then_use_abandoned_allocation(victim: ComponentAddress, allocation_id: u32) -> ComponentAddress {
             let _: () = ComponentManager::get(victim).call("allocate_and_abandon", args![]);
             let component = Component::new(Self::default())

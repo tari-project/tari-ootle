@@ -349,9 +349,10 @@ impl CallScope {
         }
     }
 
-    /// Brings what a caller passed in as arguments into this frame. Buckets and proofs stay the caller's, so this
-    /// frame need not account for them. A proof among them is shown, not held: the frame can read it and nothing
-    /// more. Authority is lent through the caller's authorization window, never through an argument.
+    /// Brings what a caller passed in as arguments into this frame. Buckets, proofs, and address allocations stay
+    /// the caller's, so this frame need not account for them. A proof among them is shown, not held: the frame can
+    /// read it and nothing more. Authority is lent through the caller's authorization window, never through an
+    /// argument.
     pub fn include_refs_in_scope(&mut self, values: &IndexedWellKnownTypes) {
         for addr in values.referenced_substates() {
             // Never able to bring these into scope

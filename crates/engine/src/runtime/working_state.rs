@@ -1853,9 +1853,10 @@ impl<TStore: StateReader> WorkingState<TStore> {
             });
         }
 
-        // A bucket or proof this frame created is either consumed here or named in the return value. One that is
-        // still live and unreturned has no owner, so it fails the call. An emptied bucket carries nothing and is
-        // tolerated, matching `validate_finalized`, so that the transaction has one rule for it rather than two.
+        // A bucket, proof, or address allocation this frame created is either consumed here or named in the return
+        // value. One that is still live and unreturned has no owner, so it fails the call. An emptied bucket carries
+        // nothing and is tolerated, matching `validate_finalized`, so that the transaction has one rule for it rather
+        // than two.
         let returned_buckets = returned.bucket_ids().iter().collect::<HashSet<_>>();
         let dangling_buckets = scope
             .buckets_owed()

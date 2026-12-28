@@ -216,13 +216,14 @@ pub struct OotleResult {
 
 // --- Envelope constructors ----------------------------------------------------------------------
 
-/// Allocates a heap C string. An interior NUL (which `CString::new` rejects) collapses to `""` rather
-/// than failing — these strings are facade-controlled JSON/codes/messages and never legitimately hold
-/// a NUL, so this is purely defensive.
+/// Allocates a heap C string. Any interior NUL (for example from a JSON-unescaped `\u0000` echoed
+/// in a parse error) is escaped as `\u0000` so the C string keeps its diagnostic text.
 fn to_c_string(s: &str) -> *mut c_char {
     match CString::new(s) {
         Ok(c) => c.into_raw(),
-        Err(_) => CString::new("").expect("empty string is always valid").into_raw(),
+        Err(_) => CString::new(s.replace('\0', "\\u0000"))
+            .expect("sanitized string contains no interior NUL")
+            .into_raw(),
     }
 }
 

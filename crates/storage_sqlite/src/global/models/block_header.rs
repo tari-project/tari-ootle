@@ -20,7 +20,7 @@
 //   WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //   USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use tari_ootle_common_types::Epoch;
+use tari_ootle_common_types::{Epoch, sql_to_u64};
 use tari_ootle_storage::{global, time};
 
 use crate::{error::SqliteStorageError, global::schema::block_headers};
@@ -42,8 +42,8 @@ impl TryFrom<BlockHeaderModel> for global::BlockHeaderModel {
 
     fn try_from(value: BlockHeaderModel) -> Result<Self, Self::Error> {
         Ok(Self {
-            epoch: Epoch(value.epoch as u64),
-            height: value.height as u64,
+            epoch: Epoch(sql_to_u64(value.epoch)),
+            height: sql_to_u64(value.height),
             block_hash: value
                 .block_hash
                 .try_into()

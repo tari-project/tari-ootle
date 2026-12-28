@@ -14,11 +14,11 @@ use std::{
 
 use ootle_byte_type::ToByteType;
 use tari_consensus::messages::HotstuffMessage;
-use tari_consensus_types::{Decision, LastExecuted};
+use tari_consensus_types::{BlockId, Decision, LastExecuted};
 use tari_ootle_common_types::{Epoch, NodeHeight, optional::Optional};
 use tari_ootle_storage::{
     StateStore,
-    consensus_models::{BookkeepingModel, LivenessState, LivenessThresholds, ValidatorConsensusStats},
+    consensus_models::{Block, BookkeepingModel, LivenessState, LivenessThresholds, ValidatorConsensusStats},
 };
 
 use crate::support::{MessageFilter, Test, TestAddress, TestVnDestination, helpers, logging::setup_logger};
@@ -54,8 +54,8 @@ fn stats_for(test: &Test, observer: &str, subject: &TestAddress) -> ValidatorCon
         .unwrap_or_default()
 }
 
-/// The state as of what `observer` has committed, which is what leader selection reads (three views
-/// further back, so the test reads it slightly ahead of the views it decides).
+/// The state as of what `observer` has committed, which is what leader selection reads (at least three
+/// views further back, so the test reads it slightly ahead of the views it decides).
 fn liveness_state_of(
     test: &Test,
     observer: &str,
@@ -303,4 +303,126 @@ async fn adjacent_suspended_validators_are_both_skipped() {
 
     test.stop();
     test.assert_clean_shutdown_except(&[first, second]).await;
+}
+
+/// Which messages reach whom in
+/// [`a_proposal_seen_by_part_of_the_committee_after_a_dummy_gap_does_not_split_it`].
+#[derive(Default)]
+struct PartialDelivery {
+    is_armed: bool,
+    /// The height of the absent validator's proposal that nobody sees, which leaves a dummy block that
+    /// suspends it.
+    missed: Option<NodeHeight>,
+    /// Its next proposal, which only part of the committee sees and which never gets a certificate.
+    partial: Option<BlockId>,
+    partial_height: Option<NodeHeight>,
+}
+
+impl PartialDelivery {
+    /// Whether a proposal of `block` from the absent validator reaches `to`.
+    fn delivers_proposal(&mut self, block: &Block, to: &TestAddress, starved: &TestAddress) -> bool {
+        let missed = *self.missed.get_or_insert(block.height());
+        if block.height() == missed {
+            return false;
+        }
+        let partial = *self.partial.get_or_insert(*block.id());
+        self.partial_height.get_or_insert(block.height());
+        *block.id() != partial || to != starved
+    }
+
+    fn is_partial(&self, block_id: &BlockId) -> bool {
+        self.partial.as_ref() == Some(block_id)
+    }
+}
+
+/// A validator that misses the view that suspends it and then shows its next proposal to only part
+/// of the committee, voting for it nowhere, leaves the nodes that saw the proposal having committed
+/// through the dummy block and the rest not. Every node still holds the blocks the next proposal is
+/// justified by, so all of them pick its leader from the same liveness state and keep committing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proposal_seen_by_part_of_the_committee_after_a_dummy_gap_does_not_split_it() {
+    setup_logger();
+    let thresholds = LivenessThresholds {
+        suspend_after_missed: 1,
+        ..STAYS_SUSPENDED
+    };
+    let absent = TestAddress::new("4");
+    // Validator 3 leads the view two after each of the absent validator's, so it proposes the block that
+    // follows the timeout. A starved proposer commits through the dummy block by processing its own
+    // proposal, so the starved validator is one that does not.
+    let starved = TestAddress::new("2");
+    let state = Arc::new(std::sync::Mutex::new(PartialDelivery::default()));
+
+    let filter: MessageFilter = {
+        let (absent, starved, state) = (absent.clone(), starved.clone(), state.clone());
+        Box::new(move |from, to, msg| {
+            let mut state = state.lock().unwrap();
+            if !state.is_armed {
+                return true;
+            }
+            // The partially delivered block never reaches the starved validator by catch-up either, as
+            // when it has been pruned as an orphan by the time that validator asks for it.
+            if let HotstuffMessage::CatchUpPage(page) = msg {
+                return *to != starved ||
+                    page.blocks
+                        .iter()
+                        .chain(&page.leaf)
+                        .all(|proposal| !state.is_partial(proposal.block.id()));
+            }
+            if *from != absent {
+                return true;
+            }
+            // The absent validator withholds every vote for its partially delivered block, including the
+            // one a NEWVIEW carries, so that block never reaches a quorum.
+            match msg {
+                HotstuffMessage::Proposal(proposal) => state.delivers_proposal(&proposal.block, to, &starved),
+                HotstuffMessage::Vote(vote) => !state.is_partial(&vote.vote.block_id),
+                HotstuffMessage::NewView(new_view) => new_view
+                    .last_vote
+                    .as_ref()
+                    .is_none_or(|vote| !state.is_partial(&vote.block_id)),
+                _ => true,
+            }
+        })
+    };
+    let mut test = start_test_with_filter(vec!["1", "2", "3", "4"], thresholds, Some(filter)).await;
+
+    test.start_epoch(Epoch(1)).await;
+    commit_a_block(&mut test).await;
+    state.lock().unwrap().is_armed = true;
+
+    while state.lock().unwrap().partial.is_none() {
+        let height = commit_a_block(&mut test).await;
+        assert!(
+            height < NodeHeight(40),
+            "{absent} did not propose twice after {height} committed blocks"
+        );
+    }
+
+    let partial = state
+        .lock()
+        .unwrap()
+        .partial_height
+        .expect("set with the partial block");
+    while committed_by(&test, "1") < partial + NodeHeight(10) {
+        commit_a_block(&mut test).await;
+    }
+    for observer in ["1", "2", "3"] {
+        let committed = committed_by(&test, observer);
+        assert!(
+            committed > partial,
+            "validator {observer} stopped committing at {committed}, below the partially delivered block at {partial}",
+        );
+    }
+
+    test.stop();
+    test.assert_clean_shutdown().await;
+}
+
+fn committed_by(test: &Test, observer: &str) -> NodeHeight {
+    test.validators()[&TestAddress::new(observer)]
+        .state_store()
+        .with_read_tx(|tx| LastExecuted::get(tx, Epoch(1)))
+        .unwrap()
+        .height
 }

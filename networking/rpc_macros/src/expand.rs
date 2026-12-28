@@ -104,7 +104,10 @@ impl TraitInfoCollector {
             return Err(syn_error!(node, "Missing #[rpc(...)] attribute on method `{}`", ident));
         };
         if let Some(extra) = rpc_attrs.get(1) {
-            return Err(syn_error!(extra, "only one #[rpc(...)] attribute is allowed per method"));
+            return Err(syn_error!(
+                extra,
+                "only one #[rpc(...)] attribute is allowed per method"
+            ));
         }
 
         let mut has_method = false;
@@ -385,7 +388,8 @@ mod tests {
         };
         let err = parse_method(item).unwrap_err();
         assert!(
-            err.to_string().contains("only one #[rpc(...)] attribute is allowed per method"),
+            err.to_string()
+                .contains("only one #[rpc(...)] attribute is allowed per method"),
             "{err}"
         );
     }
@@ -397,7 +401,10 @@ mod tests {
             async fn foo(&self, req: Request<u32>) -> Result<Response<u32>, RpcStatus>;
         };
         let err = parse_method(item).unwrap_err();
-        assert!(err.to_string().contains("`method` is specified more than once"), "{err}");
+        assert!(
+            err.to_string().contains("`method` is specified more than once"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -407,6 +414,10 @@ mod tests {
             async fn foo(self, req: Request<u32>) -> Result<Response<u32>, RpcStatus>;
         };
         let err = parse_method(item).unwrap_err();
-        assert!(err.to_string().contains("Method receiver must be an immutable reference"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("Method receiver must be an immutable reference"),
+            "{err}"
+        );
     }
 }

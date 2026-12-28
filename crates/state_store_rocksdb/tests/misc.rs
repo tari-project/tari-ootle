@@ -182,7 +182,7 @@ fn miscellaneous_rocksdb() {
             epoch: 0,
             epoch_hash: Default::default(),
             shard_group: tari_sidechain::ShardGroup {
-                start: 0,
+                start: 1,
                 end_inclusive: 1,
             },
             proposed_by: Default::default(),

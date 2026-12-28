@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use tari_engine_types::{Utxo, encoded::Encoded};
 use tari_indexer_client::types::{UtxoBurnt, UtxoSpent, UtxoUnspent, WalletUtxoUpdate};
-use tari_ootle_common_types::{StateVersion, SubstateVersion};
+use tari_ootle_common_types::{StateVersion, SubstateVersion, sql_to_u64};
 use tari_ootle_storage::{StorageError, time::PrimitiveDateTime};
 use tari_template_lib_types::{
     ResourceAddress,
@@ -67,18 +67,18 @@ impl UtxoRecord {
                 // Spent or burnt
                 if self.is_burnt {
                     Ok((
-                        StateVersion::new(self.state_version as u64),
+                        StateVersion::new(sql_to_u64(self.state_version)),
                         WalletUtxoUpdate::Burnt(UtxoBurnt {
                             id,
-                            version: SubstateVersion::new(self.version as u64),
+                            version: SubstateVersion::new(sql_to_u64(self.version)),
                         }),
                     ))
                 } else {
                     Ok((
-                        StateVersion::new(self.state_version as u64),
+                        StateVersion::new(sql_to_u64(self.state_version)),
                         WalletUtxoUpdate::Spent(UtxoSpent {
                             id,
-                            version: SubstateVersion::new(self.version as u64),
+                            version: SubstateVersion::new(sql_to_u64(self.version)),
                         }),
                     ))
                 }
@@ -93,7 +93,7 @@ impl UtxoRecord {
                 let tag = UtxoTag::new(tag as u32);
 
                 Ok((
-                    StateVersion::new(self.state_version as u64),
+                    StateVersion::new(sql_to_u64(self.state_version)),
                     WalletUtxoUpdate::Unspent(UtxoUnspent { public_nonce, tag }),
                 ))
             },

@@ -4556,7 +4556,7 @@ mod free_test_coins_tests {
                 SubstateId::Vault(vault_id),
                 Substate::new(
                     SubstateVersion::ZERO,
-                    Vault::new(ResourceContainer::public_fungible(TARI_TOKEN, 1000u64)).into(),
+                    Vault::new(ResourceContainer::public_fungible(TARI_TOKEN, 1000u64)),
                 ),
             );
             scanner

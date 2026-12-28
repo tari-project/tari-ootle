@@ -37,7 +37,7 @@ import { useTheme } from "@mui/material/styles";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import useMediaQuery from "@mui/material/useMediaQuery";
-import { WalletKit } from "@reown/walletkit";
+import { type IWalletKit, WalletKit } from "@reown/walletkit";
 import useAccountStore from "@store/accountStore";
 import {
   accountsCreateFreeTestCoins,
@@ -88,7 +88,7 @@ const ConnectorDialog = () => {
 
   const [web3wallet, setWeb3wallet] = useState<any | undefined>();
 
-  async function createWallet(): Promise<WalletKit> {
+  async function createWallet(): Promise<IWalletKit> {
     const core = new Core({ projectId });
     const wallet = await WalletKit.init({
       core,

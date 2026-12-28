@@ -1,6 +1,7 @@
 //   Copyright 2023 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
+use tari_ootle_common_types::sql_to_u64;
 use tari_ootle_wallet_sdk::{models::ConfidentialOutputModel, storage::WalletStorageError};
 use tari_template_lib_types::{
     EncryptedData,
@@ -58,7 +59,7 @@ impl ConfidentialOutput {
                     details: "Corrupt db: invalid hex representation".to_string(),
                 }
             })?,
-            value: (self.value as u64).into(),
+            value: sql_to_u64(self.value).into(),
             sender_public_nonce: self
                 .sender_public_nonce
                 .map(|nonce| RistrettoPublicKeyBytes::from_hex(&nonce))
@@ -99,6 +100,7 @@ impl ConfidentialOutput {
 
 #[cfg(test)]
 mod tests {
+    use tari_ootle_common_types::u64_to_sql;
     use tari_ootle_wallet_sdk::models::KeyId;
     use tari_template_lib_types::{ComponentAddress, ObjectKey, VaultId};
     use time::macros::datetime;
@@ -137,7 +139,7 @@ mod tests {
         let model = valid.try_into_output(&account, &vault).unwrap();
         assert_eq!(model.value, 500u64);
 
-        let (max_val, account, vault) = sample_confidential_output(u64::MAX as i64);
+        let (max_val, account, vault) = sample_confidential_output(u64_to_sql(u64::MAX));
         let model = max_val.try_into_output(&account, &vault).unwrap();
         assert_eq!(model.value, u64::MAX);
     }

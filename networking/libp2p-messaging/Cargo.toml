@@ -25,4 +25,4 @@ futures = { workspace = true }
 [features]
 default = []
 prost = ["dep:prost"]
-metrics = ["prometheus-client"]
+metrics = ["prometheus-client", "libp2p/metrics"]

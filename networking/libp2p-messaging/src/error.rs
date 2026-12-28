@@ -21,6 +21,7 @@ pub enum Error {
     ProtocolNegotiationFailed(io::Error),
     ProtocolNotSupported,
     ChannelClosed,
+    StreamLimitReached { max: usize },
 }
 
 impl Display for Error {
@@ -36,6 +37,7 @@ impl Display for Error {
             Self::ProtocolNegotiationFailed(err) => write!(f, "Protocol negotiation with the peer failed: {err}"),
             Self::ProtocolNotSupported => write!(f, "Protocol not supported"),
             Self::ChannelClosed => write!(f, "Channel closed"),
+            Self::StreamLimitReached { max } => write!(f, "Outbound stream limit of {max} per peer reached"),
         }
     }
 }

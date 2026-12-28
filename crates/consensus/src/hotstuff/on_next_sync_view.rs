@@ -90,13 +90,16 @@ impl<TConsensusSpec: ConsensusSpec> OnNextSyncViewHandler<TConsensusSpec> {
             // 2f+1 and the view is lost. That is accepted: it costs one more timeout, the next view
             // re-rolls the anchor, and there is nothing every sender agrees on at a timeout to
             // anchor on instead.
-            let skip_set = LeaderSkipSet::load_for_justify(
+            let skip_set = LeaderSkipSet::load_for_certificate(
                 tx,
-                epoch,
-                high_pc.height(),
+                &high_pc,
                 local_committee,
                 &self.config.consensus_constants.liveness_thresholds(),
-            )?;
+            )?
+            .ok_or_else(|| StorageError::NotFound {
+                item: "High PC block",
+                key: high_pc.calculate_block_id().to_string(),
+            })?;
             let (next_leader, _) = skip_set.effective_leader(&self.leader_strategy, local_committee, timeout_height);
             let last_sent_vote = LastSentVote::get(tx, epoch)
                 .optional()?

@@ -28,6 +28,7 @@ pub mod shard;
 mod shard_group;
 mod shard_state_versions;
 pub mod signature;
+mod sqlite_int;
 mod state_version;
 mod substate_address;
 pub mod substate_type;
@@ -50,6 +51,7 @@ pub use node_height::NodeHeight;
 pub use num_preshards::*;
 pub use shard_group::*;
 pub use shard_state_versions::*;
+pub use sqlite_int::*;
 pub use state_version::*;
 pub use substate_address::*;
 // Re-export

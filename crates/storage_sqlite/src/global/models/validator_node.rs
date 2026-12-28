@@ -20,7 +20,7 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use tari_ootle_common_types::{Epoch, NodeAddressable, SubstateAddress, VotePower};
+use tari_ootle_common_types::{Epoch, NodeAddressable, SubstateAddress, VotePower, sql_to_u64};
 use tari_ootle_storage::global::models::ValidatorNode;
 use tari_template_lib::types::crypto::RistrettoPublicKeyBytes;
 
@@ -54,8 +54,8 @@ impl<TAddr: NodeAddressable> TryFrom<DbValidatorNode> for ValidatorNode<TAddr> {
             public_key: RistrettoPublicKeyBytes::from_bytes(&vn.public_key).map_err(|_| {
                 SqliteStorageError::MalformedDbData(format!("Invalid public key in validator node record id={}", vn.id))
             })?,
-            start_epoch: Epoch(vn.start_epoch as u64),
-            end_epoch: vn.end_epoch.map(|e| Epoch(e as u64)),
+            start_epoch: Epoch(sql_to_u64(vn.start_epoch)),
+            end_epoch: vn.end_epoch.map(|e| Epoch(sql_to_u64(e))),
             fee_claim_public_key: RistrettoPublicKeyBytes::from_bytes(&vn.fee_claim_public_key).map_err(|_| {
                 SqliteStorageError::MalformedDbData(format!(
                     "Invalid fee claim public key in validator node record id={}",

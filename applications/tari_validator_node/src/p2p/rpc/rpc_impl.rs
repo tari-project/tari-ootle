@@ -1857,7 +1857,7 @@ mod tests {
     }
 
     fn node_group() -> ShardGroup {
-        ShardGroup::new(0, 255)
+        ShardGroup::new(1, 255)
     }
 
     /// A store holding only the checkpoint of an end-of-epoch block of `shard_group` at `epoch`: the block itself is
@@ -1929,7 +1929,7 @@ mod tests {
     /// root commits.
     #[test]
     fn an_end_block_of_another_shard_group_anchors_nothing() {
-        let (_dir, store) = store_with_checkpoint(4, ShardGroup::new(0, 127));
+        let (_dir, store) = store_with_checkpoint(4, ShardGroup::new(1, 127));
         assert!(anchor_for(&store, 5, Some(node_group())).is_none());
         assert!(
             anchor_for(&store, 5, None).is_none(),

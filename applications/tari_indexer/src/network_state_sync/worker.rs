@@ -4124,7 +4124,7 @@ mod tests {
                     epoch,
                     epoch_hash: FixedHash::zero(),
                     shard_group: tari_sidechain::ShardGroup {
-                        start: 0,
+                        start: 1,
                         end_inclusive: 255,
                     },
                     proposed_by: Default::default(),

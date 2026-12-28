@@ -64,6 +64,7 @@ log4rs = { workspace = true, features = [
 mime_guess = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true, features = ["aws-lc-rs"] }
 serde = { workspace = true, default-features = true }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 thiserror = { workspace = true }
@@ -76,7 +77,7 @@ tokio = { workspace = true, features = [
 ] }
 tower-http = { workspace = true, features = ["cors", "trace"] }
 url = { workspace = true }
-webrtc = "0.14.0"
+webrtc = "0.17.5"
 # `danger-credential-internals` exposes a stored passkey's signature counter, which login checks.
 webauthn-rs = { workspace = true, features = ["danger-credential-internals"] }
 uuid = { workspace = true }
@@ -104,6 +105,8 @@ windows-native-keyring-store = { workspace = true }
 # assert against the real network ceiling rather than drifting from a hand-copied number.
 serde-saphyr = { workspace = true }
 tari_consensus = { workspace = true }
+tari_indexer_client = { workspace = true, default-features = false }
+tari_ootle_light_client = { workspace = true, features = ["test-fixtures"] }
 tari_utilities = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

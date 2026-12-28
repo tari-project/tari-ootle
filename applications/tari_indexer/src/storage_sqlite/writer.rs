@@ -20,7 +20,15 @@ use tari_engine_types::{
 };
 use tari_indexer_client::types::TransactionSource;
 use tari_indexer_lib::substate_cache::{FetchWatermark, SubstateCacheEntryRef, caches_nonexistence};
-use tari_ootle_common_types::{Epoch, StateVersion, displayable::Displayable, optional::Optional, shard::Shard};
+use tari_ootle_common_types::{
+    Epoch,
+    StateVersion,
+    displayable::Displayable,
+    optional::Optional,
+    shard::Shard,
+    sql_to_u64,
+    u64_to_sql,
+};
 use tari_ootle_storage::{
     StorageError,
     consensus_models::{EpochCheckpoint, SubstateData},
@@ -159,16 +167,16 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
                     let insert = UtxoRecordInsert {
                         commitment,
                         public_nonce: Some(serialize_hex(unspent.utxo_output.output.public_nonce)),
-                        version: unspent.version.as_u64() as i64,
+                        version: u64_to_sql(unspent.version.as_u64()),
                         utxo: Some(encode_committed(&Utxo {
                             output: Some(unspent.utxo_output.clone()),
                             is_frozen: unspent.is_frozen,
                         })?),
                         shard: unspent.shard.as_u32() as i32,
                         resource_address,
-                        state_version: unspent.state_version.as_u64() as i64,
+                        state_version: u64_to_sql(unspent.state_version.as_u64()),
                         utxo_tag: Some(unspent.utxo_output.tag.value() as i32),
-                        epoch: epoch.as_u64() as i64,
+                        epoch: u64_to_sql(epoch.as_u64()),
                         is_spent: false,
                         is_burnt: false,
                     };
@@ -187,11 +195,11 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
                     let resource_address = spent.address.resource_address().to_string();
                     let commitment = spent.address.id().to_commitment_hex_string();
                     let update = UtxoRecordUpdate {
-                        epoch: Some(epoch.as_u64() as i64),
+                        epoch: Some(u64_to_sql(epoch.as_u64())),
                         // Prune the UTXO data for spent outputs
                         utxo: Some(None),
                         // Update to deleted state version
-                        state_version: Some(spent.state_version.as_u64() as i64),
+                        state_version: Some(u64_to_sql(spent.state_version.as_u64())),
                         is_spent: Some(true),
                         is_burnt: Some(is_burnt),
                     };
@@ -200,7 +208,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
                     let num_updated = diesel::update(utxos::table)
                         .filter(utxos::resource_address.eq(&resource_address))
                         .filter(utxos::commitment.eq(&commitment))
-                        .filter(utxos::version.eq(spent.version.as_u64() as i64))
+                        .filter(utxos::version.eq(u64_to_sql(spent.version.as_u64())))
                         .set(update)
                         .execute(self.connection())
                         .map_err(|e| StorageError::general(OPERATION, format!("update error: {e}")))?;
@@ -210,13 +218,13 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
                         let tombstone = UtxoRecordInsert {
                             commitment,
                             public_nonce: None,
-                            version: spent.version.as_u64() as i64,
+                            version: u64_to_sql(spent.version.as_u64()),
                             shard: spent.shard.as_u32() as i32,
                             resource_address,
-                            state_version: spent.state_version.as_u64() as i64,
+                            state_version: u64_to_sql(spent.state_version.as_u64()),
                             utxo: None,
                             utxo_tag: None,
-                            epoch: epoch.as_u64() as i64,
+                            epoch: u64_to_sql(epoch.as_u64()),
                             is_spent: true,
                             is_burnt,
                         };
@@ -244,7 +252,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
         {
             return Ok(());
         }
-        let version = state_version.as_u64() as i64;
+        let version = u64_to_sql(state_version.as_u64());
         diesel::insert_into(utxo_tombstone_horizons::table)
             .values((
                 utxo_tombstone_horizons::shard.eq(shard.as_u32() as i32),
@@ -266,8 +274,8 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
         diesel::insert_into(staged_versions::table)
             .values((
                 staged_versions::shard.eq(shard.as_u32() as i32),
-                staged_versions::state_version.eq(accumulator.state_version.as_u64() as i64),
-                staged_versions::epoch.eq(accumulator.epoch.as_u64() as i64),
+                staged_versions::state_version.eq(u64_to_sql(accumulator.state_version.as_u64())),
+                staged_versions::epoch.eq(u64_to_sql(accumulator.epoch.as_u64())),
                 staged_versions::transition_acc.eq(accumulator.transition_acc.as_slice()),
                 staged_versions::streamed_by.eq(&accumulator.streamed_by),
                 staged_versions::batch.eq(&version.batch),
@@ -285,7 +293,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
             diesel::insert_into(checkpoint_shard_leaves::table)
                 .values((
                     checkpoint_shard_leaves::shard.eq(leaf.shard.as_u32() as i32),
-                    checkpoint_shard_leaves::state_version.eq(leaf.state_version.as_u64() as i64),
+                    checkpoint_shard_leaves::state_version.eq(u64_to_sql(leaf.state_version.as_u64())),
                     checkpoint_shard_leaves::transition_acc.eq(leaf.transition_acc.as_slice()),
                 ))
                 .on_conflict_do_nothing()
@@ -306,7 +314,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
         diesel::delete(
             checkpoint_shard_leaves::table
                 .filter(checkpoint_shard_leaves::shard.eq(shard.as_u32() as i32))
-                .filter(checkpoint_shard_leaves::state_version.le(state_version.as_u64() as i64)),
+                .filter(checkpoint_shard_leaves::state_version.le(u64_to_sql(state_version.as_u64()))),
         )
         .execute(self.connection())
         .map_err(|e| StorageError::general(OPERATION, e))?;
@@ -326,7 +334,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
         diesel::delete(
             staged_versions::table
                 .filter(staged_versions::shard.eq(shard.as_u32() as i32))
-                .filter(staged_versions::state_version.le(state_version.as_u64() as i64)),
+                .filter(staged_versions::state_version.le(u64_to_sql(state_version.as_u64()))),
         )
         .execute(self.connection())
         .map_err(|e| StorageError::general(OPERATION, e))?;
@@ -363,7 +371,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
             diesel::insert_into(snapshot_substates::table)
                 .values((
                     snapshot_substates::shard.eq(shard.as_u32() as i32),
-                    snapshot_substates::epoch.eq(substate.epoch.as_u64() as i64),
+                    snapshot_substates::epoch.eq(u64_to_sql(substate.epoch.as_u64())),
                     snapshot_substates::leaf_key.eq(substate.leaf_key.bytes.as_slice()),
                     snapshot_substates::substate.eq(&substate.substate),
                 ))
@@ -393,7 +401,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
             .map(|c| c.template_address().to_string());
         let new_substate = NewSubstate {
             address: substate.substate_id.to_string(),
-            version: substate.version.as_u64() as i64,
+            version: u64_to_sql(substate.version.as_u64()),
             data: substate
                 .value
                 .value()
@@ -464,7 +472,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
                     transaction_receipts::address.eq(&receipt_addr_hex),
                     transaction_receipts::data.eq(encode_committed(&receipt)?),
                     transaction_receipts::outcome.eq(receipt.outcome.to_string()),
-                    transaction_receipts::total_fees_paid.eq(receipt.fee_receipt.total_fees_paid() as i64),
+                    transaction_receipts::total_fees_paid.eq(u64_to_sql(receipt.fee_receipt.total_fees_paid())),
                     transaction_receipts::epoch.eq(encode_retention_epoch(receipt.epoch)),
                 ))
                 .on_conflict(transaction_receipts::address)
@@ -477,10 +485,15 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
             }
 
             // The receipt carries the epoch the transaction committed in, which supersedes the
-            // max_epoch recorded at submission as the retention key. Most synced receipts belong to
+            // max_epoch recorded at submission as the retention key, and clears any mempool
+            // rejection recorded for an earlier attempt. Most synced receipts belong to
             // transactions submitted elsewhere and match no local row.
             diesel::update(transactions::table.filter(transactions::transaction_id.eq(&receipt_addr_hex)))
-                .set(transactions::retention_epoch.eq(encode_retention_epoch(receipt.epoch)))
+                .set((
+                    transactions::retention_epoch.eq(encode_retention_epoch(receipt.epoch)),
+                    transactions::rejected_reason.eq(None::<String>),
+                    transactions::rejected_at.eq(None::<PrimitiveDateTime>),
+                ))
                 .execute(self.connection())
                 .map_err(|e| StorageError::general(OPERATION, e))?;
 
@@ -586,10 +599,23 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
     }
 
     fn set_transaction_rejected(&mut self, transaction_id: TransactionId, reason: &str) -> Result<(), StorageError> {
-        use crate::storage_sqlite::schema::transactions;
+        use crate::storage_sqlite::schema::{transaction_receipts, transactions};
+
+        let tx_id_hex = serialize_hex(transaction_id);
+        // A transaction with a committed receipt cannot become rejected on a late resubmission.
+        let has_receipt = diesel::select(dsl::exists(
+            transaction_receipts::table.filter(transaction_receipts::address.eq(&tx_id_hex)),
+        ))
+        .get_result::<bool>(self.connection())
+        .map_err(|e| StorageError::QueryError {
+            reason: format!("set_transaction_rejected: {e}"),
+        })?;
+        if has_receipt {
+            return Ok(());
+        }
 
         diesel::update(transactions::table)
-            .filter(transactions::transaction_id.eq(serialize_hex(transaction_id)))
+            .filter(transactions::transaction_id.eq(&tx_id_hex))
             .set((
                 transactions::rejected_reason.eq(reason),
                 transactions::rejected_at.eq(diesel::dsl::now),
@@ -720,7 +746,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
         // versions rather than in SQL.
         let mut horizons = HashMap::<Shard, StateVersion>::new();
         for &(_, shard, state_version) in &rows {
-            let state_version = StateVersion::new(state_version as u64);
+            let state_version = StateVersion::new(sql_to_u64(state_version));
             horizons
                 .entry(Shard::from(shard as u32))
                 .and_modify(|horizon| *horizon = (*horizon).max(state_version))
@@ -747,7 +773,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
             .expect("shard group should be valid");
         diesel::insert_into(epoch_checkpoints::table)
             .values((
-                epoch_checkpoints::epoch.eq(epoch_checkpoint.epoch().as_u64() as i64),
+                epoch_checkpoints::epoch.eq(u64_to_sql(epoch_checkpoint.epoch().as_u64())),
                 epoch_checkpoints::shard_group.eq(shard_group.to_parsable_string()),
                 epoch_checkpoints::shard_start.eq(shard_group.start().as_u32() as i32),
                 epoch_checkpoints::shard_end.eq(shard_group.end().as_u32() as i32),
@@ -849,7 +875,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
         use crate::storage_sqlite::schema::{substate_cache, substate_cache_invalidations};
 
         let id = substate_id.to_string();
-        let version = entry.version.map(|v| v.as_u64() as i64);
+        let version = entry.version.map(|v| u64_to_sql(v.as_u64()));
 
         // Nothing journals a first creation for a substate outside `caches_nonexistence`, so a
         // record here that one does not exist could never be retracted and would stand until it
@@ -876,7 +902,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
             .map_err(|e| StorageError::general(OPERATION, e))?;
 
         if let Some((invalidated_at_version, observed_version, observed_version_spent)) = journalled {
-            if invalidated_at_version as u64 > watermark.as_u64() {
+            if sql_to_u64(invalidated_at_version) > watermark.as_u64() {
                 debug!(
                     target: LOG_TARGET,
                     "Discarding cache write for {substate_id} v{}: its shard advanced past the fetch",
@@ -954,7 +980,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
                 substate_cache::version.eq(version),
                 substate_cache::verified.eq(entry.verified),
                 substate_cache::substate_result.eq(&encoded),
-                substate_cache::cached_at.eq(entry.cached_at as i64),
+                substate_cache::cached_at.eq(u64_to_sql(entry.cached_at)),
             ))
             .on_conflict(substate_cache::substate_id)
             .do_update()
@@ -962,7 +988,7 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
                 substate_cache::version.eq(version),
                 substate_cache::verified.eq(entry.verified),
                 substate_cache::substate_result.eq(&encoded),
-                substate_cache::cached_at.eq(entry.cached_at as i64),
+                substate_cache::cached_at.eq(u64_to_sql(entry.cached_at)),
             ))
             .execute(self.connection())
             .map_err(|e| StorageError::general(OPERATION, e))?;
@@ -1049,14 +1075,14 @@ impl IndexerStoreWriteTransaction for SqliteStoreWriteTransaction<'_> {
         const RING_SIZE: i64 = 16;
         use crate::storage_sqlite::schema::verified_state_roots;
 
-        let epoch = root.epoch.as_u64() as i64;
+        let epoch = u64_to_sql(root.epoch.as_u64());
         let shard_group = root.shard_group.to_parsable_string();
 
         let inserted = diesel::insert_into(verified_state_roots::table)
             .values(NewVerifiedStateRoot {
                 epoch,
                 shard_group: shard_group.clone(),
-                block_height: root.height.as_u64() as i64,
+                block_height: u64_to_sql(root.height.as_u64()),
                 block_hash: serialize_hex(root.block_hash),
                 state_merkle_root: serialize_hex(root.state_merkle_root),
             })
@@ -1135,7 +1161,7 @@ impl SqliteStoreWriteTransaction<'_> {
         const OPERATION: &str = "substate_cache_proof_put";
         use crate::storage_sqlite::schema::substate_cache_proofs;
 
-        let proof_epoch = proof.proof_epoch as i64;
+        let proof_epoch = u64_to_sql(proof.proof_epoch);
         diesel::insert_into(substate_cache_proofs::table)
             .values((
                 substate_cache_proofs::substate_id.eq(id),
@@ -1172,7 +1198,7 @@ impl SqliteStoreWriteTransaction<'_> {
             retired += diesel::delete(
                 substate_cache::table
                     .filter(substate_cache::substate_id.eq(&id))
-                    .filter(substate_cache::version.le(retires_up_to.as_u64() as i64)),
+                    .filter(substate_cache::version.le(u64_to_sql(retires_up_to.as_u64()))),
             )
             .execute(self.connection())
             .map_err(|e| StorageError::general(OPERATION, e))?;
@@ -1191,15 +1217,15 @@ impl SqliteStoreWriteTransaction<'_> {
         diesel::insert_into(substate_cache_invalidations::table)
             .values((
                 substate_cache_invalidations::substate_id.eq(&id),
-                substate_cache_invalidations::state_version.eq(state_version.as_u64() as i64),
-                substate_cache_invalidations::substate_version.eq(invalidation.observed_version().as_u64() as i64),
+                substate_cache_invalidations::state_version.eq(u64_to_sql(state_version.as_u64())),
+                substate_cache_invalidations::substate_version.eq(u64_to_sql(invalidation.observed_version().as_u64())),
                 substate_cache_invalidations::spent.eq(invalidation.is_observed_version_spent()),
                 substate_cache_invalidations::invalidated_at.eq(now),
             ))
             .on_conflict(substate_cache_invalidations::substate_id)
             .do_update()
             .set((
-                substate_cache_invalidations::state_version.eq(state_version.as_u64() as i64),
+                substate_cache_invalidations::state_version.eq(u64_to_sql(state_version.as_u64())),
                 // A floor only ever rises. The transitions of one batch arrive in no stated order,
                 // and a destroy of the version below a creation must not lower what the creation
                 // showed.

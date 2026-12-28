@@ -2231,6 +2231,7 @@ fn multi_lock_finalize_merges_revealed_spends_on_same_vault_without_underflow() 
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn lock_finalize_after_account_refresh_attributes_scan_and_preserves_newer_vault_version() {
     let (store, first_vault, _, first_resource, _) = setup_store();
     let stealth_resource = resource_address(3);

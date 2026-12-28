@@ -216,7 +216,8 @@ fn rollback_delete_after_epoch_cleans_indices_and_epoch_scoped_tables() {
     )
     .unwrap();
     let pool = tx.transaction_pool_get_all(10).unwrap();
-    tx.transactions_finalize_all(Epoch(1), pool.iter()).unwrap();
+    tx.transactions_finalize_all(Epoch(1), pool.iter().map(|rec| (rec, None)))
+        .unwrap();
 
     // Record liveness counters and vote equivocation in epoch 1.
     let validator_pk = RistrettoPublicKeyBytes::from([7u8; 32]);

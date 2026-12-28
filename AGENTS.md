@@ -50,6 +50,16 @@ invariants, the reason for a non-obvious approach, tricky edge cases. They must 
 - In manifests, use `TARI` as the resource identifier
 - User-facing: use **tTARI** (testnet) or **$TARI** (mainnet)
 
+### SQLite Integers
+
+- SQLite integers are `i64`, so a `u64` is stored as its raw 64 bits with `u64_to_sql` and read back with `sql_to_u64`
+  (`tari_ootle_common_types`). This is lossless for every `u64` and intentional. Do not replace these calls with
+  `try_from`, clamping or saturation, and do not report them as an overflow bug.
+- Values above `i64::MAX` are negative in the table. That only affects SQL ordering and range comparisons.
+- A few columns use a checked or saturating conversion on purpose, because SQL orders or range-filters them or their
+  range is validated: `encode_retention_epoch` (indexer), `key_manager_states.index` (wallet) and
+  `validator_nodes.power`. Keep those as they are too.
+
 ### Transaction Manifests
 
 - DSL parsed by `tari_transaction_manifest::parse_manifest()`

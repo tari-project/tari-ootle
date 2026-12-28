@@ -20,7 +20,7 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use tari_ootle_common_types::ValidatorSetHash;
+use tari_ootle_common_types::{ValidatorSetHash, sql_to_u64};
 use tari_ootle_storage::global::EpochData;
 
 use crate::error::SqliteStorageError;
@@ -38,7 +38,7 @@ impl TryFrom<DbEpochData> for EpochData {
 
     fn try_from(e: DbEpochData) -> Result<Self, Self::Error> {
         Ok(Self {
-            epoch: e.epoch as u64,
+            epoch: sql_to_u64(e.epoch),
             epoch_hash: e.epoch_hash.try_into().map_err(|e| SqliteStorageError::DecodingError {
                 operation: "TryFrom<DbEpochData> for EpochData",
                 item: "Epoch",

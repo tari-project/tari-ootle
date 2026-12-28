@@ -1013,8 +1013,19 @@ pub(crate) mod tests {
         .prove(unproven_aborted(), transaction_id)
     }
 
-    /// A commit of the queried transaction committing `outcome`, and the receipt committed with it.
-    fn commit(outcome: FinalizeOutcome) -> (SubstateDiff, TransactionReceipt) {
+    /// A proven commit of `transaction_id`, served with its receipt.
+    pub(crate) fn committed_of(transaction_id: TransactionId) -> Answer {
+        let (diff, receipt) = commit_for(transaction_id, FinalizeOutcome::Commit);
+        commit_answer_for(
+            transaction_id,
+            TransactionResult::Accept(diff),
+            0,
+            Some(served_receipt_for(transaction_id, receipt, &signers())),
+        )
+    }
+
+    /// A commit of `transaction_id` committing `outcome`, and the receipt committed with it.
+    fn commit_for(transaction_id: TransactionId, outcome: FinalizeOutcome) -> (SubstateDiff, TransactionReceipt) {
         let mut diff = SubstateDiff::new();
         diff.up(
             SubstateId::ClaimedOutputTombstone(ClaimedOutputTombstoneAddress::from_bytes(&[1; 32]).unwrap()),
@@ -1033,15 +1044,24 @@ pub(crate) mod tests {
             intent_commitment: Hash32::from_array([3; 32]),
         };
         diff.up(
-            SubstateId::TransactionReceipt(transaction_id().into_receipt_address()),
+            SubstateId::TransactionReceipt(transaction_id.into_receipt_address()),
             Substate::new(SubstateVersion::ZERO, receipt.clone()),
         );
         (diff, receipt)
     }
 
-    /// The receipt of the queried transaction, with a proof anchored at a block that `signers` commit.
-    fn served_receipt(receipt: TransactionReceipt, signers: &Signers) -> (EncodedSubstate, SubstateProofData) {
-        let receipt_id = SubstateId::TransactionReceipt(transaction_id().into_receipt_address());
+    /// A commit of the queried transaction committing `outcome`, and the receipt committed with it.
+    fn commit(outcome: FinalizeOutcome) -> (SubstateDiff, TransactionReceipt) {
+        commit_for(transaction_id(), outcome)
+    }
+
+    /// The receipt of `transaction_id`, with a proof anchored at a block that `signers` commit.
+    fn served_receipt_for(
+        transaction_id: TransactionId,
+        receipt: TransactionReceipt,
+        signers: &Signers,
+    ) -> (EncodedSubstate, SubstateProofData) {
+        let receipt_id = SubstateId::TransactionReceipt(transaction_id.into_receipt_address());
         let value = SubstateValue::TransactionReceipt(receipt);
         let anchor = ProofAnchor {
             network: NETWORK,
@@ -1062,14 +1082,20 @@ pub(crate) mod tests {
         )
     }
 
-    /// A commit of `result`, told apart from other commits of the same transaction by `tag`.
-    fn commit_answer(
+    /// The receipt of the queried transaction, with a proof anchored at a block that `signers` commit.
+    fn served_receipt(receipt: TransactionReceipt, signers: &Signers) -> (EncodedSubstate, SubstateProofData) {
+        served_receipt_for(transaction_id(), receipt, signers)
+    }
+
+    /// A commit of `transaction_id` with `result`, told apart from other commits of the same transaction by `tag`.
+    fn commit_answer_for(
+        transaction_id: TransactionId,
         result: TransactionResult,
         tag: u64,
         receipt: Option<(EncodedSubstate, SubstateProofData)>,
     ) -> Answer {
         let mut finalize = FinalizeResult::new(
-            Hash32::from_array(transaction_id().into_array()),
+            Hash32::from_array(transaction_id.into_array()),
             vec![],
             vec![],
             result,
@@ -1077,6 +1103,15 @@ pub(crate) mod tests {
         );
         finalize.total_fees_required = tag;
         Answer::Finalized(served(&execute_result(finalize)), receipt)
+    }
+
+    /// A commit of `result`, told apart from other commits of the same transaction by `tag`.
+    fn commit_answer(
+        result: TransactionResult,
+        tag: u64,
+        receipt: Option<(EncodedSubstate, SubstateProofData)>,
+    ) -> Answer {
+        commit_answer_for(transaction_id(), result, tag, receipt)
     }
 
     /// A commit served with its receipt, proven by [`signers`].

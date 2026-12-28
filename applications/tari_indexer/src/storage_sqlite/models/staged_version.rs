@@ -1,7 +1,7 @@
 //   Copyright 2026 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use tari_ootle_common_types::{Epoch, StateVersion, shard::Shard};
+use tari_ootle_common_types::{Epoch, StateVersion, shard::Shard, sql_to_u64, u64_to_sql};
 use tari_ootle_storage::StorageError;
 use tari_state_tree::{LeafKey, TransitionAccumulator};
 
@@ -9,7 +9,7 @@ use tari_state_tree::{LeafKey, TransitionAccumulator};
 /// it. Versions above a verified one are staged contiguously from a shard's first, so they stay far below 2^63 and
 /// compare correctly as `i64`.
 pub(crate) fn first_above(state_version: Option<StateVersion>) -> i64 {
-    state_version.map_or(0, |state_version| state_version.as_u64().saturating_add(1) as i64)
+    state_version.map_or(0, |state_version| u64_to_sql(state_version.as_u64().saturating_add(1)))
 }
 
 /// A staged state version's transition accumulator, and who streamed it.
@@ -57,8 +57,8 @@ pub(crate) fn decode_staged_accumulator(
     (state_version, epoch, transition_acc, streamed_by): StagedAccumulatorRow,
 ) -> Result<StagedAccumulator, StorageError> {
     Ok(StagedAccumulator {
-        state_version: StateVersion::new(state_version as u64),
-        epoch: Epoch(epoch as u64),
+        state_version: StateVersion::new(sql_to_u64(state_version)),
+        epoch: Epoch(sql_to_u64(epoch)),
         transition_acc: TransitionAccumulator::try_from_bytes(&transition_acc).map_err(|e| {
             StorageError::DataInconsistency {
                 details: format!("staged v{state_version} has an invalid transition accumulator: {e}"),

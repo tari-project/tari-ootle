@@ -140,20 +140,23 @@ where TConsensusSpec: ConsensusSpec
         // A NEWVIEW is addressed to the effective leader of the view it names. Anyone else is not going to act
         // on it, so establish that before verifying the certificate's 2f+1 signatures, which is the expensive
         // part of handling this message. The sender picked that leader from the liveness state anchored on the
-        // certificate it reports, so the same certificate decides it here.
+        // block of the certificate it reports, so the same block decides it here. A block we do not hold yet cannot
+        // anchor anything: the certificate is verified and, if it is ahead of ours, starts the catch-up that fetches
+        // the block.
         let skip_set = self.store.with_read_tx(|tx| {
-            LeaderSkipSet::load_for_justify(
+            LeaderSkipSet::load_for_certificate(
                 tx,
-                epoch_state.epoch(),
-                high_pc.height(),
+                &high_pc,
                 epoch_state.local_committee(),
                 &self.config.consensus_constants.liveness_thresholds(),
             )
         })?;
-        let (leader, _) =
-            skip_set.effective_leader(&self.leader_strategy, epoch_state.local_committee(), timeout_height);
+        let leader = skip_set
+            .as_ref()
+            .map(|set| set.effective_leader(&self.leader_strategy, epoch_state.local_committee(), timeout_height))
+            .map(|(leader, _)| leader);
 
-        if *leader != self.local_validator_addr {
+        if let Some(leader) = leader.filter(|leader| **leader != self.local_validator_addr) {
             warn!(target: LOG_TARGET, "❌ NEWVIEW failed, leader is {} at {}. Our address is {}", leader, timeout_height, self.local_validator_addr);
             // The sender anchored its leader choice on a certificate we do not share. Its vote still counts towards
             // the quorum that ends the view.

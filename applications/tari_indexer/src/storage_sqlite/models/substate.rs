@@ -24,7 +24,7 @@
 use std::convert::TryFrom;
 
 use tari_engine_types::encoded::Encoded;
-use tari_ootle_common_types::SubstateVersion;
+use tari_ootle_common_types::{SubstateVersion, sql_to_u64};
 use tari_ootle_storage::{StorageError, time::PrimitiveDateTime};
 
 use crate::{
@@ -55,7 +55,7 @@ impl TryFrom<SubstateRecord> for SubstateResponse {
                 item: "Substate",
                 details: format!("Invalid substate address {}: {}", row.address, e),
             })?,
-            version: SubstateVersion::new(row.version as u64),
+            version: SubstateVersion::new(sql_to_u64(row.version)),
             substate: Encoded::from_bytes(row.data),
         })
     }

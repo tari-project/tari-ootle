@@ -1,7 +1,12 @@
 //   Copyright 2026 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
+use ootle_byte_type::ToByteType;
 use serde::Deserialize;
+use tari_crypto::{
+    keys::PublicKey,
+    ristretto::{RistrettoPublicKey, RistrettoSecretKey},
+};
 use tari_ootle_common_types::signature::Sr25519SignatureBytes;
 use tari_ootle_transaction::{
     AuthorizationContext,
@@ -56,12 +61,28 @@ fn signature_from_bytes(bytes: &[u8]) -> Result<Sr25519SignatureBytes, OotleWasm
     })
 }
 
+fn signing_secret_key_from_bytes(bytes: &[u8]) -> Result<RistrettoSecretKey, OotleWasmError> {
+    let secret = secret_key_from_bytes(bytes)?;
+    if secret == RistrettoSecretKey::default() {
+        return Err(OotleWasmError::InvalidSecretKey(
+            "signing secret key must not be zero".to_string(),
+        ));
+    }
+    Ok(secret)
+}
+
 /// Seal a transaction (accepts unsigned or unsealed JSON) with the seal signer's secret key.
+///
+/// Every authorization signature already on the transaction is verified against the derived seal signer.
 ///
 /// Returns the sealed `Transaction` as a JSON string.
 pub fn seal_transaction_json(tx_json: &str, seal_signer_secret_key: &[u8]) -> Result<String, OotleWasmError> {
     let unsealed = parse_transaction_json(tx_json)?.into_unsealed();
-    let secret = secret_key_from_bytes(seal_signer_secret_key)?;
+    let secret = signing_secret_key_from_bytes(seal_signer_secret_key)?;
+    let seal_signer = RistrettoPublicKey::from_secret_key(&secret).to_byte_type();
+    if !unsealed.verify_all_signatures(SchemaVersion::CURRENT, &seal_signer) {
+        return Err(OotleWasmError::AuthorizationSignatureInvalid);
+    }
     let sealed = unsealed.seal(&secret);
     Ok(serde_json::to_string(&sealed)?)
 }
@@ -79,7 +100,7 @@ pub fn add_transaction_signer_json(
     authorizer_public_keys: &[u8],
 ) -> Result<String, OotleWasmError> {
     let unsealed = parse_transaction_json(tx_json)?.into_unsealed();
-    let secret = secret_key_from_bytes(signer_secret_key)?;
+    let secret = signing_secret_key_from_bytes(signer_secret_key)?;
     let seal_signer = public_key_bytes_from_bytes(seal_signer_public_key)?;
     let authorizers = authorizer_set_from_bytes(authorizer_public_keys)?;
     let signature = TransactionSignature::sign(
@@ -93,9 +114,11 @@ pub fn add_transaction_signer_json(
     Ok(serde_json::to_string(&with_signature(unsealed, signature))?)
 }
 
-/// `unsealed` with `signature` added to its authorization list, in canonical order.
+/// `unsealed` with `signature` added to its authorization list in canonical order, replacing any
+/// prior signature for the same public key.
 fn with_signature(unsealed: UnsealedTransactionV1, signature: TransactionSignature) -> UnsealedTransactionV1 {
     let (unsigned, mut signatures) = unsealed.into_parts();
+    signatures.retain(|existing| existing.public_key() != signature.public_key());
     signatures.push(signature);
     UnsealedTransactionV1::with_canonical_signatures(unsigned, signatures)
 }
@@ -516,5 +539,75 @@ mod tests {
             expected: 64,
             got: 65
         }));
+    }
+
+    #[test]
+    fn re_signing_same_authorizer_replaces_stale_signature() {
+        let (_, seal_pk_1) = random_keypair();
+        let (seal_secret_2, seal_pk_2) = random_keypair();
+        let (signer_secret, signer_pk) = random_keypair();
+        let unsigned_json = serde_json::to_string(&make_unsigned_tx()).unwrap();
+
+        let stale_unsealed = add_transaction_signer_json(
+            &unsigned_json,
+            signer_secret.as_bytes(),
+            seal_pk_1.as_bytes(),
+            signer_pk.as_bytes(),
+        )
+        .unwrap();
+
+        let refreshed_local = add_transaction_signer_json(
+            &stale_unsealed,
+            signer_secret.as_bytes(),
+            seal_pk_2.as_bytes(),
+            signer_pk.as_bytes(),
+        )
+        .unwrap();
+        let seal_hash = hash_unsealed_transaction_json(&refreshed_local).unwrap();
+        let seal_sig = external_sign(&seal_secret_2, &seal_hash);
+        let sealed_json = attach_seal_signature_json(&refreshed_local, seal_pk_2.as_bytes(), &seal_sig).unwrap();
+        let sealed: Transaction = serde_json::from_str(&sealed_json).unwrap();
+        assert!(sealed.verify_all_signatures());
+
+        let auth_hash =
+            hash_unsigned_transaction_json(&stale_unsealed, seal_pk_2.as_bytes(), signer_pk.as_bytes()).unwrap();
+        let auth_sig = external_sign(&signer_secret, &auth_hash);
+        let refreshed_ext = attach_transaction_signature_json(
+            &stale_unsealed,
+            signer_pk.as_bytes(),
+            &auth_sig,
+            seal_pk_2.as_bytes(),
+            signer_pk.as_bytes(),
+        )
+        .unwrap();
+        let seal_hash = hash_unsealed_transaction_json(&refreshed_ext).unwrap();
+        let seal_sig = external_sign(&seal_secret_2, &seal_hash);
+        let sealed_json = attach_seal_signature_json(&refreshed_ext, seal_pk_2.as_bytes(), &seal_sig).unwrap();
+        let sealed: Transaction = serde_json::from_str(&sealed_json).unwrap();
+        assert!(sealed.verify_all_signatures());
+    }
+
+    #[test]
+    fn seal_transaction_rejects_invalid_authorizations_and_zero_secret_key() {
+        let (seal_secret, seal_pk) = random_keypair();
+        let (_, other_seal_pk) = random_keypair();
+        let (signer_secret, signer_pk) = random_keypair();
+        let unsigned_json = serde_json::to_string(&make_unsigned_tx()).unwrap();
+
+        let mismatched_unsealed = add_transaction_signer_json(
+            &unsigned_json,
+            signer_secret.as_bytes(),
+            other_seal_pk.as_bytes(),
+            signer_pk.as_bytes(),
+        )
+        .unwrap();
+        let err = seal_transaction_json(&mismatched_unsealed, seal_secret.as_bytes()).unwrap_err();
+        assert!(matches!(err, OotleWasmError::AuthorizationSignatureInvalid));
+
+        let err = seal_transaction_json(&unsigned_json, &[0u8; 32]).unwrap_err();
+        assert!(matches!(err, OotleWasmError::InvalidSecretKey(_)));
+
+        let err = add_transaction_signer_json(&unsigned_json, &[0u8; 32], seal_pk.as_bytes(), &[0u8; 32]).unwrap_err();
+        assert!(matches!(err, OotleWasmError::InvalidSecretKey(_)));
     }
 }

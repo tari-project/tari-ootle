@@ -4,7 +4,7 @@
 use std::str::FromStr;
 
 use diesel::{Identifiable, Queryable};
-use tari_ootle_common_types::SubstateVersion;
+use tari_ootle_common_types::{SubstateVersion, sql_to_u64};
 use tari_ootle_wallet_sdk::storage::WalletStorageError;
 use tari_template_lib_types::{Amount, ComponentAddress, ResourceAddress, ResourceType, VaultId};
 use time::PrimitiveDateTime;
@@ -41,7 +41,7 @@ impl Vault {
                 item: "vault.address",
                 details: e.to_string(),
             })?,
-            vault_version: SubstateVersion::new(self.vault_version as u64),
+            vault_version: SubstateVersion::new(sql_to_u64(self.vault_version)),
             resource_address: ResourceAddress::from_str(&self.resource_address).map_err(|e| {
                 WalletStorageError::DecodingError {
                     operation: "try_into_vault",

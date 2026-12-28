@@ -238,7 +238,8 @@ where
                             ),
                         }
                     }
-                } else if !self.is_result_retired(&transaction_id) {
+                }
+                if finalized.final_decision.is_commit() && !self.is_result_retired(&transaction_id) {
                     self.clear_stale_local_rejection(transaction_id).await;
                 }
 
@@ -549,7 +550,10 @@ mod tests {
             .with_read_tx(move |tx| tx.get_transaction_rejection_status(id))
             .await
             .unwrap();
-        assert!(matches!(status, TransactionRejectionStatus::Rejected { .. }), "{status:?}");
+        assert!(
+            matches!(status, TransactionRejectionStatus::Rejected { .. }),
+            "{status:?}"
+        );
     }
 
     #[tokio::test]

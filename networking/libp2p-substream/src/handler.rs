@@ -128,7 +128,7 @@ impl Handler {
         let (stream, protocol) = outbound.protocol;
         let stream_id = outbound.info;
         let Some(_request) = self.take_requested_stream(stream_id) else {
-            tracing::warn!("outbound stream {} negotiated without a pending request", stream_id);
+            tracing::warn!("outbound stream {stream_id} negotiated without a pending request");
             return;
         };
 

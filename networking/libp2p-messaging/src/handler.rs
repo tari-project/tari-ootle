@@ -55,7 +55,7 @@ use crate::{
     codec::Codec,
     error::Error,
     event::Event,
-    stream::MessageStream,
+    stream::{MessageStream, StreamId},
 };
 
 pub struct Handler<TCodec: Codec> {
@@ -67,12 +67,18 @@ pub struct Handler<TCodec: Codec> {
     /// at a time; the queue keeps a later stream from replacing an earlier one regardless.
     pending_streams: VecDeque<MessageStream<TCodec::Message>>,
     pending_events: VecDeque<Event<TCodec::Message>>,
+    pending_close_events: VecDeque<Event<TCodec::Message>>,
+    /// Open streams already reported via `OutboundStreamOpened` / `InboundStreamOpened` whose matching
+    /// close event has not yet been emitted. Drained by `poll_close` when the connection drops.
+    open_outbound_streams: VecDeque<StreamId>,
+    open_inbound_streams: usize,
+    max_concurrent_streams_per_peer: usize,
     pending_events_sender: mpsc::Sender<Event<TCodec::Message>>,
     pending_events_receiver: mpsc::Receiver<Event<TCodec::Message>>,
     codec: TCodec,
     timeouts: StreamTimeouts,
     inbound_tasks: futures_bounded::FuturesSet<Event<TCodec::Message>>,
-    outbound_tasks: futures_bounded::FuturesSet<Event<TCodec::Message>>,
+    outbound_tasks: futures_bounded::FuturesMap<StreamId, Event<TCodec::Message>>,
 }
 
 const TASK_TIMEOUT: Duration = Duration::from_secs(10000 * 24 * 60 * 60);
@@ -93,6 +99,10 @@ impl<TCodec: Codec> Handler<TCodec> {
             requested_streams: VecDeque::new(),
             pending_streams: VecDeque::new(),
             pending_events: VecDeque::new(),
+            pending_close_events: VecDeque::new(),
+            open_outbound_streams: VecDeque::new(),
+            open_inbound_streams: 0,
+            max_concurrent_streams_per_peer: config.max_concurrent_streams_per_peer,
             codec: TCodec::default(),
             pending_events_sender,
             pending_events_receiver,
@@ -104,7 +114,7 @@ impl<TCodec: Codec> Handler<TCodec> {
             // Streams enforce their own per-message and idle deadlines. The task sets only bound concurrency, and are
             // separate so that inbound streams cannot take the capacity needed to send.
             inbound_tasks: futures_bounded::FuturesSet::new(TASK_TIMEOUT, config.max_concurrent_streams_per_peer),
-            outbound_tasks: futures_bounded::FuturesSet::new(TASK_TIMEOUT, config.max_concurrent_streams_per_peer),
+            outbound_tasks: futures_bounded::FuturesMap::new(TASK_TIMEOUT, config.max_concurrent_streams_per_peer),
         }
     }
 }
@@ -116,14 +126,22 @@ where TCodec: Codec + Send + Clone + 'static
         tracing::warn!("unexpected listen upgrade error: {:?}", error.error);
     }
 
-    fn on_dial_upgrade_error(&mut self, error: DialUpgradeError<(), Protocol<StreamProtocol>>) {
-        let stream = self.requested_streams.pop_front();
+    /// Removes the request for `stream_id`. Outbound negotiations complete in any order, so the request is found by id
+    /// rather than by position.
+    fn take_requested_stream(&mut self, stream_id: StreamId) -> Option<MessageStream<TCodec::Message>> {
+        let pos = self.requested_streams.iter().position(|s| s.stream_id() == stream_id)?;
+        self.requested_streams.remove(pos)
+    }
+
+    fn on_dial_upgrade_error(&mut self, error: DialUpgradeError<StreamId, Protocol<StreamProtocol>>) {
+        let stream = self.take_requested_stream(error.info);
         debug_assert!(
             stream.is_some(),
-            "outbound stream upgrade failed with no requested stream"
+            "outbound stream {} upgrade failed with no requested stream",
+            error.info
         );
         let Some(stream) = stream else {
-            tracing::warn!("outbound stream upgrade failed with no requested stream");
+            tracing::warn!("outbound stream {} upgrade failed with no requested stream", error.info);
             return;
         };
 
@@ -160,17 +178,22 @@ where TCodec: Codec + Send + Clone + 'static
         }
     }
 
-    fn on_fully_negotiated_outbound(&mut self, outbound: FullyNegotiatedOutbound<Protocol<StreamProtocol>, ()>) {
-        let codec = self.codec.clone();
+    fn on_fully_negotiated_outbound(&mut self, outbound: FullyNegotiatedOutbound<Protocol<StreamProtocol>, StreamId>) {
         let (peer_stream, _protocol) = outbound.protocol;
+        self.handle_negotiated_outbound(peer_stream, outbound.info);
+    }
 
-        let msg_stream = self.requested_streams.pop_front();
+    fn handle_negotiated_outbound<TStream>(&mut self, peer_stream: TStream, stream_id: StreamId)
+    where TStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+        let codec = self.codec.clone();
+
+        let msg_stream = self.take_requested_stream(stream_id);
         debug_assert!(
             msg_stream.is_some(),
-            "negotiated outbound stream without a requested stream"
+            "negotiated outbound stream {stream_id} without a requested stream"
         );
         let Some(msg_stream) = msg_stream else {
-            tracing::warn!("negotiated outbound stream without a requested stream");
+            tracing::warn!("negotiated outbound stream {stream_id} without a requested stream");
             return;
         };
 
@@ -178,11 +201,13 @@ where TCodec: Codec + Send + Clone + 'static
         let events = self.pending_events_sender.clone();
         let fut = outbound_loop(codec, peer_stream, msg_stream, events, self.timeouts).boxed();
 
-        if self.outbound_tasks.try_push(fut).is_err() {
-            tracing::warn!("Dropping outbound stream because we are at capacity");
-            self.pending_events.push_back(Event::StreamClosed {
+        if self.outbound_tasks.try_push(stream_id, fut).is_err() {
+            self.pending_events.push_back(Event::OutboundFailure {
                 peer_id: self.peer_id,
                 stream_id,
+                error: Error::StreamLimitReached {
+                    max: self.max_concurrent_streams_per_peer,
+                },
             });
             return;
         }
@@ -194,9 +219,14 @@ where TCodec: Codec + Send + Clone + 'static
     }
 
     fn on_fully_negotiated_inbound(&mut self, inbound: FullyNegotiatedInbound<Protocol<StreamProtocol>, ()>) {
+        let (stream, _protocol) = inbound.protocol;
+        self.handle_negotiated_inbound(stream);
+    }
+
+    fn handle_negotiated_inbound<TStream>(&mut self, stream: TStream)
+    where TStream: AsyncRead + Unpin + Send + 'static {
         let codec = self.codec.clone();
         let peer_id = self.peer_id;
-        let (stream, _protocol) = inbound.protocol;
         let events = self.pending_events_sender.clone();
         let fut = inbound_loop(codec, stream, peer_id, events, self.timeouts).boxed();
 
@@ -206,6 +236,30 @@ where TCodec: Codec + Send + Clone + 'static
         }
 
         self.pending_events.push_back(Event::InboundStreamOpened { peer_id });
+    }
+
+    fn notify_behaviour(
+        &mut self,
+        event: Event<TCodec::Message>,
+    ) -> Poll<ConnectionHandlerEvent<Protocol<StreamProtocol>, StreamId, Event<TCodec::Message>>> {
+        match &event {
+            Event::OutboundStreamOpened { stream_id, .. } => {
+                self.open_outbound_streams.push_back(*stream_id);
+            },
+            Event::StreamClosed { stream_id, .. } => {
+                if let Some(pos) = self.open_outbound_streams.iter().position(|id| id == stream_id) {
+                    self.open_outbound_streams.remove(pos);
+                }
+            },
+            Event::InboundStreamOpened { .. } => {
+                self.open_inbound_streams += 1;
+            },
+            Event::InboundStreamClosed { .. } => {
+                self.open_inbound_streams = self.open_inbound_streams.saturating_sub(1);
+            },
+            _ => {},
+        }
+        Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event))
     }
 }
 
@@ -278,7 +332,13 @@ where
             Some(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 break Event::StreamClosed { peer_id, stream_id };
             },
-            Some(Err(e)) => break Event::Error(Error::CodecError(e)),
+            Some(Err(e)) => {
+                break Event::OutboundFailure {
+                    peer_id,
+                    stream_id,
+                    error: Error::CodecError(e),
+                };
+            },
         }
         message_id = message_id.wrapping_add(1);
     }
@@ -351,7 +411,7 @@ where TCodec: Codec + Send + Clone + 'static
     type FromBehaviour = MessageStream<TCodec::Message>;
     type InboundOpenInfo = ();
     type InboundProtocol = Protocol<StreamProtocol>;
-    type OutboundOpenInfo = ();
+    type OutboundOpenInfo = StreamId;
     type OutboundProtocol = Protocol<StreamProtocol>;
     type ToBehaviour = Event<TCodec::Message>;
 
@@ -368,35 +428,75 @@ where TCodec: Codec + Send + Clone + 'static
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<ConnectionHandlerEvent<Self::OutboundProtocol, Self::OutboundOpenInfo, Self::ToBehaviour>> {
-        for tasks in [&mut self.outbound_tasks, &mut self.inbound_tasks] {
-            match tasks.poll_unpin(cx) {
-                Poll::Ready(Ok(event)) => {
-                    return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event));
-                },
-                Poll::Ready(Err(err)) => {
-                    return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::Error(Error::Timeout(
-                        err,
-                    ))));
-                },
-                Poll::Pending => {},
-            }
-        }
-
-        // Drain pending events that were produced by handler
+        // Drain pending events that were produced by handler (such as stream-opened notifications) before polling
+        // stream tasks so that a stream is always reported opened before any message or close event from its task.
         if let Some(event) = self.pending_events.pop_front() {
-            return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event));
+            return self.notify_behaviour(event);
         }
         if self.pending_events.capacity() > EMPTY_QUEUE_SHRINK_THRESHOLD {
             self.pending_events.shrink_to_fit();
         }
 
-        // Emit pending events produced by handler tasks
+        // Drain any message events already queued by stream tasks before polling tasks again or emitting close events.
         if let Poll::Ready(Some(event)) = self.pending_events_receiver.poll_next_unpin(cx) {
-            return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event));
+            return self.notify_behaviour(event);
+        }
+
+        while let Poll::Ready((stream_id, result)) = self.outbound_tasks.poll_unpin(cx) {
+            match result {
+                Ok(event @ Event::StreamClosed { .. }) => self.pending_close_events.push_back(event),
+                Ok(event) => {
+                    self.pending_close_events.push_back(event);
+                    self.pending_close_events.push_back(Event::StreamClosed {
+                        peer_id: self.peer_id,
+                        stream_id,
+                    });
+                },
+                Err(err) => {
+                    self.pending_close_events.push_back(Event::OutboundFailure {
+                        peer_id: self.peer_id,
+                        stream_id,
+                        error: Error::Timeout(err),
+                    });
+                    self.pending_close_events.push_back(Event::StreamClosed {
+                        peer_id: self.peer_id,
+                        stream_id,
+                    });
+                },
+            }
+        }
+
+        while let Poll::Ready(result) = self.inbound_tasks.poll_unpin(cx) {
+            match result {
+                Ok(event @ Event::InboundStreamClosed { .. }) => self.pending_close_events.push_back(event),
+                Ok(event) => {
+                    self.pending_close_events.push_back(event);
+                    self.pending_close_events
+                        .push_back(Event::InboundStreamClosed { peer_id: self.peer_id });
+                },
+                Err(err) => {
+                    self.pending_close_events.push_back(Event::Error(Error::Timeout(err)));
+                    self.pending_close_events
+                        .push_back(Event::InboundStreamClosed { peer_id: self.peer_id });
+                },
+            }
+        }
+
+        // Emit message events produced by stream tasks during this poll before any task completion events.
+        if let Poll::Ready(Some(event)) = self.pending_events_receiver.poll_next_unpin(cx) {
+            return self.notify_behaviour(event);
+        }
+
+        if let Some(event) = self.pending_close_events.pop_front() {
+            return self.notify_behaviour(event);
+        }
+        if self.pending_close_events.capacity() > EMPTY_QUEUE_SHRINK_THRESHOLD {
+            self.pending_close_events.shrink_to_fit();
         }
 
         // Open outbound stream.
         if let Some(stream) = self.pending_streams.pop_front() {
+            let stream_id = stream.stream_id();
             self.requested_streams.push_back(stream);
 
             return Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {
@@ -404,12 +504,26 @@ where TCodec: Codec + Send + Clone + 'static
                     Protocol {
                         protocol: self.protocol.clone(),
                     },
-                    (),
+                    stream_id,
                 ),
             });
         }
 
         Poll::Pending
+    }
+
+    fn poll_close(&mut self, _cx: &mut Context<'_>) -> Poll<Option<Self::ToBehaviour>> {
+        if let Some(stream_id) = self.open_outbound_streams.pop_front() {
+            return Poll::Ready(Some(Event::StreamClosed {
+                peer_id: self.peer_id,
+                stream_id,
+            }));
+        }
+        if self.open_inbound_streams > 0 {
+            self.open_inbound_streams -= 1;
+            return Poll::Ready(Some(Event::InboundStreamClosed { peer_id: self.peer_id }));
+        }
+        Poll::Ready(None)
     }
 
     fn on_behaviour_event(&mut self, stream: Self::FromBehaviour) {
@@ -522,13 +636,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// Yields `data`, then either reports EOF or stays pending forever. Writes are either accepted or stay pending
-    /// forever.
+    /// Yields `data`, then either reports EOF or stays pending forever. Writes are either accepted, fail, or stay
+    /// pending forever.
     struct TestStream {
         data: Vec<u8>,
         pos: usize,
         eof_after_data: bool,
         accept_writes: bool,
+        read_error: Option<io::ErrorKind>,
+        write_error: Option<io::ErrorKind>,
         /// Bytes written before the stream was closed.
         written: Arc<AtomicUsize>,
         closed: Arc<AtomicBool>,
@@ -545,6 +661,8 @@ pub(crate) mod tests {
                 pos: 0,
                 eof_after_data: false,
                 accept_writes: false,
+                read_error: None,
+                write_error: None,
                 written: Arc::default(),
                 closed: Arc::default(),
             }
@@ -556,6 +674,8 @@ pub(crate) mod tests {
                 pos: 0,
                 eof_after_data: true,
                 accept_writes: true,
+                read_error: None,
+                write_error: None,
                 written: Arc::default(),
                 closed: Arc::default(),
             }
@@ -568,6 +688,34 @@ pub(crate) mod tests {
                 pos: 0,
                 eof_after_data: false,
                 accept_writes: true,
+                read_error: None,
+                write_error: None,
+                written: Arc::default(),
+                closed: Arc::default(),
+            }
+        }
+
+        fn broken_write(kind: io::ErrorKind) -> Self {
+            Self {
+                data: vec![],
+                pos: 0,
+                eof_after_data: false,
+                accept_writes: false,
+                read_error: None,
+                write_error: Some(kind),
+                written: Arc::default(),
+                closed: Arc::default(),
+            }
+        }
+
+        fn broken_read(kind: io::ErrorKind) -> Self {
+            Self {
+                data: vec![],
+                pos: 0,
+                eof_after_data: false,
+                accept_writes: false,
+                read_error: Some(kind),
+                write_error: None,
                 written: Arc::default(),
                 closed: Arc::default(),
             }
@@ -576,6 +724,9 @@ pub(crate) mod tests {
 
     impl AsyncRead for TestStream {
         fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            if let Some(kind) = self.read_error {
+                return Poll::Ready(Err(io::Error::from(kind)));
+            }
             let pos = self.pos;
             let remaining = &self.data[pos..];
             if remaining.is_empty() {
@@ -594,6 +745,9 @@ pub(crate) mod tests {
 
     impl AsyncWrite for TestStream {
         fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            if let Some(kind) = self.write_error {
+                return Poll::Ready(Err(io::Error::from(kind)));
+            }
             if self.accept_writes {
                 if !self.closed.load(Ordering::SeqCst) {
                     self.written.fetch_add(buf.len(), Ordering::SeqCst);
@@ -712,6 +866,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn outbound_codec_write_error_reports_outbound_failure_for_stream() {
+        let peer_id = PeerId::random();
+        let (mut sink, msg_stream) = stream::channel(42, peer_id);
+        sink.send(b"hello".to_vec()).unwrap();
+        let (events, _rx) = mpsc::channel(10);
+        let event = run_guarded(outbound_loop(
+            TestCodec,
+            TestStream::broken_write(io::ErrorKind::BrokenPipe),
+            msg_stream,
+            events,
+            timeouts(100, 100),
+        ));
+        assert!(
+            matches!(
+                event,
+                Event::OutboundFailure {
+                    peer_id: p,
+                    stream_id: 42,
+                    error: Error::CodecError(ref e),
+                } if p == peer_id && e.kind() == io::ErrorKind::BrokenPipe
+            ),
+            "{event:?}"
+        );
+    }
+
+    #[test]
     fn idle_outbound_stream_is_closed_by_the_sender() {
         let (sink, msg_stream) = stream::channel(1, PeerId::random());
         let peer_stream = TestStream::open();
@@ -781,11 +961,11 @@ pub(crate) mod tests {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
             handler.poll(&mut cx),
-            Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { .. })
+            Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { protocol }) if *protocol.info() == 7
         ));
 
         handler.on_dial_upgrade_error(DialUpgradeError {
-            info: (),
+            info: 7,
             error: StreamUpgradeError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid multistream message",
@@ -818,16 +998,17 @@ pub(crate) mod tests {
         handler.on_behaviour_event(stream2);
 
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        for _ in 0..2 {
+        for expected_id in [1, 2] {
             assert!(matches!(
                 handler.poll(&mut cx),
-                Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { .. })
+                Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { protocol })
+                    if *protocol.info() == expected_id
             ));
         }
 
         for expected_id in [1, 2] {
             handler.on_dial_upgrade_error(DialUpgradeError {
-                info: (),
+                info: expected_id,
                 error: StreamUpgradeError::NegotiationFailed,
             });
             match handler.poll(&mut cx) {
@@ -839,5 +1020,339 @@ pub(crate) mod tests {
                 other => panic!("expected an outbound failure, got {:?}", other.map(|_| ())),
             }
         }
+    }
+
+    #[test]
+    fn out_of_order_outbound_negotiation_matches_requests_by_stream_id() {
+        let peer_id = PeerId::random();
+        let mut handler = Handler::<TestCodec>::new(peer_id, StreamProtocol::new("/test/1"), &Config::default());
+        let (mut sink1, stream1) = stream::channel(1, peer_id);
+        let (sink2, stream2) = stream::channel(2, peer_id);
+        sink1.send(b"for-stream-1".to_vec()).unwrap();
+        handler.on_behaviour_event(stream1);
+        handler.on_behaviour_event(stream2);
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for expected_id in [1, 2] {
+            assert!(matches!(
+                handler.poll(&mut cx),
+                Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { protocol })
+                    if *protocol.info() == expected_id
+            ));
+        }
+
+        // Stream 2 fails negotiation first while stream 1 is still in flight.
+        handler.on_dial_upgrade_error(DialUpgradeError {
+            info: 2,
+            error: StreamUpgradeError::NegotiationFailed,
+        });
+        assert!(sink2.is_closed(), "stream 2 sink should be closed upon failure");
+        assert!(!sink1.is_closed(), "stream 1 sink must remain open while negotiating");
+
+        match handler.poll(&mut cx) {
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::OutboundFailure {
+                stream_id: 2,
+                error: Error::ProtocolNotSupported,
+                ..
+            })) => {},
+            other => panic!("expected OutboundFailure for stream 2, got {:?}", other.map(|_| ())),
+        }
+
+        // Now stream 1 completes negotiation and delivers its queued message before closing.
+        drop(sink1);
+        let peer_stream = TestStream::open();
+        let written = peer_stream.written.clone();
+        handler.handle_negotiated_outbound(peer_stream, 1);
+
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::OutboundStreamOpened {
+                stream_id: 1,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::MessageSent {
+                message_id: 0,
+                stream_id: 1,
+            }))
+        ));
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::StreamClosed {
+                stream_id: 1,
+                ..
+            }))
+        ));
+        assert_eq!(written.load(Ordering::SeqCst), frame(b"for-stream-1").len());
+        assert!(handler.poll(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn inbound_stream_events_are_emitted_in_causal_order() {
+        let peer_id = PeerId::random();
+        let mut handler = Handler::<TestCodec>::new(peer_id, StreamProtocol::new("/test/1"), &Config::default());
+        let mut data = frame(b"first");
+        data.extend(frame(b"second"));
+        handler.handle_negotiated_inbound(TestStream::closed_after(data));
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::InboundStreamOpened {
+                peer_id: p,
+            })) if p == peer_id
+        ));
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::ReceivedMessage {
+                peer_id: p,
+                ref message,
+                ..
+            })) if p == peer_id && message == b"first"
+        ));
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::ReceivedMessage {
+                peer_id: p,
+                ref message,
+                ..
+            })) if p == peer_id && message == b"second"
+        ));
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::InboundStreamClosed {
+                peer_id: p,
+            })) if p == peer_id
+        ));
+        assert!(handler.poll(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn outbound_stream_dropped_at_capacity_emits_failure_without_stream_closed() {
+        let peer_id = PeerId::random();
+        let config = Config {
+            max_concurrent_streams_per_peer: 1,
+            ..Default::default()
+        };
+        let mut handler = Handler::<TestCodec>::new(peer_id, StreamProtocol::new("/test/1"), &config);
+        let (_sink1, stream1) = stream::channel(1, peer_id);
+        let (sink2, stream2) = stream::channel(2, peer_id);
+        handler.on_behaviour_event(stream1);
+        handler.on_behaviour_event(stream2);
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for expected_id in [1, 2] {
+            assert!(matches!(
+                handler.poll(&mut cx),
+                Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { protocol })
+                    if *protocol.info() == expected_id
+            ));
+        }
+
+        handler.handle_negotiated_outbound(TestStream::open(), 1);
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::OutboundStreamOpened {
+                stream_id: 1,
+                ..
+            }))
+        ));
+
+        handler.handle_negotiated_outbound(TestStream::open(), 2);
+        match handler.poll(&mut cx) {
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::OutboundFailure {
+                peer_id: p,
+                stream_id: 2,
+                error: Error::StreamLimitReached { max: 1 },
+            })) if p == peer_id => {},
+            other => panic!(
+                "expected OutboundFailure for capacity-rejected stream 2, got {:?}",
+                other.map(|_| ())
+            ),
+        }
+        assert!(sink2.is_closed());
+        assert!(handler.poll(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn failed_outbound_stream_emits_stream_closed_after_outbound_failure() {
+        let peer_id = PeerId::random();
+        let mut handler = Handler::<TestCodec>::new(peer_id, StreamProtocol::new("/test/1"), &Config::default());
+        let (mut sink, stream) = stream::channel(11, peer_id);
+        sink.send(b"hello".to_vec()).unwrap();
+        handler.on_behaviour_event(stream);
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { protocol }) if *protocol.info() == 11
+        ));
+
+        handler.handle_negotiated_outbound(TestStream::broken_write(io::ErrorKind::BrokenPipe), 11);
+
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::OutboundStreamOpened {
+                stream_id: 11,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::OutboundFailure {
+                peer_id: p,
+                stream_id: 11,
+                error: Error::CodecError(_),
+            })) if p == peer_id
+        ));
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::StreamClosed {
+                peer_id: p,
+                stream_id: 11,
+            })) if p == peer_id
+        ));
+        assert!(handler.poll(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn failed_inbound_stream_emits_inbound_stream_closed_after_error() {
+        let peer_id = PeerId::random();
+        let mut handler = Handler::<TestCodec>::new(peer_id, StreamProtocol::new("/test/1"), &Config::default());
+        handler.handle_negotiated_inbound(TestStream::broken_read(io::ErrorKind::ConnectionReset));
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::InboundStreamOpened {
+                peer_id: p,
+            })) if p == peer_id
+        ));
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::Error(
+                Error::CodecError(_),
+            )))
+        ));
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::InboundStreamClosed {
+                peer_id: p,
+            })) if p == peer_id
+        ));
+        assert!(handler.poll(&mut cx).is_pending());
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn metrics_num_open_substreams_stays_balanced_across_failures_and_capacity_rejection() {
+        use libp2p::metrics::Recorder;
+
+        let peer_id = PeerId::random();
+        let config = Config {
+            max_concurrent_streams_per_peer: 1,
+            ..Default::default()
+        };
+        let mut registry = prometheus_client::registry::Registry::default();
+        let metrics = crate::metrics::Metrics::new(&mut registry);
+        let mut handler = Handler::<TestCodec>::new(peer_id, StreamProtocol::new("/test/1"), &config);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        // Trigger a capacity-rejected outbound stream while stream 1 is active, then fail stream 1.
+        let (mut sink1, stream1) = stream::channel(1, peer_id);
+        let (_sink2, stream2) = stream::channel(2, peer_id);
+        handler.on_behaviour_event(stream1);
+        handler.on_behaviour_event(stream2);
+        for _ in 0..2 {
+            assert!(matches!(
+                handler.poll(&mut cx),
+                Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { .. })
+            ));
+        }
+
+        handler.handle_negotiated_outbound(TestStream::broken_write(io::ErrorKind::BrokenPipe), 1);
+        handler.handle_negotiated_outbound(TestStream::open(), 2);
+        while let Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event)) = handler.poll(&mut cx) {
+            metrics.record(&event);
+        }
+
+        let mut mid = String::new();
+        prometheus_client::encoding::text::encode(&mut mid, &registry).unwrap();
+        assert!(
+            mid.contains("messaging_num_open_substreams 1\n"),
+            "capacity rejection must not decrement num_open_substreams while stream 1 is open:\n{mid}"
+        );
+
+        sink1.send(b"boom".to_vec()).unwrap();
+        while let Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event)) = handler.poll(&mut cx) {
+            metrics.record(&event);
+        }
+
+        // Trigger a failing inbound stream.
+        handler.handle_negotiated_inbound(TestStream::broken_read(io::ErrorKind::ConnectionReset));
+        while let Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event)) = handler.poll(&mut cx) {
+            metrics.record(&event);
+        }
+
+        let mut encoded = String::new();
+        prometheus_client::encoding::text::encode(&mut encoded, &registry).unwrap();
+        assert!(
+            encoded.contains("messaging_num_open_substreams 0\n"),
+            "expected messaging_num_open_substreams to return to 0, got:\n{encoded}"
+        );
+    }
+
+    #[test]
+    fn poll_close_emits_close_events_for_open_outbound_and_inbound_streams() {
+        let peer_id = PeerId::random();
+        let mut handler = Handler::<TestCodec>::new(peer_id, StreamProtocol::new("/test/1"), &Config::default());
+        let (_sink1, stream1) = stream::channel(1, peer_id);
+        let (_sink2, stream2) = stream::channel(2, peer_id);
+        handler.on_behaviour_event(stream1);
+        handler.on_behaviour_event(stream2);
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for _ in 0..2 {
+            assert!(matches!(
+                handler.poll(&mut cx),
+                Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { .. })
+            ));
+        }
+
+        // Open outbound stream 1 and one inbound stream and deliver their opened events.
+        handler.handle_negotiated_outbound(TestStream::open(), 1);
+        handler.handle_negotiated_inbound(TestStream::open());
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::OutboundStreamOpened {
+                stream_id: 1,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(
+                Event::InboundStreamOpened { .. }
+            ))
+        ));
+
+        // Outbound stream 2 is negotiated, but the connection closes before its OutboundStreamOpened is emitted.
+        handler.handle_negotiated_outbound(TestStream::open(), 2);
+
+        assert!(matches!(
+            handler.poll_close(&mut cx),
+            Poll::Ready(Some(Event::StreamClosed {
+                peer_id: p,
+                stream_id: 1,
+            })) if p == peer_id
+        ));
+        assert!(matches!(
+            handler.poll_close(&mut cx),
+            Poll::Ready(Some(Event::InboundStreamClosed { peer_id: p })) if p == peer_id
+        ));
+        assert!(matches!(handler.poll_close(&mut cx), Poll::Ready(None)));
+        assert!(matches!(handler.poll_close(&mut cx), Poll::Ready(None)));
     }
 }

@@ -35,6 +35,8 @@ use tari_ootle_common_types::{
     displayable::Displayable,
     optional::Optional,
     shard::Shard,
+    sql_to_u64,
+    u64_to_sql,
 };
 use tari_ootle_transaction::{Transaction, TransactionId, TransactionSignature, UnsignedTransaction};
 use tari_ootle_wallet_sdk::{
@@ -77,6 +79,7 @@ use tari_ootle_wallet_sdk::{
     },
     storage::{
         CommittableStore,
+        QueuedEntry,
         QueuedUtxo,
         WalletEventStoreWriter,
         WalletStorageError,
@@ -95,7 +98,7 @@ use tari_template_lib_types::{
     UtxoAddress,
     UtxoId,
     VaultId,
-    crypto::{PedersenCommitmentBytes, RistrettoPublicKeyBytes, UtxoTag},
+    crypto::{PedersenCommitmentBytes, RistrettoPublicKeyBytes},
 };
 use tari_utilities::hex::Hex;
 use time::{OffsetDateTime, PrimitiveDateTime};
@@ -143,6 +146,40 @@ impl<'a> WriteTransaction<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_merged_balance_change(
+        &mut self,
+        id: i32,
+        revealed_before: &str,
+        existing_revealed_after: &str,
+        merged_revealed_after: &str,
+        confidential_before: &str,
+        existing_confidential_after: &str,
+        merged_confidential_after: &str,
+    ) -> Result<bool, WalletStorageError> {
+        const OPERATION: &str = "balance_changes_insert";
+        use crate::schema::account_balance_changes;
+
+        if merged_revealed_after == existing_revealed_after && merged_confidential_after == existing_confidential_after
+        {
+            return Ok(false);
+        }
+        if revealed_before == merged_revealed_after && confidential_before == merged_confidential_after {
+            let deleted = diesel::delete(account_balance_changes::table.filter(account_balance_changes::id.eq(id)))
+                .execute(self.connection())
+                .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+            return Ok(deleted == 1);
+        }
+        let updated = diesel::update(account_balance_changes::table.filter(account_balance_changes::id.eq(id)))
+            .set((
+                account_balance_changes::revealed_after.eq(merged_revealed_after),
+                account_balance_changes::confidential_after.eq(merged_confidential_after),
+            ))
+            .execute(self.connection())
+            .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+        Ok(updated == 1)
+    }
+
     fn stealth_outputs_release_by_lock_id(&mut self, lock_id: WalletLockId) -> Result<(), WalletStorageError> {
         const OPERATION: &str = "stealth_outputs_release_by_lock_id";
         use crate::schema::stealth_outputs;
@@ -176,6 +213,62 @@ impl<'a> WriteTransaction<'a> {
         Ok(())
     }
 
+    /// Confirms the unconfirmed stealth outputs in `ids` minted under `lock_id`, including those later locked for
+    /// spend within the same lock (e.g. a fee-intent change output whose main-intent spend did not commit).
+    fn stealth_outputs_confirm_by_lock_id(
+        &mut self,
+        lock_id: WalletLockId,
+        ids: &[i32],
+    ) -> Result<(), WalletStorageError> {
+        use crate::schema::stealth_outputs;
+
+        if ids.is_empty() {
+            return Ok(());
+        }
+        diesel::update(stealth_outputs::table)
+            .filter(stealth_outputs::lock_id.eq(lock_id))
+            .filter(stealth_outputs::is_on_chain.eq(false))
+            .filter(stealth_outputs::status.eq_any([
+                OutputStatus::LockedUnconfirmed.as_key_str(),
+                OutputStatus::LockedForSpend.as_key_str(),
+            ]))
+            .filter(stealth_outputs::id.eq_any(ids))
+            .set((
+                stealth_outputs::status.eq(OutputStatus::Unspent.as_key_str()),
+                stealth_outputs::lock_id.eq::<Option<i32>>(None),
+                stealth_outputs::locked_at.eq::<Option<PrimitiveDateTime>>(None),
+                stealth_outputs::is_on_chain.eq(true),
+            ))
+            .execute(self.connection())
+            .map_err(|e| WalletStorageError::general("stealth_outputs_confirm_by_lock_id", e))?;
+        Ok(())
+    }
+
+    /// Marks the stealth outputs in `ids` locked for spend by `lock_id` as spent.
+    fn stealth_outputs_spend_by_lock_id(
+        &mut self,
+        lock_id: WalletLockId,
+        ids: &[i32],
+    ) -> Result<(), WalletStorageError> {
+        use crate::schema::stealth_outputs;
+
+        if ids.is_empty() {
+            return Ok(());
+        }
+        diesel::update(stealth_outputs::table)
+            .filter(stealth_outputs::lock_id.eq(lock_id))
+            .filter(stealth_outputs::status.eq(OutputStatus::LockedForSpend.as_key_str()))
+            .filter(stealth_outputs::id.eq_any(ids))
+            .set((
+                stealth_outputs::status.eq(OutputStatus::Spent.as_key_str()),
+                stealth_outputs::lock_id.eq::<Option<i32>>(None),
+                stealth_outputs::locked_at.eq::<Option<PrimitiveDateTime>>(None),
+            ))
+            .execute(self.connection())
+            .map_err(|e| WalletStorageError::general("stealth_outputs_spend_by_lock_id", e))?;
+        Ok(())
+    }
+
     /// Finalizes the stealth outputs held by `lock_id` against the transaction's diff and returns the
     /// `(account_id, resource_address)` pairs whose unspent balance the finalize changed.
     fn stealth_outputs_finalize_by_lock_id(
@@ -202,35 +295,37 @@ impl<'a> WriteTransaction<'a> {
             .up_iter()
             .filter_map(|(id, _)| id.as_utxo_address())
             .collect::<HashSet<_>>();
+        let burnt_id_index = diff
+            .up_iter()
+            .filter(|(_, s)| s.substate_value().as_utxo().is_some_and(|u| u.is_burnt()))
+            .filter_map(|(id, _)| id.as_utxo_address())
+            .collect::<HashSet<_>>();
         let down_id_index = diff
             .down_iter()
             .filter_map(|(id, version)| Some((id.as_utxo_address()?, *version)))
             .collect::<HashMap<_, _>>();
         let mut to_confirm = vec![];
         let mut to_spend = vec![];
+        let mut to_burn = vec![];
         let mut spent_versions = vec![];
         let mut affected_balances = HashSet::new();
 
         for res in locked_outputs {
             let (id, owner_account_id, resx, commitment) =
                 res.map_err(|e| WalletStorageError::general(OPERATION, e))?;
-            let resource_address: ResourceAddress = resx.parse().map_err(|_| WalletStorageError::DecodingError {
-                operation: "try_to_substate_id",
-                item: "output",
-                details: format!("Corrupt db: invalid resource address '{resx}' for id {id}"),
-            })?;
-            let commitment: PedersenCommitmentBytes =
-                deserialize_hex_try_from(&commitment).map_err(|_| WalletStorageError::DecodingError {
-                    operation: "try_into_output",
-                    item: "output commitment",
-                    details: "Corrupt db: invalid hex representation".to_string(),
-                })?;
-
-            let addr = UtxoAddress::new(resource_address, commitment.into());
+            let addr = stealth_output_row_address(id, &resx, &commitment)?;
+            let resource_address = *addr.resource_address();
             let downed_version = down_id_index.get(&addr).copied();
             let is_upped = up_id_index.contains(&addr);
+            let is_burnt = burnt_id_index.contains(&addr);
 
-            if is_upped {
+            if is_burnt {
+                if let Some(version) = downed_version {
+                    spent_versions.push((addr.clone(), version));
+                }
+                to_burn.push(addr);
+                affected_balances.insert((owner_account_id, resource_address));
+            } else if is_upped {
                 to_confirm.push(id);
                 affected_balances.insert((owner_account_id, resource_address));
             } else if let Some(version) = downed_version {
@@ -242,38 +337,15 @@ impl<'a> WriteTransaction<'a> {
             }
         }
 
-        if !to_confirm.is_empty() {
-            // Unlock locked unconfirmed stealth_outputs
-            diesel::update(stealth_outputs::table)
-                .filter(stealth_outputs::lock_id.eq(lock_id))
-                .filter(stealth_outputs::status.eq(OutputStatus::LockedUnconfirmed.as_key_str()))
-                .filter(stealth_outputs::id.eq_any(to_confirm))
-                .set((
-                    stealth_outputs::status.eq(OutputStatus::Unspent.as_key_str()),
-                    stealth_outputs::lock_id.eq::<Option<i32>>(None),
-                    stealth_outputs::locked_at.eq::<Option<PrimitiveDateTime>>(None),
-                    stealth_outputs::is_on_chain.eq(true),
-                ))
-                .execute(self.connection())
-                .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+        self.stealth_outputs_confirm_by_lock_id(lock_id, &to_confirm)?;
+        self.stealth_outputs_spend_by_lock_id(lock_id, &to_spend)?;
+
+        for address in &to_burn {
+            self.stealth_outputs_mark_as_burnt(address)?;
         }
 
-        if !to_spend.is_empty() {
-            // Mark locked outputs as spent
-            diesel::update(stealth_outputs::table)
-                .filter(stealth_outputs::lock_id.eq(lock_id))
-                .filter(stealth_outputs::status.eq(OutputStatus::LockedForSpend.as_key_str()))
-                .filter(stealth_outputs::id.eq_any(to_spend))
-                .set((
-                    stealth_outputs::status.eq(OutputStatus::Spent.as_key_str()),
-                    stealth_outputs::lock_id.eq::<Option<i32>>(None),
-                    stealth_outputs::locked_at.eq::<Option<PrimitiveDateTime>>(None),
-                ))
-                .execute(self.connection())
-                .map_err(|e| WalletStorageError::general(OPERATION, e))?;
-            for (address, version) in spent_versions {
-                self.stealth_outputs_record_spent_version(&address, version)?;
-            }
+        for (address, version) in spent_versions {
+            self.stealth_outputs_record_spent_version(&address, version)?;
         }
 
         // Any outputs that were not confirmed or spent are released
@@ -369,24 +441,21 @@ impl<'a> WriteTransaction<'a> {
         self.confidential_outputs_release_by_lock_id(lock_id)
     }
 
-    /// Reads the vaults and revealed amounts reserved by `lock_id` before the lock is finalized, so the
-    /// resulting revealed-balance decreases can be recorded. Returns `(vault, revealed_before, amount)`.
-    fn locked_revealed_spend(
-        &mut self,
-        lock_id: WalletLockId,
-    ) -> Result<Vec<(VaultId, Amount, Amount)>, WalletStorageError> {
+    /// Reads the vaults and pre-lock revealed balances reserved by `lock_id` before the lock is finalized, so the
+    /// resulting revealed-balance changes can be recorded. Returns `(vault, revealed_before)`.
+    fn locked_revealed_spend(&mut self, lock_id: WalletLockId) -> Result<Vec<(VaultId, Amount)>, WalletStorageError> {
         const OPERATION: &str = "locked_revealed_spend";
         use crate::schema::{vault_locks, vaults};
 
         let rows = vault_locks::table
             .inner_join(vaults::table.on(vaults::id.eq(vault_locks::vault_id)))
-            .select((vaults::address, vaults::revealed_balance, vault_locks::amount))
+            .select((vaults::address, vaults::revealed_balance))
             .filter(vault_locks::lock_id.eq(lock_id))
-            .load::<(String, String, String)>(self.connection())
+            .load::<(String, String)>(self.connection())
             .map_err(|e| WalletStorageError::general(OPERATION, e))?;
 
         let mut spends = Vec::with_capacity(rows.len());
-        for (vault_address, revealed_before, amount) in rows {
+        for (vault_address, revealed_before) in rows {
             let vault_address = VaultId::from_str(&vault_address).map_err(|e| WalletStorageError::DecodingError {
                 operation: OPERATION,
                 item: "vault.address",
@@ -399,11 +468,7 @@ impl<'a> WriteTransaction<'a> {
                         "Corrupt db: invalid revealed balance '{revealed_before}' for lock {lock_id}: {e}"
                     ),
                 })?;
-            let amount = Amount::from_str(&amount).map_err(|e| WalletStorageError::DataInconsistent {
-                operation: OPERATION,
-                details: format!("Corrupt db: invalid lock amount '{amount}' for lock {lock_id}: {e}"),
-            })?;
-            spends.push((vault_address, revealed_before, amount));
+            spends.push((vault_address, revealed_before));
         }
         Ok(spends)
     }
@@ -442,11 +507,8 @@ impl<'a> WriteTransaction<'a> {
         lock_id: WalletLockId,
         vault_address: VaultId,
         revealed_before: Amount,
-        amount: Amount,
         diff: &SubstateDiff,
     ) -> Result<(), WalletStorageError> {
-        const OPERATION: &str = "record_finalized_revealed_spend";
-
         let Some(transaction_id) = self.lock_transaction_id(lock_id)? else {
             // No transaction linked to the lock — the spend cannot be attributed, so skip recording.
             return Ok(());
@@ -465,18 +527,12 @@ impl<'a> WriteTransaction<'a> {
         let vault = self.vaults_get(&vault_address)?;
         let (revealed_after, vault_version) = match diff_vault {
             Some((revealed_after, version)) => (revealed_after, version),
-            None => {
-                let revealed_after =
-                    revealed_before
-                        .checked_sub(amount)
-                        .ok_or_else(|| WalletStorageError::OperationError {
-                            operation: OPERATION,
-                            details: format!("revealed balance {revealed_before} is less than spent amount {amount}"),
-                        })?;
-                (revealed_after, vault.vault_version)
-            },
+            // A linked transaction whose finalized diff omits the locked vault (e.g. OnlyFeeAccepted)
+            // left that vault untouched on-chain, so restore its pre-lock revealed balance.
+            None => (revealed_before, vault.vault_version),
         };
         if revealed_after == revealed_before {
+            self.vaults_update(vault_address, vault_version, revealed_after, vault.confidential_balance)?;
             return Ok(());
         }
 
@@ -645,12 +701,12 @@ impl<'a> WriteTransaction<'a> {
 }
 
 impl CommittableStore for WriteTransaction<'_> {
-    fn commit(&mut self) -> Result<(), WalletStorageError> {
+    fn commit(mut self) -> Result<(), WalletStorageError> {
         self.transaction.commit_internal()?;
         Ok(())
     }
 
-    fn rollback(&mut self) -> Result<(), WalletStorageError> {
+    fn rollback(mut self) -> Result<(), WalletStorageError> {
         self.transaction.rollback_internal()?;
         Ok(())
     }
@@ -685,64 +741,6 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             .on_conflict_do_nothing()
             .execute(self.connection())
             .map_err(|e| WalletStorageError::general("key_manager_insert", e))?;
-
-        Ok(())
-    }
-
-    fn key_manager_set_active_index(&mut self, branch: &str, index: u64) -> Result<(), WalletStorageError> {
-        use crate::schema::key_manager_states;
-        let index = i64::try_from(index)
-            .map_err(|_| WalletStorageError::general("key_manager_set_active_index", "index too large"))?;
-
-        // Ensure it exists
-        self.key_manager_insert_or_ignore(branch, index as u64)?;
-
-        let active_id = key_manager_states::table
-            .select(key_manager_states::id)
-            .filter(key_manager_states::branch_seed.eq(branch))
-            .filter(key_manager_states::index.eq(index))
-            .limit(1)
-            .first::<i32>(self.connection())
-            .optional()
-            .map_err(|e| WalletStorageError::general("key_manager_set_active_index", e))?
-            .ok_or_else(|| WalletStorageError::NotFound {
-                operation: "key_manager_set_active_index",
-                entity: "key_manager_states".to_string(),
-                key: format!("branch = {}, index = {}", branch, index),
-            })?;
-
-        diesel::update(key_manager_states::table)
-            .set((
-                key_manager_states::is_active.eq(false),
-                key_manager_states::updated_at.eq(diesel::dsl::now),
-            ))
-            .filter(key_manager_states::branch_seed.eq(branch))
-            .filter(key_manager_states::is_active.eq(true))
-            .execute(self.connection())
-            .map_err(|e| WalletStorageError::general("key_manager_set_active_index", e))?;
-
-        diesel::update(key_manager_states::table)
-            .set((
-                key_manager_states::is_active.eq(true),
-                key_manager_states::updated_at.eq(diesel::dsl::now),
-            ))
-            .filter(key_manager_states::id.eq(active_id))
-            .execute(self.connection())
-            .map_err(|e| WalletStorageError::general("key_manager_set_active_index", e))?;
-
-        Ok(())
-    }
-
-    fn key_manager_reset_index(&mut self, branch: &str, index: u64) -> Result<(), WalletStorageError> {
-        const OPERATION: &str = "key_manager_reset_index";
-        use crate::schema::key_manager_states;
-        let index = i64::try_from(index).map_err(|_| WalletStorageError::general(OPERATION, "index too large"))?;
-
-        diesel::delete(key_manager_states::table)
-            .filter(key_manager_states::branch_seed.eq(branch))
-            .filter(key_manager_states::index.gt(index))
-            .execute(self.connection())
-            .map_err(|e| WalletStorageError::general(OPERATION, e))?;
 
         Ok(())
     }
@@ -905,7 +903,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             .set((
                 transactions::result.eq(update.result.map(serialize_json).transpose()?),
                 transactions::status.eq(update.new_status.as_key_str()),
-                transactions::final_fee.eq(update.final_fee.map(|v| v as i64)),
+                transactions::final_fee.eq(update.final_fee.map(u64_to_sql)),
                 transactions::qcs.eq(update.qcs.map(serialize_json).transpose()?),
                 transactions::executed_time_ms.eq(update
                     .execution_time
@@ -953,7 +951,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 substates::module_name.eq(&module_name),
                 substates::template_address.eq(template_addr.map(|a| a.to_string())),
                 substates::referenced_substates.eq(serialize_json(&referenced_substates)?),
-                substates::version.eq(substate_id.version().as_u64() as i64),
+                substates::version.eq(u64_to_sql(substate_id.version().as_u64())),
             ))
             .on_conflict(substates::address)
             .do_update()
@@ -961,7 +959,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 substates::module_name.eq(&module_name),
                 substates::template_address.eq(template_addr.map(|a| a.to_string())),
                 substates::referenced_substates.eq(serialize_json(&referenced_substates)?),
-                substates::version.eq(substate_id.version().as_u64() as i64),
+                substates::version.eq(u64_to_sql(substate_id.version().as_u64())),
             ))
             .execute(self.connection())
             .map_err(|e| WalletStorageError::general("substates_upsert_root", e))?;
@@ -982,14 +980,14 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 substates::address.eq(address.substate_id().to_string()),
                 substates::parent_address.eq(Some(parent.to_string())),
                 substates::referenced_substates.eq(serialize_json(&referenced_substates)?),
-                substates::version.eq(address.version().as_u64() as i64),
+                substates::version.eq(u64_to_sql(address.version().as_u64())),
             ))
             .on_conflict(substates::address)
             .do_update()
             .set((
                 substates::parent_address.eq(Some(parent.to_string())),
                 substates::referenced_substates.eq(serialize_json(&referenced_substates)?),
-                substates::version.eq(address.version().as_u64() as i64),
+                substates::version.eq(u64_to_sql(address.version().as_u64())),
             ))
             .execute(self.connection())
             .map_err(|e| WalletStorageError::general("substates_upsert_child", e))?;
@@ -1073,7 +1071,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 accounts::owner_key_id.eq(owner_key_id.as_ref().map(serialize_json).transpose()?),
                 accounts::owner_public_key.eq(serialize_hex(owner_public_key)),
                 accounts::stealth_resources.eq(serialize_json(&associated_stealth_resources)?),
-                accounts::birthday_epoch.eq(birthday_epoch.as_u64() as i64),
+                accounts::birthday_epoch.eq(u64_to_sql(birthday_epoch.as_u64())),
                 accounts::is_confirmed_on_chain.eq(is_confirmed_on_chain),
                 accounts::is_default.eq(is_default),
             ))
@@ -1194,8 +1192,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         let values = (
             vaults::account_id.eq(account_id),
             vaults::address.eq(vault.id.to_string()),
-            vaults::vault_version.eq(i64::try_from(vault.vault_version.as_u64())
-                .map_err(|e| WalletStorageError::bad_query("vaults_insert", format!("invalid vault version: {e}")))?),
+            vaults::vault_version.eq(u64_to_sql(vault.vault_version.as_u64())),
             vaults::revealed_balance.eq(vault.revealed_balance.to_string()),
             vaults::confidential_balance.eq(vault.confidential_balance.to_string()),
             vaults::resource_address.eq(vault.resource_address.to_string()),
@@ -1221,8 +1218,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         use crate::schema::vaults;
 
         let changeset = (
-            vaults::vault_version.eq(i64::try_from(vault_version.as_u64())
-                .map_err(|e| WalletStorageError::bad_query("vaults_update", format!("invalid vault version: {e}")))?),
+            vaults::vault_version.eq(u64_to_sql(vault_version.as_u64())),
             vaults::revealed_balance.eq(revealed_balance.to_string()),
             vaults::confidential_balance.eq(confidential_balance.to_string()),
         );
@@ -1274,7 +1270,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             account_balance_changes::resource_id.eq(resource_id),
             account_balance_changes::account_address.eq(change.account_address.to_string()),
             account_balance_changes::vault_address.eq(change.vault_address.as_ref().map(ToString::to_string)),
-            account_balance_changes::vault_version.eq(change.vault_version.map(|v| v.as_u64() as i64)),
+            account_balance_changes::vault_version.eq(change.vault_version.map(|v| u64_to_sql(v.as_u64()))),
             account_balance_changes::resource_address.eq(change.resource_address.to_string()),
             account_balance_changes::token_symbol.eq(&change.token_symbol),
             account_balance_changes::divisibility.eq(i32::from(change.divisibility)),
@@ -1332,30 +1328,20 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             } else {
                 change.confidential_after.to_string()
             };
-            if merged_revealed_after == existing_revealed_after &&
-                merged_confidential_after == existing_confidential_after
-            {
-                return Ok(false);
-            }
-            if revealed_before == merged_revealed_after && confidential_before == merged_confidential_after {
-                let deleted = diesel::delete(account_balance_changes::table.filter(account_balance_changes::id.eq(id)))
-                    .execute(self.connection())
-                    .map_err(|e| WalletStorageError::general(OPERATION, e))?;
-                return Ok(deleted == 1);
-            }
-            let updated = diesel::update(account_balance_changes::table.filter(account_balance_changes::id.eq(id)))
-                .set((
-                    account_balance_changes::revealed_after.eq(merged_revealed_after),
-                    account_balance_changes::confidential_after.eq(merged_confidential_after),
-                ))
-                .execute(self.connection())
-                .map_err(|e| WalletStorageError::general(OPERATION, e))?;
-            return Ok(updated == 1);
+            return self.apply_merged_balance_change(
+                id,
+                &revealed_before,
+                &existing_revealed_after,
+                &merged_revealed_after,
+                &confidential_before,
+                &existing_confidential_after,
+                &merged_confidential_after,
+            );
         };
         let vault_address = vault_address.to_string();
         let maybe_existing = account_balance_changes::table
             .filter(account_balance_changes::vault_address.eq(Some(vault_address)))
-            .filter(account_balance_changes::vault_version.eq(Some(vault_version.as_u64() as i64)))
+            .filter(account_balance_changes::vault_version.eq(Some(u64_to_sql(vault_version.as_u64()))))
             .select((
                 account_balance_changes::id,
                 account_balance_changes::source_type,
@@ -1424,25 +1410,15 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             } else {
                 existing_confidential_after.clone()
             };
-            if merged_revealed_after == existing_revealed_after &&
-                merged_confidential_after == existing_confidential_after
-            {
-                return Ok(false);
-            }
-            if revealed_before == merged_revealed_after && confidential_before == merged_confidential_after {
-                let deleted = diesel::delete(account_balance_changes::table.filter(account_balance_changes::id.eq(id)))
-                    .execute(self.connection())
-                    .map_err(|e| WalletStorageError::general(OPERATION, e))?;
-                return Ok(deleted == 1);
-            }
-            let updated = diesel::update(account_balance_changes::table.filter(account_balance_changes::id.eq(id)))
-                .set((
-                    account_balance_changes::revealed_after.eq(merged_revealed_after),
-                    account_balance_changes::confidential_after.eq(merged_confidential_after),
-                ))
-                .execute(self.connection())
-                .map_err(|e| WalletStorageError::general(OPERATION, e))?;
-            return Ok(updated == 1);
+            return self.apply_merged_balance_change(
+                id,
+                &revealed_before,
+                &existing_revealed_after,
+                &merged_revealed_after,
+                &confidential_before,
+                &existing_confidential_after,
+                &merged_confidential_after,
+            );
         };
 
         let incoming_transaction_id = source.transaction_id().map(|id| id.to_string());
@@ -1451,11 +1427,10 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         let confidential_after = change.confidential_after.to_string();
 
         if existing_is_transaction {
-            // A transaction row is written in up to two steps that converge onto one row: its revealed spend
-            // when the transaction is finalized, and its confidential effect on the next account refresh. It
-            // may therefore only be extended by a further record of the SAME transaction, and only for a
-            // balance dimension it has not already recorded. A different transaction, or a re-statement of an
-            // already-recorded dimension (a replayed event), must not modify it.
+            // A transaction row converges onto one row across its finalized revealed spend, multi-lock
+            // stealth finalizations, and subsequent account refresh. Only the same transaction may extend it:
+            // confidential updates may chain from `existing_confidential_after` (e.g. a second lock on the same
+            // transaction), whereas a stale re-statement of an already-recorded dimension must not modify it.
             if incoming_transaction_id != existing_transaction_id {
                 return Ok(false);
             }
@@ -1463,35 +1438,34 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             let incoming_changes_confidential = change.confidential_before != change.confidential_after;
             let existing_changed_revealed = revealed_before != existing_revealed_after;
             let existing_changed_confidential = confidential_before != existing_confidential_after;
+            let confidential_continues_from_existing =
+                change.confidential_before.to_string() == existing_confidential_after;
             if (incoming_changes_revealed && existing_changed_revealed) ||
-                (incoming_changes_confidential && existing_changed_confidential)
+                (incoming_changes_confidential &&
+                    existing_changed_confidential &&
+                    !confidential_continues_from_existing)
             {
                 return Ok(false);
             }
             let merged_revealed_after = if incoming_changes_revealed {
                 revealed_after
             } else {
-                existing_revealed_after
+                existing_revealed_after.clone()
             };
             let merged_confidential_after = if incoming_changes_confidential {
                 confidential_after
             } else {
-                existing_confidential_after
+                existing_confidential_after.clone()
             };
-            if revealed_before == merged_revealed_after && confidential_before == merged_confidential_after {
-                let deleted = diesel::delete(account_balance_changes::table.filter(account_balance_changes::id.eq(id)))
-                    .execute(self.connection())
-                    .map_err(|e| WalletStorageError::general(OPERATION, e))?;
-                return Ok(deleted == 1);
-            }
-            let updated = diesel::update(account_balance_changes::table.filter(account_balance_changes::id.eq(id)))
-                .set((
-                    account_balance_changes::revealed_after.eq(merged_revealed_after),
-                    account_balance_changes::confidential_after.eq(merged_confidential_after),
-                ))
-                .execute(self.connection())
-                .map_err(|e| WalletStorageError::general(OPERATION, e))?;
-            return Ok(updated == 1);
+            return self.apply_merged_balance_change(
+                id,
+                &revealed_before,
+                &existing_revealed_after,
+                &merged_revealed_after,
+                &confidential_before,
+                &existing_confidential_after,
+                &merged_confidential_after,
+            );
         }
 
         // The existing row is a scan/recovery record. An incoming transaction is linked to it via
@@ -1542,7 +1516,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         let updated = diesel::update(
             account_balance_changes::table
                 .filter(account_balance_changes::vault_address.eq(Some(vault_address)))
-                .filter(account_balance_changes::vault_version.eq(Some(vault_version.as_u64() as i64)))
+                .filter(account_balance_changes::vault_version.eq(Some(u64_to_sql(vault_version.as_u64()))))
                 .filter(account_balance_changes::transaction_id.is_null()),
         )
         .set((
@@ -1566,12 +1540,6 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         if amount_to_lock.is_zero() {
             // No-op
             return Ok(());
-        }
-        if amount_to_lock.is_negative() {
-            return Err(WalletStorageError::bad_query(
-                OPERATION,
-                "amount to lock cannot be negative",
-            ));
         }
 
         self.ensure_lock_exists(lock_id)?;
@@ -1775,6 +1743,8 @@ impl WalletStoreWriter for WriteTransaction<'_> {
     ) -> Result<ConfidentialOutputModel, WalletStorageError> {
         use crate::schema::{accounts, confidential_outputs, vaults};
 
+        self.ensure_lock_exists(lock_id)?;
+
         let vault_db_id = vaults::table
             .select(vaults::id)
             .filter(vaults::address.eq(vault_id.to_string()))
@@ -1835,7 +1805,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                     details: "Corrupt db: invalid hex representation".to_string(),
                 }
             })?,
-            value: (locked_output.value as u64).into(),
+            value: sql_to_u64(locked_output.value).into(),
             sender_public_nonce: locked_output
                 .sender_public_nonce
                 .map(|nonce| {
@@ -1883,7 +1853,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 confidential_outputs::vault_id.eq(vault_id),
                 confidential_outputs::commitment.eq(output.commitment.to_hex()),
                 // TODO: allow arbitrary precision in wallet
-                confidential_outputs::value.eq(output.value.to_u64_checked().expect("value overflow u64") as i64),
+                confidential_outputs::value.eq(u64_to_sql(output.value.to_u64_checked().expect("value overflow u64"))),
                 confidential_outputs::sender_public_nonce.eq(output.sender_public_nonce.map(|pk| pk.to_hex())),
                 confidential_outputs::view_only_key_id.eq(serialize_json(&output.view_only_key_id)?),
                 confidential_outputs::owner_key_id.eq(output.owner_key_id.as_ref().map(serialize_json).transpose()?),
@@ -1896,6 +1866,48 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             .map_err(|e| WalletStorageError::general("outputs_insert", e))?;
 
         Ok(())
+    }
+
+    fn confidential_outputs_set_status_by_commitments(
+        &mut self,
+        vault_id: &VaultId,
+        commitments: &[PedersenCommitmentBytes],
+        from_status: OutputStatus,
+        to_status: OutputStatus,
+    ) -> Result<usize, WalletStorageError> {
+        const OPERATION: &str = "confidential_outputs_set_status_by_commitments";
+        use crate::schema::{confidential_outputs, vaults};
+
+        if commitments.is_empty() {
+            return Ok(0);
+        }
+
+        let vault_db_id = vaults::table
+            .select(vaults::id)
+            .filter(vaults::address.eq(vault_id.to_string()))
+            .first::<i32>(self.connection())
+            .optional()
+            .map_err(|e| WalletStorageError::general(OPERATION, e))?
+            .ok_or_else(|| WalletStorageError::NotFound {
+                operation: OPERATION,
+                entity: "vault".to_string(),
+                key: vault_id.to_string(),
+            })?;
+
+        // Chunk to stay well below SQLite's SQLITE_MAX_VARIABLE_NUMBER limit.
+        let mut updated = 0usize;
+        for chunk in commitments.chunks(500) {
+            let commitment_hexes = chunk.iter().map(|c| c.to_hex()).collect::<Vec<_>>();
+            updated += diesel::update(confidential_outputs::table)
+                .filter(confidential_outputs::vault_id.eq(vault_db_id))
+                .filter(confidential_outputs::status.eq(from_status.as_key_str()))
+                .filter(confidential_outputs::commitment.eq_any(&commitment_hexes))
+                .set(confidential_outputs::status.eq(to_status.as_key_str()))
+                .execute(self.connection())
+                .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+        }
+
+        Ok(updated)
     }
 
     fn confidential_outputs_release_by_lock_id(&mut self, lock_id: WalletLockId) -> Result<(), WalletStorageError> {
@@ -1943,20 +1955,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         let locked_output = stealth_outputs::table
             .filter(stealth_outputs::resource_address.eq(resource_address.to_string()))
             .filter(stealth_outputs::owner_account_id.eq(account_id))
-            .filter(
-                stealth_outputs::status
-                    .eq(OutputStatus::Unspent.as_key_str())
-                    // Allow locking a UTXO created within the transaction
-                    .or(stealth_outputs::status
-                        .eq(OutputStatus::LockedUnconfirmed.as_key_str())
-                        .and(stealth_outputs::lock_id.eq(lock_id))),
-            )
-            // We have the key to spend
-            .filter(stealth_outputs::owner_key_id.is_not_null())
-            // Rows stored before the Burnt status hold a burnt output as Unspent with is_burnt set.
-            .filter(stealth_outputs::is_burnt.eq(false))
-            .filter(stealth_outputs::is_frozen.eq(false))
-            .filter(stealth_outputs::is_condition_spendable.eq(true))
+            .filter(stealth_output_spendable_predicate(lock_id))
             // `value` is u64 stored in a signed BigInt column; values >= 2^63 wrap to negative.
             // Sort non-negatives first (small u64s ascending) then negatives (large u64s ascending) to recover u64 order.
             .order_by(dsl::sql::<diesel::sql_types::Integer>(
@@ -1989,43 +1988,6 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         Ok(output)
     }
 
-    fn stealth_outputs_lock_many(
-        &mut self,
-        resource_address: &ResourceAddress,
-        utxos: &[&PedersenCommitmentBytes],
-        lock_id: WalletLockId,
-    ) -> Result<(), WalletStorageError> {
-        const OPERATION: &str = "stealth_outputs_lock_many";
-        use crate::schema::stealth_outputs;
-
-        let num_rows = diesel::update(stealth_outputs::table)
-            .set((
-                stealth_outputs::status.eq(OutputStatus::LockedForSpend.as_key_str()),
-                stealth_outputs::lock_id.eq(lock_id),
-                stealth_outputs::locked_at.eq(dsl::now),
-            ))
-            .filter(stealth_outputs::resource_address.eq(resource_address.to_string()))
-            .filter(stealth_outputs::commitment.eq_any(utxos.iter().map(|id| serialize_hex(id.as_ref()))))
-            .execute(self.connection())
-            .map_err(|e| WalletStorageError::general(OPERATION, e))?;
-
-        if num_rows != utxos.len() {
-            return Err(WalletStorageError::NotFound {
-                operation: OPERATION,
-                entity: "stealth_output".to_string(),
-                key: format!(
-                    "{}/{} found: resource_address={}, utxos={}",
-                    num_rows,
-                    utxos.len(),
-                    resource_address,
-                    utxos.display()
-                ),
-            });
-        }
-
-        Ok(())
-    }
-
     fn stealth_outputs_lock_many_for_account(
         &mut self,
         account_address: &ComponentAddress,
@@ -2037,6 +1999,9 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         use crate::schema::{accounts, stealth_outputs};
 
         self.ensure_lock_exists(lock_id)?;
+        if utxos.is_empty() {
+            return Ok(());
+        }
 
         let account_id = accounts::table
             .select(accounts::id)
@@ -2044,8 +2009,35 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             .first::<i32>(self.connection())
             .map_err(|e| WalletStorageError::general(OPERATION, e))?;
 
+        let commitments: Vec<String> = utxos.iter().map(|id| serialize_hex(id.as_ref())).collect();
+        let resource_str = resource_address.to_string();
+
         // The `owner_account_id` filter is the account-scoping guard: caller-supplied commitments can only ever match
         // rows owned by this account, so a commitment belonging to another account is never locked here.
+        let matching_rows = stealth_outputs::table
+            .filter(stealth_outputs::owner_account_id.eq(account_id))
+            .filter(stealth_outputs::resource_address.eq(&resource_str))
+            .filter(stealth_outputs::commitment.eq_any(&commitments))
+            .filter(stealth_output_spendable_predicate(lock_id))
+            .count()
+            .get_result::<i64>(self.connection())
+            .map_err(|e| WalletStorageError::general(OPERATION, e))? as usize;
+
+        if matching_rows != utxos.len() {
+            return Err(WalletStorageError::NotFound {
+                operation: OPERATION,
+                entity: "stealth_output".to_string(),
+                key: format!(
+                    "{}/{} found: account={}, resource_address={}, utxos={}",
+                    matching_rows,
+                    utxos.len(),
+                    account_address,
+                    resource_address,
+                    utxos.display()
+                ),
+            });
+        }
+
         let num_rows = diesel::update(stealth_outputs::table)
             .set((
                 stealth_outputs::status.eq(OutputStatus::LockedForSpend.as_key_str()),
@@ -2053,8 +2045,9 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 stealth_outputs::locked_at.eq(dsl::now),
             ))
             .filter(stealth_outputs::owner_account_id.eq(account_id))
-            .filter(stealth_outputs::resource_address.eq(resource_address.to_string()))
-            .filter(stealth_outputs::commitment.eq_any(utxos.iter().map(|id| serialize_hex(id.as_ref()))))
+            .filter(stealth_outputs::resource_address.eq(&resource_str))
+            .filter(stealth_outputs::commitment.eq_any(&commitments))
+            .filter(stealth_output_spendable_predicate(lock_id))
             .execute(self.connection())
             .map_err(|e| WalletStorageError::general(OPERATION, e))?;
 
@@ -2090,7 +2083,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                     .assume_not_null()),
                 stealth_outputs::resource_address.eq(output.resource_address.to_string()),
                 stealth_outputs::commitment.eq(output.commitment.to_hex()),
-                stealth_outputs::value.eq(output.value as i64),
+                stealth_outputs::value.eq(u64_to_sql(output.value)),
                 stealth_outputs::sender_public_nonce.eq(serialize_hex(output.sender_public_nonce)),
                 stealth_outputs::view_only_key_id.eq(serialize_json(&output.view_only_key_id)?),
                 stealth_outputs::owner_key_id.eq(output.owner_key_id.as_ref().map(serialize_json).transpose()?),
@@ -2099,21 +2092,34 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 stealth_outputs::memo_json.eq(output.memo.as_ref().map(serialize_json).transpose()?),
                 stealth_outputs::spend_key.eq(output.auth.spend_key().map(serialize_hex)),
                 stealth_outputs::condition_root.eq(output.auth.condition_root().map(serialize_hex)),
-                stealth_outputs::minimum_value_promise.eq(output.minimum_value_promise as i64),
+                stealth_outputs::minimum_value_promise.eq(u64_to_sql(output.minimum_value_promise)),
                 stealth_outputs::is_on_chain.eq(output.is_on_chain),
                 stealth_outputs::status.eq(output.status.as_key_str()),
                 stealth_outputs::is_burnt.eq(output.is_burnt),
                 stealth_outputs::is_frozen.eq(output.is_frozen),
                 stealth_outputs::is_condition_spendable.eq(output.is_condition_spendable),
                 stealth_outputs::lock_id.eq(output.lock_id),
-                stealth_outputs::proven_version.eq(output.proven_up.map(|p| p.version.as_u64() as i64)),
-                stealth_outputs::proven_up_epoch.eq(output.proven_up.map(|p| p.epoch.as_u64() as i64)),
-                stealth_outputs::spent_version.eq(output.spent_version.map(|v| v.as_u64() as i64)),
+                stealth_outputs::proven_version.eq(output.proven_up.map(|p| u64_to_sql(p.version.as_u64()))),
+                stealth_outputs::proven_up_epoch.eq(output.proven_up.map(|p| u64_to_sql(p.epoch.as_u64()))),
+                stealth_outputs::spent_version.eq(output.spent_version.map(|v| u64_to_sql(v.as_u64()))),
             ))
             .execute(self.connection())
             .map_err(|e| WalletStorageError::general(OPERATION, e))?;
 
         Ok(())
+    }
+
+    fn stealth_outputs_delete_invalid(&mut self, address: &UtxoAddress) -> Result<bool, WalletStorageError> {
+        const OPERATION: &str = "stealth_outputs_delete_invalid";
+        use crate::schema::stealth_outputs;
+
+        let num_rows = diesel::delete(stealth_outputs::table)
+            .filter(stealth_outputs::resource_address.eq(address.resource_address().to_string()))
+            .filter(stealth_outputs::commitment.eq(serialize_hex(address.id().into_commitment_bytes())))
+            .filter(stealth_outputs::status.eq(OutputStatus::Invalid.as_key_str()))
+            .execute(self.connection())
+            .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+        Ok(num_rows > 0)
     }
 
     fn stealth_outputs_mark_as_spent(
@@ -2214,7 +2220,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         const OPERATION: &str = "stealth_outputs_record_spent_version";
         use crate::schema::stealth_outputs;
 
-        let version = version.as_u64() as i64;
+        let version = u64_to_sql(version.as_u64());
         diesel::update(stealth_outputs::table)
             .set(stealth_outputs::spent_version.eq(version))
             .filter(stealth_outputs::resource_address.eq(address.resource_address().to_string()))
@@ -2239,11 +2245,11 @@ impl WalletStoreWriter for WriteTransaction<'_> {
 
         let resource_address = address.resource_address().to_string();
         let commitment = serialize_hex(address.id().into_commitment_bytes());
-        let version = proven_up.version.as_u64() as i64;
+        let version = u64_to_sql(proven_up.version.as_u64());
         let num_rows = diesel::update(stealth_outputs::table)
             .set((
                 stealth_outputs::proven_version.eq(version),
-                stealth_outputs::proven_up_epoch.eq(proven_up.epoch.as_u64() as i64),
+                stealth_outputs::proven_up_epoch.eq(u64_to_sql(proven_up.epoch.as_u64())),
                 stealth_outputs::updated_at.eq(dsl::now),
             ))
             .filter(stealth_outputs::resource_address.eq(&resource_address))
@@ -2534,6 +2540,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 requester: &serialize_json(request.requester)?,
                 status: SigningRequestStatus::Pending.as_key_str(),
                 expires_at: PrimitiveDateTime::new(expires_at.date(), expires_at.time()),
+                authorizers: &serialize_json(request.authorizers)?,
             })
             .execute(self.connection())
             .map_err(|e| WalletStorageError::general(OPERATION, e))?;
@@ -2699,8 +2706,8 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         // and decrements the vaults' revealed balances, so the decreases can be recorded as balance changes.
         let revealed_spends = self.locked_revealed_spend(lock_id)?;
         self.vaults_finalized_locked_revealed_funds(lock_id).optional()?;
-        for (vault_address, revealed_before, amount) in revealed_spends {
-            self.record_finalized_revealed_spend(lock_id, vault_address, revealed_before, amount, diff)?;
+        for (vault_address, revealed_before) in revealed_spends {
+            self.record_finalized_revealed_spend(lock_id, vault_address, revealed_before, diff)?;
         }
         self.record_finalized_stealth_spends(lock_id, affected_stealth_balances, diff)?;
         self.locks_delete(lock_id)?;
@@ -2988,7 +2995,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                         .single_value()
                         .assume_not_null()),
                     shard_state_versions::shard.eq(shard.as_u32() as i32),
-                    shard_state_versions::state_version.eq(state_version.as_u64() as i64),
+                    shard_state_versions::state_version.eq(u64_to_sql(state_version.as_u64())),
                 ))
                 .on_conflict((
                     shard_state_versions::account_id,
@@ -2996,7 +3003,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                     shard_state_versions::shard,
                 ))
                 .do_update()
-                .set(shard_state_versions::state_version.eq(state_version.as_u64() as i64))
+                .set(shard_state_versions::state_version.eq(u64_to_sql(state_version.as_u64())))
                 .execute(self.connection())
                 .map_err(|e| WalletStorageError::general(OPERATION, e))?;
         }
@@ -3014,9 +3021,9 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         use crate::schema::{accounts, resources, shard_state_version_claims};
 
         for (shard, claim) in claims {
-            let state_version = claim.state_version.as_u64() as i64;
-            let first_state_version = claim.first_state_version.as_u64() as i64;
-            let verified_epoch = claim.verified_epoch.map(|epoch| epoch.as_u64() as i64);
+            let state_version = u64_to_sql(claim.state_version.as_u64());
+            let first_state_version = u64_to_sql(claim.first_state_version.as_u64());
+            let verified_epoch = claim.verified_epoch.map(|epoch| u64_to_sql(epoch.as_u64()));
             diesel::insert_into(shard_state_version_claims::table)
                 .values((
                     shard_state_version_claims::account_id.eq(accounts::table
@@ -3137,7 +3144,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                             utxo_process_queue::resource_address.eq(resource_address.to_string()),
                             utxo_process_queue::shard.eq(unspent_at.map(|(shard, _)| shard.as_u32() as i32)),
                             utxo_process_queue::state_version
-                                .eq(unspent_at.map(|(_, version)| version.as_u64() as i64)),
+                                .eq(unspent_at.map(|(_, version)| u64_to_sql(version.as_u64()))),
                         ))
                         .execute(self.connection())
                         .map_err(|e| WalletStorageError::general(OPERATION, e))?;
@@ -3145,18 +3152,19 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 Some((id, shard, state_version)) => {
                     let held = shard
                         .zip(state_version)
-                        .map(|(shard, version)| (Shard::from(shard as u32), StateVersion::new(version as u64)));
+                        .map(|(shard, version)| (Shard::from(shard as u32), StateVersion::new(sql_to_u64(version))));
                     let merged = QueuedUtxo::merge_unspent_at(held, unspent_at);
-                    if merged != held {
-                        diesel::update(utxo_process_queue::table.filter(utxo_process_queue::id.eq(id)))
-                            .set((
-                                utxo_process_queue::shard.eq(merged.map(|(shard, _)| shard.as_u32() as i32)),
-                                utxo_process_queue::state_version
-                                    .eq(merged.map(|(_, version)| version.as_u64() as i64)),
-                            ))
-                            .execute(self.connection())
-                            .map_err(|e| WalletStorageError::general(OPERATION, e))?;
-                    }
+                    // The pair may now stand for another output with it, so a lookup made before must not
+                    // acknowledge the entry, even when its placement is unchanged.
+                    diesel::update(utxo_process_queue::table.filter(utxo_process_queue::id.eq(id)))
+                        .set((
+                            utxo_process_queue::shard.eq(merged.map(|(shard, _)| shard.as_u32() as i32)),
+                            utxo_process_queue::state_version
+                                .eq(merged.map(|(_, version)| u64_to_sql(version.as_u64()))),
+                            utxo_process_queue::generation.eq(utxo_process_queue::generation + 1),
+                        ))
+                        .execute(self.connection())
+                        .map_err(|e| WalletStorageError::general(OPERATION, e))?;
                 },
             }
         }
@@ -3164,34 +3172,73 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         Ok(())
     }
 
-    fn utxo_process_queue_remove_item(
-        &mut self,
-        resource_address: ResourceAddress,
-        tag: UtxoTag,
-        public_nonce: RistrettoPublicKeyBytes,
-    ) -> Result<(), WalletStorageError> {
-        const OPERATION: &str = "utxo_process_queue_remove_item";
+    fn utxo_process_queue_ack(&mut self, entries: &[QueuedEntry]) -> Result<usize, WalletStorageError> {
+        const OPERATION: &str = "utxo_process_queue_ack";
         use crate::schema::utxo_process_queue;
 
-        let num_affected = diesel::delete(utxo_process_queue::table)
-            .filter(utxo_process_queue::resource_address.eq(resource_address.to_string()))
-            .filter(utxo_process_queue::utxo_tag.eq(tag.value() as i32))
-            .filter(utxo_process_queue::public_nonce.eq(serialize_hex(public_nonce)))
+        let mut num_removed = 0;
+        for entry in entries {
+            let Ok(id) = i32::try_from(entry.id) else {
+                continue;
+            };
+            num_removed += diesel::delete(utxo_process_queue::table)
+                .filter(utxo_process_queue::id.eq(id))
+                .filter(utxo_process_queue::generation.eq(u64_to_sql(entry.generation)))
+                .execute(self.connection())
+                .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+        }
+        Ok(num_removed)
+    }
+
+    fn utxo_unheld_spends_record(
+        &mut self,
+        resource_address: &ResourceAddress,
+        commitments: &[PedersenCommitmentBytes],
+    ) -> Result<(), WalletStorageError> {
+        const OPERATION: &str = "utxo_unheld_spends_record";
+        use crate::schema::{utxo_process_queue, utxo_unheld_spends};
+
+        let resource_address = resource_address.to_string();
+        let has_queued = diesel::select(diesel::dsl::exists(
+            utxo_process_queue::table.filter(utxo_process_queue::resource_address.eq(&resource_address)),
+        ))
+        .get_result::<bool>(self.connection())
+        .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+        if !has_queued {
+            diesel::delete(utxo_unheld_spends::table)
+                .filter(utxo_unheld_spends::resource_address.eq(&resource_address))
+                .execute(self.connection())
+                .map_err(|e| WalletStorageError::general(OPERATION, e))?;
+            return Ok(());
+        }
+        if commitments.is_empty() {
+            return Ok(());
+        }
+        let rows = commitments
+            .iter()
+            .map(|commitment| {
+                (
+                    utxo_unheld_spends::resource_address.eq(&resource_address),
+                    utxo_unheld_spends::commitment.eq(crate::serialization::serialize_hex(commitment)),
+                )
+            })
+            .collect::<Vec<_>>();
+        diesel::insert_into(utxo_unheld_spends::table)
+            .values(rows)
             .execute(self.connection())
             .map_err(|e| WalletStorageError::general(OPERATION, e))?;
-
-        if num_affected == 0 {
-            return Err(WalletStorageError::NotFound {
-                operation: OPERATION,
-                entity: "utxo_process_queue item".to_string(),
-                key: format!(
-                    "resource_address={}, tag={}, public_nonce={}",
-                    resource_address, tag, public_nonce
-                ),
-            });
-        }
-
         Ok(())
+    }
+
+    fn utxo_unheld_spends_prune(&mut self, watermark: u64) -> Result<usize, WalletStorageError> {
+        const OPERATION: &str = "utxo_unheld_spends_prune";
+        use crate::schema::utxo_unheld_spends;
+
+        let watermark = i32::try_from(watermark).unwrap_or(i32::MAX);
+        diesel::delete(utxo_unheld_spends::table)
+            .filter(utxo_unheld_spends::id.le(watermark))
+            .execute(self.connection())
+            .map_err(|e| WalletStorageError::general(OPERATION, e))
     }
 
     // Address book
@@ -3405,7 +3452,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
 
         diesel::insert_into(trusted_validator_sets::table)
             .values((
-                trusted_validator_sets::epoch.eq(validator_set.epoch().as_u64() as i64),
+                trusted_validator_sets::epoch.eq(u64_to_sql(validator_set.epoch().as_u64())),
                 trusted_validator_sets::validator_set.eq(serialize_json(validator_set)?),
                 trusted_validator_sets::anchor.eq(anchor.map(|anchor| anchor.as_key_str())),
             ))
@@ -3539,6 +3586,7 @@ pub(crate) fn signing_request_from_row(
         id: row.id,
         unsigned_transaction: deserialize_json(&row.unsigned_transaction)?,
         seal_public_key: deserialize_hex_try_from(&row.seal_public_key)?,
+        authorizers: deserialize_json(&row.authorizers)?,
         key_id: deserialize_json(&row.key_id)?,
         signer_public_key: deserialize_hex_try_from(&row.signer_public_key)?,
         message_hash: deserialize_hex_try_from(&row.message_hash)?,
@@ -3551,6 +3599,22 @@ pub(crate) fn signing_request_from_row(
         created_at: row.created_at,
         updated_at: row.updated_at,
     })
+}
+
+/// Decodes the `UtxoAddress` of the stealth output row `id` from its stored resource address and commitment.
+fn stealth_output_row_address(id: i32, resx: &str, commitment: &str) -> Result<UtxoAddress, WalletStorageError> {
+    let resource_address: ResourceAddress = resx.parse().map_err(|_| WalletStorageError::DecodingError {
+        operation: "try_to_substate_id",
+        item: "output",
+        details: format!("Corrupt db: invalid resource address '{resx}' for id {id}"),
+    })?;
+    let commitment: PedersenCommitmentBytes =
+        deserialize_hex_try_from(commitment).map_err(|_| WalletStorageError::DecodingError {
+            operation: "try_into_output",
+            item: "output commitment",
+            details: "Corrupt db: invalid hex representation".to_string(),
+        })?;
+    Ok(UtxoAddress::new(resource_address, commitment.into()))
 }
 
 fn api_key_from_row(row: models::ApiKey) -> ApiKey {
@@ -3664,4 +3728,34 @@ impl DerefMut for WriteTransaction<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.transaction
     }
+}
+
+pub(crate) fn stealth_output_spendable_predicate(
+    lock_id: WalletLockId,
+) -> Box<
+    dyn diesel::BoxableExpression<
+            crate::schema::stealth_outputs::table,
+            diesel::sqlite::Sqlite,
+            SqlType = diesel::sql_types::Nullable<diesel::sql_types::Bool>,
+        >,
+> {
+    use diesel::ExpressionMethods;
+
+    use crate::schema::stealth_outputs;
+
+    Box::new(
+        stealth_outputs::status
+            .eq(OutputStatus::Unspent.as_key_str())
+            .and(stealth_outputs::is_on_chain.eq(true))
+            // Allow spending/locking a UTXO created within the same transaction lock
+            .or(stealth_outputs::status
+                .eq(OutputStatus::LockedUnconfirmed.as_key_str())
+                .and(stealth_outputs::lock_id.eq(lock_id)))
+            // We have the key to spend
+            .and(stealth_outputs::owner_key_id.is_not_null())
+            // Rows stored before the Burnt status hold a burnt output as Unspent with is_burnt set.
+            .and(stealth_outputs::is_burnt.eq(false))
+            .and(stealth_outputs::is_frozen.eq(false))
+            .and(stealth_outputs::is_condition_spendable.eq(true)),
+    )
 }

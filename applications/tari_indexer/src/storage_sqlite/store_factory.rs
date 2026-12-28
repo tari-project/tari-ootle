@@ -2195,9 +2195,16 @@ pub(crate) mod tests {
             detail: String,
         }
 
+        // diesel checks that every `?` is bound. The plan does not depend on the values, so
+        // bind NULL for each placeholder in the generated SQL.
+        let placeholders = query.matches('?').count();
         store
             .with_read_tx(move |tx| {
-                sql_query(format!("explain query plan {query}"))
+                let mut explain = sql_query(format!("explain query plan {query}")).into_boxed();
+                for _ in 0..placeholders {
+                    explain = explain.bind::<diesel::sql_types::Nullable<diesel::sql_types::Integer>, _>(None::<i32>);
+                }
+                explain
                     .load::<QueryPlanRow>(tx.connection())
                     .map_err(|e| StorageError::general("explain query plan", e))
             })

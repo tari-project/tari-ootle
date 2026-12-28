@@ -35,6 +35,8 @@ use tari_ootle_common_types::{
     displayable::Displayable,
     optional::Optional,
     shard::Shard,
+    sql_to_u64,
+    u64_to_sql,
 };
 use tari_ootle_transaction::{Transaction, TransactionId, TransactionSignature, UnsignedTransaction};
 use tari_ootle_wallet_sdk::{
@@ -901,7 +903,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             .set((
                 transactions::result.eq(update.result.map(serialize_json).transpose()?),
                 transactions::status.eq(update.new_status.as_key_str()),
-                transactions::final_fee.eq(update.final_fee.map(|v| v as i64)),
+                transactions::final_fee.eq(update.final_fee.map(u64_to_sql)),
                 transactions::qcs.eq(update.qcs.map(serialize_json).transpose()?),
                 transactions::executed_time_ms.eq(update
                     .execution_time
@@ -949,7 +951,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 substates::module_name.eq(&module_name),
                 substates::template_address.eq(template_addr.map(|a| a.to_string())),
                 substates::referenced_substates.eq(serialize_json(&referenced_substates)?),
-                substates::version.eq(substate_id.version().as_u64() as i64),
+                substates::version.eq(u64_to_sql(substate_id.version().as_u64())),
             ))
             .on_conflict(substates::address)
             .do_update()
@@ -957,7 +959,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 substates::module_name.eq(&module_name),
                 substates::template_address.eq(template_addr.map(|a| a.to_string())),
                 substates::referenced_substates.eq(serialize_json(&referenced_substates)?),
-                substates::version.eq(substate_id.version().as_u64() as i64),
+                substates::version.eq(u64_to_sql(substate_id.version().as_u64())),
             ))
             .execute(self.connection())
             .map_err(|e| WalletStorageError::general("substates_upsert_root", e))?;
@@ -978,14 +980,14 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 substates::address.eq(address.substate_id().to_string()),
                 substates::parent_address.eq(Some(parent.to_string())),
                 substates::referenced_substates.eq(serialize_json(&referenced_substates)?),
-                substates::version.eq(address.version().as_u64() as i64),
+                substates::version.eq(u64_to_sql(address.version().as_u64())),
             ))
             .on_conflict(substates::address)
             .do_update()
             .set((
                 substates::parent_address.eq(Some(parent.to_string())),
                 substates::referenced_substates.eq(serialize_json(&referenced_substates)?),
-                substates::version.eq(address.version().as_u64() as i64),
+                substates::version.eq(u64_to_sql(address.version().as_u64())),
             ))
             .execute(self.connection())
             .map_err(|e| WalletStorageError::general("substates_upsert_child", e))?;
@@ -1069,7 +1071,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 accounts::owner_key_id.eq(owner_key_id.as_ref().map(serialize_json).transpose()?),
                 accounts::owner_public_key.eq(serialize_hex(owner_public_key)),
                 accounts::stealth_resources.eq(serialize_json(&associated_stealth_resources)?),
-                accounts::birthday_epoch.eq(birthday_epoch.as_u64() as i64),
+                accounts::birthday_epoch.eq(u64_to_sql(birthday_epoch.as_u64())),
                 accounts::is_confirmed_on_chain.eq(is_confirmed_on_chain),
                 accounts::is_default.eq(is_default),
             ))
@@ -1190,7 +1192,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         let values = (
             vaults::account_id.eq(account_id),
             vaults::address.eq(vault.id.to_string()),
-            vaults::vault_version.eq(vault.vault_version.as_u64() as i64),
+            vaults::vault_version.eq(u64_to_sql(vault.vault_version.as_u64())),
             vaults::revealed_balance.eq(vault.revealed_balance.to_string()),
             vaults::confidential_balance.eq(vault.confidential_balance.to_string()),
             vaults::resource_address.eq(vault.resource_address.to_string()),
@@ -1216,7 +1218,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         use crate::schema::vaults;
 
         let changeset = (
-            vaults::vault_version.eq(vault_version.as_u64() as i64),
+            vaults::vault_version.eq(u64_to_sql(vault_version.as_u64())),
             vaults::revealed_balance.eq(revealed_balance.to_string()),
             vaults::confidential_balance.eq(confidential_balance.to_string()),
         );
@@ -1268,7 +1270,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             account_balance_changes::resource_id.eq(resource_id),
             account_balance_changes::account_address.eq(change.account_address.to_string()),
             account_balance_changes::vault_address.eq(change.vault_address.as_ref().map(ToString::to_string)),
-            account_balance_changes::vault_version.eq(change.vault_version.map(|v| v.as_u64() as i64)),
+            account_balance_changes::vault_version.eq(change.vault_version.map(|v| u64_to_sql(v.as_u64()))),
             account_balance_changes::resource_address.eq(change.resource_address.to_string()),
             account_balance_changes::token_symbol.eq(&change.token_symbol),
             account_balance_changes::divisibility.eq(i32::from(change.divisibility)),
@@ -1339,7 +1341,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         let vault_address = vault_address.to_string();
         let maybe_existing = account_balance_changes::table
             .filter(account_balance_changes::vault_address.eq(Some(vault_address)))
-            .filter(account_balance_changes::vault_version.eq(Some(vault_version.as_u64() as i64)))
+            .filter(account_balance_changes::vault_version.eq(Some(u64_to_sql(vault_version.as_u64()))))
             .select((
                 account_balance_changes::id,
                 account_balance_changes::source_type,
@@ -1514,7 +1516,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         let updated = diesel::update(
             account_balance_changes::table
                 .filter(account_balance_changes::vault_address.eq(Some(vault_address)))
-                .filter(account_balance_changes::vault_version.eq(Some(vault_version.as_u64() as i64)))
+                .filter(account_balance_changes::vault_version.eq(Some(u64_to_sql(vault_version.as_u64()))))
                 .filter(account_balance_changes::transaction_id.is_null()),
         )
         .set((
@@ -1803,7 +1805,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                     details: "Corrupt db: invalid hex representation".to_string(),
                 }
             })?,
-            value: (locked_output.value as u64).into(),
+            value: sql_to_u64(locked_output.value).into(),
             sender_public_nonce: locked_output
                 .sender_public_nonce
                 .map(|nonce| {
@@ -1851,7 +1853,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 confidential_outputs::vault_id.eq(vault_id),
                 confidential_outputs::commitment.eq(output.commitment.to_hex()),
                 // TODO: allow arbitrary precision in wallet
-                confidential_outputs::value.eq(output.value.to_u64_checked().expect("value overflow u64") as i64),
+                confidential_outputs::value.eq(u64_to_sql(output.value.to_u64_checked().expect("value overflow u64"))),
                 confidential_outputs::sender_public_nonce.eq(output.sender_public_nonce.map(|pk| pk.to_hex())),
                 confidential_outputs::view_only_key_id.eq(serialize_json(&output.view_only_key_id)?),
                 confidential_outputs::owner_key_id.eq(output.owner_key_id.as_ref().map(serialize_json).transpose()?),
@@ -2081,7 +2083,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                     .assume_not_null()),
                 stealth_outputs::resource_address.eq(output.resource_address.to_string()),
                 stealth_outputs::commitment.eq(output.commitment.to_hex()),
-                stealth_outputs::value.eq(output.value as i64),
+                stealth_outputs::value.eq(u64_to_sql(output.value)),
                 stealth_outputs::sender_public_nonce.eq(serialize_hex(output.sender_public_nonce)),
                 stealth_outputs::view_only_key_id.eq(serialize_json(&output.view_only_key_id)?),
                 stealth_outputs::owner_key_id.eq(output.owner_key_id.as_ref().map(serialize_json).transpose()?),
@@ -2090,16 +2092,16 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 stealth_outputs::memo_json.eq(output.memo.as_ref().map(serialize_json).transpose()?),
                 stealth_outputs::spend_key.eq(output.auth.spend_key().map(serialize_hex)),
                 stealth_outputs::condition_root.eq(output.auth.condition_root().map(serialize_hex)),
-                stealth_outputs::minimum_value_promise.eq(output.minimum_value_promise as i64),
+                stealth_outputs::minimum_value_promise.eq(u64_to_sql(output.minimum_value_promise)),
                 stealth_outputs::is_on_chain.eq(output.is_on_chain),
                 stealth_outputs::status.eq(output.status.as_key_str()),
                 stealth_outputs::is_burnt.eq(output.is_burnt),
                 stealth_outputs::is_frozen.eq(output.is_frozen),
                 stealth_outputs::is_condition_spendable.eq(output.is_condition_spendable),
                 stealth_outputs::lock_id.eq(output.lock_id),
-                stealth_outputs::proven_version.eq(output.proven_up.map(|p| p.version.as_u64() as i64)),
-                stealth_outputs::proven_up_epoch.eq(output.proven_up.map(|p| p.epoch.as_u64() as i64)),
-                stealth_outputs::spent_version.eq(output.spent_version.map(|v| v.as_u64() as i64)),
+                stealth_outputs::proven_version.eq(output.proven_up.map(|p| u64_to_sql(p.version.as_u64()))),
+                stealth_outputs::proven_up_epoch.eq(output.proven_up.map(|p| u64_to_sql(p.epoch.as_u64()))),
+                stealth_outputs::spent_version.eq(output.spent_version.map(|v| u64_to_sql(v.as_u64()))),
             ))
             .execute(self.connection())
             .map_err(|e| WalletStorageError::general(OPERATION, e))?;
@@ -2218,7 +2220,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         const OPERATION: &str = "stealth_outputs_record_spent_version";
         use crate::schema::stealth_outputs;
 
-        let version = version.as_u64() as i64;
+        let version = u64_to_sql(version.as_u64());
         diesel::update(stealth_outputs::table)
             .set(stealth_outputs::spent_version.eq(version))
             .filter(stealth_outputs::resource_address.eq(address.resource_address().to_string()))
@@ -2243,11 +2245,11 @@ impl WalletStoreWriter for WriteTransaction<'_> {
 
         let resource_address = address.resource_address().to_string();
         let commitment = serialize_hex(address.id().into_commitment_bytes());
-        let version = proven_up.version.as_u64() as i64;
+        let version = u64_to_sql(proven_up.version.as_u64());
         let num_rows = diesel::update(stealth_outputs::table)
             .set((
                 stealth_outputs::proven_version.eq(version),
-                stealth_outputs::proven_up_epoch.eq(proven_up.epoch.as_u64() as i64),
+                stealth_outputs::proven_up_epoch.eq(u64_to_sql(proven_up.epoch.as_u64())),
                 stealth_outputs::updated_at.eq(dsl::now),
             ))
             .filter(stealth_outputs::resource_address.eq(&resource_address))
@@ -2993,7 +2995,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                         .single_value()
                         .assume_not_null()),
                     shard_state_versions::shard.eq(shard.as_u32() as i32),
-                    shard_state_versions::state_version.eq(state_version.as_u64() as i64),
+                    shard_state_versions::state_version.eq(u64_to_sql(state_version.as_u64())),
                 ))
                 .on_conflict((
                     shard_state_versions::account_id,
@@ -3001,7 +3003,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                     shard_state_versions::shard,
                 ))
                 .do_update()
-                .set(shard_state_versions::state_version.eq(state_version.as_u64() as i64))
+                .set(shard_state_versions::state_version.eq(u64_to_sql(state_version.as_u64())))
                 .execute(self.connection())
                 .map_err(|e| WalletStorageError::general(OPERATION, e))?;
         }
@@ -3019,9 +3021,9 @@ impl WalletStoreWriter for WriteTransaction<'_> {
         use crate::schema::{accounts, resources, shard_state_version_claims};
 
         for (shard, claim) in claims {
-            let state_version = claim.state_version.as_u64() as i64;
-            let first_state_version = claim.first_state_version.as_u64() as i64;
-            let verified_epoch = claim.verified_epoch.map(|epoch| epoch.as_u64() as i64);
+            let state_version = u64_to_sql(claim.state_version.as_u64());
+            let first_state_version = u64_to_sql(claim.first_state_version.as_u64());
+            let verified_epoch = claim.verified_epoch.map(|epoch| u64_to_sql(epoch.as_u64()));
             diesel::insert_into(shard_state_version_claims::table)
                 .values((
                     shard_state_version_claims::account_id.eq(accounts::table
@@ -3142,7 +3144,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                             utxo_process_queue::resource_address.eq(resource_address.to_string()),
                             utxo_process_queue::shard.eq(unspent_at.map(|(shard, _)| shard.as_u32() as i32)),
                             utxo_process_queue::state_version
-                                .eq(unspent_at.map(|(_, version)| version.as_u64() as i64)),
+                                .eq(unspent_at.map(|(_, version)| u64_to_sql(version.as_u64()))),
                         ))
                         .execute(self.connection())
                         .map_err(|e| WalletStorageError::general(OPERATION, e))?;
@@ -3150,14 +3152,15 @@ impl WalletStoreWriter for WriteTransaction<'_> {
                 Some((id, shard, state_version)) => {
                     let held = shard
                         .zip(state_version)
-                        .map(|(shard, version)| (Shard::from(shard as u32), StateVersion::new(version as u64)));
+                        .map(|(shard, version)| (Shard::from(shard as u32), StateVersion::new(sql_to_u64(version))));
                     let merged = QueuedUtxo::merge_unspent_at(held, unspent_at);
                     // The pair may now stand for another output with it, so a lookup made before must not
                     // acknowledge the entry, even when its placement is unchanged.
                     diesel::update(utxo_process_queue::table.filter(utxo_process_queue::id.eq(id)))
                         .set((
                             utxo_process_queue::shard.eq(merged.map(|(shard, _)| shard.as_u32() as i32)),
-                            utxo_process_queue::state_version.eq(merged.map(|(_, version)| version.as_u64() as i64)),
+                            utxo_process_queue::state_version
+                                .eq(merged.map(|(_, version)| u64_to_sql(version.as_u64()))),
                             utxo_process_queue::generation.eq(utxo_process_queue::generation + 1),
                         ))
                         .execute(self.connection())
@@ -3180,7 +3183,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             };
             num_removed += diesel::delete(utxo_process_queue::table)
                 .filter(utxo_process_queue::id.eq(id))
-                .filter(utxo_process_queue::generation.eq(entry.generation as i64))
+                .filter(utxo_process_queue::generation.eq(u64_to_sql(entry.generation)))
                 .execute(self.connection())
                 .map_err(|e| WalletStorageError::general(OPERATION, e))?;
         }
@@ -3449,7 +3452,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
 
         diesel::insert_into(trusted_validator_sets::table)
             .values((
-                trusted_validator_sets::epoch.eq(validator_set.epoch().as_u64() as i64),
+                trusted_validator_sets::epoch.eq(u64_to_sql(validator_set.epoch().as_u64())),
                 trusted_validator_sets::validator_set.eq(serialize_json(validator_set)?),
                 trusted_validator_sets::anchor.eq(anchor.map(|anchor| anchor.as_key_str())),
             ))

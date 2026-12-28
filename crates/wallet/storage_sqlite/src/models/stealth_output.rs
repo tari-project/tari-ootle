@@ -3,7 +3,7 @@
 
 use diesel::dsl;
 use tari_engine_types::SubstateVersion;
-use tari_ootle_common_types::Epoch;
+use tari_ootle_common_types::{Epoch, sql_to_u64};
 use tari_ootle_wallet_sdk::{
     models::{ProvenUp, StealthOutputInfo, StealthOutputModel},
     storage::WalletStorageError,
@@ -96,7 +96,7 @@ impl StealthOutput {
                 item: "output commitment",
                 details: "Corrupt db: invalid hex representation".to_string(),
             })?,
-            value: self.value as u64,
+            value: sql_to_u64(self.value),
             sender_public_nonce: RistrettoPublicKeyBytes::from_hex(&self.sender_public_nonce).map_err(|_| {
                 WalletStorageError::DecodingError {
                     operation: "try_into_output",
@@ -119,7 +119,7 @@ impl StealthOutput {
             tag_byte: UtxoTag::new(self.tag_byte as u32),
             memo: self.memo_json.as_ref().map(deserialize_json).transpose()?,
             auth: reconstruct_spend_authorization(self.spend_key.as_deref(), self.condition_root.as_deref())?,
-            minimum_value_promise: self.minimum_value_promise as u64,
+            minimum_value_promise: sql_to_u64(self.minimum_value_promise),
             status: self.status.parse().map_err(|_| WalletStorageError::DecodingError {
                 operation: "try_into_output",
                 item: "output",
@@ -134,10 +134,12 @@ impl StealthOutput {
                 .proven_version
                 .zip(self.proven_up_epoch)
                 .map(|(version, epoch)| ProvenUp {
-                    version: SubstateVersion::new(version as u64),
-                    epoch: Epoch(epoch as u64),
+                    version: SubstateVersion::new(sql_to_u64(version)),
+                    epoch: Epoch(sql_to_u64(epoch)),
                 }),
-            spent_version: self.spent_version.map(|version| SubstateVersion::new(version as u64)),
+            spent_version: self
+                .spent_version
+                .map(|version| SubstateVersion::new(sql_to_u64(version))),
         })
     }
 }
@@ -174,7 +176,7 @@ impl TryFrom<StealthOutput> for StealthOutputInfo {
                 item: "output info commitment",
                 details: "Corrupt db: invalid hex representation".to_string(),
             })?,
-            value: value.value as u64,
+            value: sql_to_u64(value.value),
             memo: value.memo_json.as_ref().map(deserialize_json).transpose()?,
             is_on_chain: value.is_on_chain,
         })
@@ -192,6 +194,7 @@ pub(crate) struct StealthOutputUpdate<'a> {
 
 #[cfg(test)]
 mod tests {
+    use tari_ootle_common_types::u64_to_sql;
     use tari_ootle_wallet_sdk::models::KeyId;
     use tari_template_lib_types::{ObjectKey, ResourceAddress};
     use time::macros::datetime;
@@ -255,12 +258,12 @@ mod tests {
 
         // The writer stores u32 as i32 and u64 as i64 by bit reinterpretation, so maxima are stored negative.
         let mut max_values = valid;
-        max_values.value = u64::MAX as i64;
-        max_values.minimum_value_promise = u64::MAX as i64;
+        max_values.value = u64_to_sql(u64::MAX);
+        max_values.minimum_value_promise = u64_to_sql(u64::MAX);
         max_values.tag_byte = u32::MAX as i32;
-        max_values.proven_version = Some(u64::MAX as i64);
-        max_values.proven_up_epoch = Some(u64::MAX as i64);
-        max_values.spent_version = Some(u64::MAX as i64);
+        max_values.proven_version = Some(u64_to_sql(u64::MAX));
+        max_values.proven_up_epoch = Some(u64_to_sql(u64::MAX));
+        max_values.spent_version = Some(u64_to_sql(u64::MAX));
         let converted_max = max_values.clone().try_convert(owner).unwrap();
         assert_eq!(converted_max.value, u64::MAX);
         assert_eq!(converted_max.minimum_value_promise, u64::MAX);

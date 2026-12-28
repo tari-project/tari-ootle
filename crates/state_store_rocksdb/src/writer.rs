@@ -25,7 +25,7 @@
 #![deny(clippy::disallowed_methods)]
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     iter,
     ops::Deref,
     sync::Arc,
@@ -638,13 +638,6 @@ impl<'tx, TAddr: NodeAddressable + 'tx> StateStoreWriteTransaction for RocksDbSt
         self.db()
             .cf(LastSentNewViewCf)?
             .put(&ByteColumn, last_sent_new_view, "last_sent_new_view_set")?;
-        Ok(())
-    }
-
-    fn last_sent_new_view_clear(&mut self) -> Result<(), StorageError> {
-        self.db()
-            .cf(LastSentNewViewCf)?
-            .delete(&ByteColumn, "last_sent_new_view_clear")?;
         Ok(())
     }
 
@@ -1356,6 +1349,7 @@ impl<'tx, TAddr: NodeAddressable + 'tx> StateStoreWriteTransaction for RocksDbSt
         let head_cf = db.cf(substate::HeadIndex)?;
         let unpruned_cf = db.cf(substate::UnprunedDownedValuesIndex)?;
         let records_transitions = update_batch.records_transitions();
+        let mut heads = HashMap::<SubstateId, SubstateHeadData>::new();
 
         for (shard, updates) in update_batch.updates {
             for (state_version, updates) in updates {
@@ -1399,7 +1393,7 @@ impl<'tx, TAddr: NodeAddressable + 'tx> StateStoreWriteTransaction for RocksDbSt
 
                             let address = rec.to_substate_address();
                             cf.put(&address, &rec, OPERATION)?;
-                            head_cf.put(rec.substate_id(), &SubstateHeadData { version, is_up: true }, OPERATION)?;
+                            fold_head(&mut heads, rec.substate_id(), SubstateHeadData { version, is_up: true });
 
                             transitions.push(StateTransitionRecordData {
                                 substate_address: address,
@@ -1415,14 +1409,10 @@ impl<'tx, TAddr: NodeAddressable + 'tx> StateStoreWriteTransaction for RocksDbSt
                                 at_state_version: state_version,
                             });
                             cf.put(&address, &substate, OPERATION)?;
-                            head_cf.put(
-                                &substate.substate_id,
-                                &SubstateHeadData {
-                                    version: substate.version(),
-                                    is_up: false,
-                                },
-                                OPERATION,
-                            )?;
+                            fold_head(&mut heads, &substate.substate_id, SubstateHeadData {
+                                version: substate.version(),
+                                is_up: false,
+                            });
                             downed_substate_addresses.push(address);
 
                             transitions.push(StateTransitionRecordData {
@@ -1457,6 +1447,10 @@ impl<'tx, TAddr: NodeAddressable + 'tx> StateStoreWriteTransaction for RocksDbSt
             }
         }
 
+        for (substate_id, head) in &heads {
+            head_cf.put(substate_id, head, OPERATION)?;
+        }
+
         Ok(())
     }
 
@@ -1481,14 +1475,53 @@ impl<'tx, TAddr: NodeAddressable + 'tx> StateStoreWriteTransaction for RocksDbSt
         }
         entries.truncate(num_entries);
 
+        let pending = self.pending_state();
+        let mut num_kept = 0usize;
         for (key, addresses) in entries {
+            let mut still_locked = Vec::new();
             // TODO(perf): consider storing the actual values in a separate column family to avoid get/set
             for substate_addr in addresses {
-                let mut substate = substates_cf.get_for_update(&substate_addr, OPERATION)?;
+                // A rewind can restore or delete a substate whose entry was carried past the epoch it records
+                let Some(mut substate) = substates_cf.get_for_update(&substate_addr, OPERATION).optional()? else {
+                    continue;
+                };
+                if substate.destroyed().is_none_or(|destroyed| destroyed.at_epoch > epoch) {
+                    continue;
+                }
+                // An in-place update, such as a leader fee deposit into a validator fee pool, puts a version DOWN
+                // regardless of its locks. The transaction holding the lock pledges and executes that version's
+                // value, so the value is kept until every lock on the version is released.
+                let is_locked = pending
+                    .locks
+                    .blocks_locking_substate(&substate.substate_id)
+                    .any(|(_, _, locks)| locks.iter().any(|lock| lock.version() == substate.version));
+                if is_locked {
+                    still_locked.push(substate_addr);
+                    continue;
+                }
                 substate.clear_substate_value();
                 substates_cf.put(&substate_addr, &substate, OPERATION)?;
             }
             unpruned_index.delete(&key, OPERATION)?;
+            if !still_locked.is_empty() {
+                num_kept += still_locked.len();
+                // Indexed past this cleanup's epoch, so the next epoch's cleanup checks the locks again
+                let (_, shard, version) = key;
+                let next_key = (epoch + Epoch(1), shard, version);
+                let mut addresses = unpruned_index
+                    .get_for_update(&next_key, OPERATION)
+                    .optional()?
+                    .unwrap_or_default();
+                addresses.extend(still_locked);
+                unpruned_index.put(&next_key, &addresses, OPERATION)?;
+            }
+        }
+
+        if num_kept > 0 {
+            debug!(
+                target: LOG_TARGET,
+                "🔒️ Kept {num_kept} of {count} downed substate values examined for epoch {epoch}: a substate lock still names their version",
+            );
         }
 
         Ok(count)
@@ -2243,6 +2276,23 @@ impl<TAddr> Drop for RocksDbStateStoreWriteTransaction<'_, TAddr> {
                 );
             }
         }
+    }
+}
+
+/// Folds `head` into `heads`, keeping the later of the two for `substate_id`: the higher version, and at the same
+/// version DOWN, since a version that is put down stays down. A batch holds whole state versions and a substate's
+/// versions only increase from one state version to the next, so what this keeps is the substate's head whatever order
+/// the batch lists its transitions in, and is never below the head already stored.
+fn fold_head(heads: &mut HashMap<SubstateId, SubstateHeadData>, substate_id: &SubstateId, head: SubstateHeadData) {
+    match heads.get_mut(substate_id) {
+        Some(current) => {
+            if (head.version, !head.is_up) > (current.version, !current.is_up) {
+                *current = head;
+            }
+        },
+        None => {
+            heads.insert(substate_id.clone(), head);
+        },
     }
 }
 

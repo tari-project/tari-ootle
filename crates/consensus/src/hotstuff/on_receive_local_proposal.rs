@@ -945,13 +945,12 @@ impl<TConsensusSpec: ConsensusSpec> OnReceiveLocalProposalHandler<TConsensusSpec
         decision: QuorumDecision,
     ) -> Result<(), HotStuffError> {
         // Get the leader that will collect votes for this block to justify moving onto the next view.
-        // That leader's proposal carries a certificate for this block, so its liveness anchor is
-        // this block's height.
+        // That leader's proposal carries a certificate for this block, so this block anchors the
+        // liveness state that decides who it is.
         let skip_set = self.store.with_read_tx(|tx| {
             LeaderSkipSet::load_for_justify(
                 tx,
-                block.epoch(),
-                block.height(),
+                block,
                 local_committee,
                 &self.config.consensus_constants.liveness_thresholds(),
             )
@@ -1200,7 +1199,8 @@ impl<TConsensusSpec: ConsensusSpec> OnReceiveLocalProposalHandler<TConsensusSpec
                 Some(b) => b,
                 None => {
                     if tx.parked_block_exists(&justify_block_id)? {
-                        // This case shouldnt happen because the message buffer should not yet send the proposal through
+                        // Validation and unparking both hold a block behind its parked justify block, so this path is
+                        // unreachable.
                         warn!(target: LOG_TARGET, "⚠️ BUG: Justify block {} for candidate block {} is parked", justify_block_id, candidate_block);
                         return Err(ProposalValidationError::JustifyBlockParked {
                             proposed_by: candidate_block.proposed_by().to_string(),
@@ -1233,12 +1233,11 @@ impl<TConsensusSpec: ConsensusSpec> OnReceiveLocalProposalHandler<TConsensusSpec
             .into());
         }
 
-        // The liveness state that decides who may propose this block is read as of the block its
-        // justify commits, which is the state every node that can act on this view has committed.
+        // The liveness state that decides who may propose this block is read as of the justify
+        // block's liveness anchor, which every node holding the justify block has committed.
         let skip_set = LeaderSkipSet::load_for_justify(
             tx,
-            candidate_block.epoch(),
-            justify_block.height(),
+            &justify_block,
             local_committee,
             &self.config.consensus_constants.liveness_thresholds(),
         )?;

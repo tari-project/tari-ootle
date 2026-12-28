@@ -5,7 +5,7 @@ use std::{str::FromStr, time::Duration};
 
 use diesel::Identifiable;
 use log::*;
-use tari_ootle_common_types::displayable::Displayable;
+use tari_ootle_common_types::{displayable::Displayable, sql_to_u64};
 use tari_ootle_transaction::Transaction;
 use tari_ootle_wallet_sdk::{
     models::{TransactionStatus, WalletTransaction},
@@ -60,7 +60,7 @@ impl TransactionRecord {
                 details: e.to_string(),
             })?,
             finalize: self.result.as_deref().map(deserialize_json).transpose()?,
-            final_fee: self.final_fee.map(|f| f as u64),
+            final_fee: self.final_fee.map(sql_to_u64),
             qcs: self.qcs.map(|q| deserialize_json(&q)).transpose()?.unwrap_or_default(),
             new_account_info: self.new_account_info.as_deref().map(deserialize_json).transpose()?,
             invalid_reason: self.invalid_reason,

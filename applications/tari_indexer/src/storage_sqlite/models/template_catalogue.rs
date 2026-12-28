@@ -3,6 +3,7 @@
 
 use tari_engine_types::published_template::PublishedTemplateMetadata;
 use tari_indexer_client::types::TemplateCatalogueItem;
+use tari_ootle_common_types::{sql_to_u64, u64_to_sql};
 use tari_ootle_storage::time::PrimitiveDateTime;
 use tari_template_lib_types::{Hash32, TemplateAddress, TemplateMetadataHash, crypto::RistrettoPublicKeyBytes};
 
@@ -65,7 +66,7 @@ impl TryFrom<TemplateCatalogueRow> for TemplateCatalogueEntry {
             .map_err(|_| anyhow::anyhow!("Invalid author_public_key bytes"))?,
             binary_hash: Hash32::from_hex(&row.binary_hash)
                 .map_err(|e| anyhow::anyhow!("Invalid binary_hash hex: {e}"))?,
-            at_epoch: row.at_epoch as u64,
+            at_epoch: sql_to_u64(row.at_epoch),
             metadata_hash: row
                 .metadata_hash
                 .map(|h| {
@@ -101,7 +102,7 @@ impl From<(TemplateAddress, &PublishedTemplateMetadata)> for NewTemplateCatalogu
             template_name: meta.template_name.clone(),
             author_public_key: hex::encode(meta.author_public_key.as_bytes()),
             binary_hash: hex::encode(meta.binary_hash.as_slice()),
-            at_epoch: meta.at_epoch as i64,
+            at_epoch: u64_to_sql(meta.at_epoch),
             metadata_hash: meta.metadata_hash.as_ref().map(|h| h.to_string()),
         }
     }

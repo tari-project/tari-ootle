@@ -33,7 +33,9 @@ use tari_ootle_common_types::{
     StateVersion,
     SubstateVersion,
     shard::Shard,
+    sql_to_u64,
     substate_type::SubstateType,
+    u64_to_sql,
 };
 use tari_ootle_storage::{Ordering, StorageError, consensus_models::EpochCheckpoint, time::PrimitiveDateTime};
 use tari_ootle_storage_sqlite::SqliteTransaction;
@@ -90,7 +92,7 @@ fn map_receipt_summary(
         outcome: outcome.parse().map_err(|_| StorageError::DataInconsistency {
             details: format!("Invalid finalize outcome '{outcome}' in transaction_receipts"),
         })?,
-        total_fees_paid: total_fees_paid as u64,
+        total_fees_paid: sql_to_u64(total_fees_paid),
         finalized_at,
     })
 }
@@ -361,7 +363,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
             .into_boxed()
             .filter(substates::address.eq(address.to_string()));
         if let Some(version) = version {
-            substate_query = substate_query.filter(substates::version.eq(version.as_u64() as i64));
+            substate_query = substate_query.filter(substates::version.eq(u64_to_sql(version.as_u64())));
         } else {
             substate_query = substate_query.order_by(substates::version.desc())
         }
@@ -720,7 +722,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
         use crate::storage_sqlite::schema::epoch_checkpoints;
         let count: i64 = epoch_checkpoints::table
             .filter(epoch_checkpoints::shard_group.eq(shard_group.to_parsable_string()))
-            .filter(epoch_checkpoints::epoch.eq(epoch.as_u64() as i64))
+            .filter(epoch_checkpoints::epoch.eq(u64_to_sql(epoch.as_u64())))
             .limit(1)
             .count()
             .get_result(self.connection())
@@ -741,7 +743,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
 
         let mut query = epoch_checkpoints::table
             .select(epoch_checkpoints::json_data)
-            .filter(epoch_checkpoints::epoch.ge(from_epoch.as_u64() as i64))
+            .filter(epoch_checkpoints::epoch.ge(u64_to_sql(from_epoch.as_u64())))
             .into_boxed();
         if let Some(shard) = shard {
             let shard = shard.as_u32() as i32;
@@ -823,7 +825,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
         // Versions from 2^63 up are stored negative and order above every non-negative one. The read
         // is split at that boundary so that each half is an ordered range on the
         // (resource_address, shard, state_version) index, stopping at the limit.
-        let from = from_state_version.as_u64() as i64;
+        let from = u64_to_sql(from_state_version.as_u64());
         let mut rows = if from >= 0 {
             base_query()
                 .filter(utxos::state_version.gt(from))
@@ -876,13 +878,13 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
             }
         }
 
-        let read_to = rows
-            .last()
-            .map_or(from_state_version, |row| StateVersion::new(row.state_version as u64));
+        let read_to = rows.last().map_or(from_state_version, |row| {
+            StateVersion::new(sql_to_u64(row.state_version))
+        });
         let mut updates = Vec::with_capacity(rows.len());
         let mut max_epoch = Epoch::zero();
         for row in rows {
-            let epoch = Epoch(row.epoch as u64);
+            let epoch = Epoch(sql_to_u64(row.epoch));
             if epoch < from_epoch || (unspent_only && (row.is_spent || row.is_burnt)) {
                 continue;
             }
@@ -958,7 +960,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
             .map_err(|e| StorageError::QueryError {
                 reason: format!("{OPERATION}: {}", e),
             })?;
-        Ok(horizon.map(|version| StateVersion::new(version as u64)))
+        Ok(horizon.map(|version| StateVersion::new(sql_to_u64(version))))
     }
 
     fn utxo_tombstone_horizons(&mut self) -> Result<Vec<(Shard, StateVersion)>, StorageError> {
@@ -974,7 +976,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
             })?;
         Ok(rows
             .into_iter()
-            .map(|(shard, version)| (Shard::from(shard as u32), StateVersion::new(version as u64)))
+            .map(|(shard, version)| (Shard::from(shard as u32), StateVersion::new(sql_to_u64(version))))
             .collect())
     }
 
@@ -1025,7 +1027,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
             .map(|(state_version, transition_acc)| {
                 Ok(CheckpointShardLeaf {
                     shard,
-                    state_version: StateVersion::new(state_version as u64),
+                    state_version: StateVersion::new(sql_to_u64(state_version)),
                     transition_acc: TransitionAccumulator::try_from_bytes(&transition_acc).map_err(|e| {
                         StorageError::DataInconsistency {
                             details: format!(
@@ -1057,7 +1059,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
             .filter(snapshot_substates::shard.eq(shard.as_u32() as i32))
             .into_boxed();
         if let Some((epoch, leaf_key)) = after {
-            let epoch = epoch.as_u64() as i64;
+            let epoch = u64_to_sql(epoch.as_u64());
             query = query.filter(
                 snapshot_substates::epoch.gt(epoch).or(snapshot_substates::epoch
                     .eq(epoch)
@@ -1074,7 +1076,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
         rows.into_iter()
             .map(|(epoch, leaf_key, substate)| {
                 Ok(SnapshotSubstate {
-                    epoch: Epoch(epoch as u64),
+                    epoch: Epoch(sql_to_u64(epoch)),
                     leaf_key: LeafKey::new(TreeHash::try_from_bytes(&leaf_key).map_err(|e| {
                         StorageError::DataInconsistency {
                             details: format!("a snapshot substate of shard {shard} has an invalid leaf key: {e}"),
@@ -1105,7 +1107,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
                 staged_versions::batch,
             ))
             .filter(staged_versions::shard.eq(shard.as_u32() as i32))
-            .filter(staged_versions::state_version.eq(state_version.as_u64() as i64))
+            .filter(staged_versions::state_version.eq(u64_to_sql(state_version.as_u64())))
             .first::<(StagedAccumulatorRow, Vec<u8>)>(self.connection())
             .optional()
             .map_err(|e| StorageError::QueryError {
@@ -1261,7 +1263,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
         use crate::storage_sqlite::schema::verified_state_roots;
         let height: Option<i64> = verified_state_roots::table
             .select(verified_state_roots::block_height)
-            .filter(verified_state_roots::epoch.eq(epoch.as_u64() as i64))
+            .filter(verified_state_roots::epoch.eq(u64_to_sql(epoch.as_u64())))
             .filter(verified_state_roots::shard_group.eq(shard_group.to_parsable_string()))
             .filter(verified_state_roots::state_merkle_root.eq(serialize_hex(root)))
             .first(self.connection())
@@ -1269,7 +1271,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
             .map_err(|e| StorageError::QueryError {
                 reason: format!("{OPERATION}: {e}"),
             })?;
-        Ok(height.map(|h| NodeHeight(h as u64)))
+        Ok(height.map(|h| NodeHeight(sql_to_u64(h))))
     }
 
     fn get_latest_verified_height_overlapping(
@@ -1280,7 +1282,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
         const OPERATION: &str = "get_latest_verified_height_overlapping";
         use crate::storage_sqlite::schema::verified_state_roots;
         let latest_by_group = verified_state_roots::table
-            .filter(verified_state_roots::epoch.eq(epoch.as_u64() as i64))
+            .filter(verified_state_roots::epoch.eq(u64_to_sql(epoch.as_u64())))
             .group_by(verified_state_roots::shard_group)
             .select((
                 verified_state_roots::shard_group,
@@ -1300,7 +1302,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
                 details: format!("{OPERATION}: {e}"),
             })?;
             if group.overlaps_shard_group(&shard_group) {
-                latest = latest.max(height.map(|h| NodeHeight(h as u64)));
+                latest = latest.max(height.map(|h| NodeHeight(sql_to_u64(h))));
             }
         }
         Ok(latest)
@@ -1314,7 +1316,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
         const OPERATION: &str = "get_latest_verified_state_root";
         use crate::storage_sqlite::schema::verified_state_roots;
         let row: Option<VerifiedStateRootRow> = verified_state_roots::table
-            .filter(verified_state_roots::epoch.eq(epoch.as_u64() as i64))
+            .filter(verified_state_roots::epoch.eq(u64_to_sql(epoch.as_u64())))
             .filter(verified_state_roots::shard_group.eq(shard_group.to_parsable_string()))
             .order_by(verified_state_roots::block_height.desc())
             .first(self.connection())
@@ -1326,7 +1328,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
             Ok(VerifiedStateRoot {
                 epoch,
                 shard_group,
-                height: NodeHeight(row.block_height as u64),
+                height: NodeHeight(sql_to_u64(row.block_height)),
                 block_hash: deserialize_hex_try_from(&row.block_hash)?,
                 state_merkle_root: deserialize_hex_try_from(&row.state_merkle_root)?,
             })
@@ -1348,9 +1350,9 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
 
         row.map(|row| {
             Ok(SubstateCacheEntry {
-                version: row.version.map(|v| SubstateVersion::new(v as u64)),
+                version: row.version.map(|v| SubstateVersion::new(sql_to_u64(v))),
                 substate_result: decode_committed(&row.substate_result)?,
-                cached_at: row.cached_at as u64,
+                cached_at: sql_to_u64(row.cached_at),
                 verified: row.verified,
             })
         })
@@ -1372,7 +1374,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
                 substate_cache_proofs::proof_epoch,
             ))
             .filter(substate_cache_proofs::substate_id.eq(substate_id.to_string()))
-            .filter(substate_cache_proofs::version.eq(version.as_u64() as i64))
+            .filter(substate_cache_proofs::version.eq(u64_to_sql(version.as_u64())))
             .first(self.connection())
             .optional()
             .map_err(|e| StorageError::QueryError {
@@ -1382,7 +1384,7 @@ impl IndexerStoreReadTransaction for SqliteStoreReadTransaction<'_> {
         Ok(row.map(|(value_proof, commit_proof, proof_epoch)| SubstateProofData {
             substate_value_proof: value_proof,
             commit_proof,
-            proof_epoch: proof_epoch as u64,
+            proof_epoch: sql_to_u64(proof_epoch),
             substate_down_proof: None,
             destroyed_at_state_version: None,
         }))

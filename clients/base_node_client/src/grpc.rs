@@ -390,10 +390,11 @@ mod tests {
             Some((item, listener))
         });
         tokio::spawn(async move {
-            let _ = tonic::transport::Server::builder()
+            tonic::transport::Server::builder()
                 .add_service(MidStreamErrorServer)
                 .serve_with_incoming(incoming)
-                .await;
+                .await
+                .unwrap();
         });
         Url::parse(&format!("http://{addr}")).unwrap()
     }

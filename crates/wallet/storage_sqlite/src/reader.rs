@@ -149,7 +149,7 @@ impl WalletStoreReader for ReadTransaction<'_> {
 
         Ok(results
             .into_iter()
-            .map(|(index, is_active)| (index as u64, is_active))
+            .map(|(index, is_active)| (sql_to_u64(index), is_active))
             .collect())
     }
 
@@ -163,7 +163,7 @@ impl WalletStoreReader for ReadTransaction<'_> {
             .first(self.connection())
             .optional()
             .map_err(|e| WalletStorageError::general("key_manager_get_last_index", e))?
-            .map(|index: i64| index as u64)
+            .map(sql_to_u64)
             .ok_or_else(|| WalletStorageError::NotFound {
                 operation: "key_manager_get_last_index",
                 entity: "key_manager_state".to_string(),

@@ -849,9 +849,9 @@ impl<TAddr: NodeAddressable> GlobalDbAdapter for SqliteGlobalDbAdapter<TAddr> {
     fn delete_block_headers_above(&self, tx: &mut Self::DbTransaction<'_>, height: u64) -> Result<usize, Self::Error> {
         use crate::global::schema::block_headers;
 
-        // Convert with try_from rather than `as`: a height above i64::MAX would wrap negative and the
-        // `height > N` filter would then match every row, deleting all stored headers. No stored height
-        // can exceed i64::MAX, so a height that large means there is nothing above it to delete.
+        // `height > N` compares column values, and a bound above i64::MAX is negative as a column value, so it would
+        // match every real header and delete them all. L1 heights stay far below i64::MAX, so there is nothing above
+        // a bound that large to delete.
         let Ok(height) = i64::try_from(height) else {
             return Ok(0);
         };

@@ -150,7 +150,7 @@ fn rotated_claim_key_resolves_per_epoch() {
 }
 
 /// `u64` columns hold the value's 64 bits unchanged (see `u64_to_sql`), so an epoch or height above `i64::MAX` is
-/// stored and read back exactly, never rejected or clamped.
+/// stored and read back exactly.
 #[test]
 fn epochs_and_heights_above_i64_max_round_trip_exactly() {
     let db = create_db();

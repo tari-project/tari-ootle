@@ -149,6 +149,41 @@ fn rotated_claim_key_resolves_per_epoch() {
     );
 }
 
+/// `u64` columns hold the value's 64 bits unchanged (see `u64_to_sql`), so an epoch or height above `i64::MAX` is
+/// stored and read back exactly, never rejected or clamped.
+#[test]
+fn epochs_and_heights_above_i64_max_round_trip_exactly() {
+    let db = create_db();
+    let mut tx = db.create_transaction().unwrap();
+    let i64_max = i64::MAX.cast_unsigned();
+
+    for (i, value) in [0, i64_max, i64_max + 1, u64::MAX].into_iter().enumerate() {
+        let epoch = Epoch(value);
+        let hash_bytes = [u8::try_from(i).unwrap() + 1; 32];
+        let hash = FixedHash::from(hash_bytes);
+
+        db.epochs(&mut tx).insert_epoch(epoch, hash).unwrap();
+        let stored = db.epochs(&mut tx).get_epoch_data(epoch).unwrap().unwrap();
+        assert_eq!(stored.epoch, value);
+        assert_eq!(stored.epoch_hash, hash);
+
+        let header = BlockHeaderModel {
+            epoch,
+            height: value,
+            block_hash: hash,
+            block_output_merkle_root: FixedHash::zero(),
+            validator_node_merkle_root: FixedHash::zero(),
+        };
+        db.block_headers(&mut tx).insert(header).unwrap();
+        let stored = db
+            .block_headers(&mut tx)
+            .get_by_hash(epoch, &Hash32::from_array(hash_bytes))
+            .unwrap();
+        assert_eq!(stored.epoch, epoch);
+        assert_eq!(stored.height, value);
+    }
+}
+
 #[test]
 fn insert_and_get_within_epoch() {
     let db = create_db();

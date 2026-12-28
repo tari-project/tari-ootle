@@ -23,7 +23,7 @@ use diesel::{
 use log::{error, warn};
 use serde::de::DeserializeOwned;
 use tari_engine_types::substate::SubstateId;
-use tari_ootle_common_types::{Epoch, StateVersion, shard::Shard, substate_type::SubstateType};
+use tari_ootle_common_types::{Epoch, StateVersion, shard::Shard, sql_to_u64, substate_type::SubstateType, u64_to_sql};
 use tari_ootle_transaction::TransactionId;
 use tari_ootle_wallet_sdk::{
     models::{
@@ -1012,7 +1012,7 @@ impl WalletStoreReader for ReadTransaction<'_> {
             })?;
 
         // `value` is u64 stored in a signed BigInt column; values >= 2^63 wrap to negative.
-        // Reinterpret each row's bits via `as u64` and aggregate in u128 to recover the true total.
+        // Read each row's bits back with `sql_to_u64` and aggregate in u128 to recover the true total.
         let balance: u128 = confidential_outputs::table
             .select(confidential_outputs::value)
             .filter(confidential_outputs::vault_id.eq(vault_id))
@@ -1020,7 +1020,7 @@ impl WalletStoreReader for ReadTransaction<'_> {
             .load::<i64>(self.connection())
             .map_err(|e| WalletStorageError::general("outputs_get_unspent_balance", e))?
             .into_iter()
-            .map(|v| u128::from(v as u64))
+            .map(|v| u128::from(sql_to_u64(v)))
             .sum();
 
         u64::try_from(balance).map_err(|_| {
@@ -1141,7 +1141,7 @@ impl WalletStoreReader for ReadTransaction<'_> {
         use crate::schema::stealth_outputs;
 
         // `value` is u64 stored in a signed BigInt column; values >= 2^63 wrap to negative.
-        // Reinterpret each row's bits via `as u64` and aggregate in u128 to recover the true total.
+        // Read each row's bits back with `sql_to_u64` and aggregate in u128 to recover the true total.
         let values = stealth_outputs::table
             .select(stealth_outputs::value)
             .filter(stealth_outputs::resource_address.eq(resource_address.to_string()))
@@ -1152,7 +1152,7 @@ impl WalletStoreReader for ReadTransaction<'_> {
             .map_err(|e| WalletStorageError::general(OPERATION, e))?;
 
         let utxo_count = values.len();
-        let balance: u128 = values.into_iter().map(|v| u128::from(v as u64)).sum();
+        let balance: u128 = values.into_iter().map(|v| u128::from(sql_to_u64(v))).sum();
 
         Ok(StealthBalance {
             balance: balance.into(),
@@ -1932,7 +1932,7 @@ impl WalletStoreReader for ReadTransaction<'_> {
 
         let mut versions = HashMap::with_capacity(row.len());
         for (shard, version) in row {
-            versions.insert(Shard::from(shard as u32), StateVersion::new(version as u64));
+            versions.insert(Shard::from(shard as u32), StateVersion::new(sql_to_u64(version)));
         }
         Ok(versions)
     }
@@ -1975,9 +1975,9 @@ impl WalletStoreReader for ReadTransaction<'_> {
             .into_iter()
             .map(|(shard, state_version, first_state_version, verified_epoch)| {
                 (Shard::from(shard as u32), ClaimedStateVersion {
-                    state_version: StateVersion::new(state_version as u64),
-                    first_state_version: StateVersion::new(first_state_version as u64),
-                    verified_epoch: verified_epoch.map(|epoch| Epoch(epoch as u64)),
+                    state_version: StateVersion::new(sql_to_u64(state_version)),
+                    first_state_version: StateVersion::new(sql_to_u64(first_state_version)),
+                    verified_epoch: verified_epoch.map(|epoch| Epoch(sql_to_u64(epoch))),
                 })
             })
             .collect())
@@ -2020,13 +2020,13 @@ impl WalletStoreReader for ReadTransaction<'_> {
             .map_err(|e| WalletStorageError::general(OPERATION, e))?;
         let mut pairs = HashMap::<(String, i32, String), QueuedPair>::new();
         for (id, account_addr, generation, resource_address, tag, public_nonce, shard, state_version) in pair_rows {
-            let unspent_at = shard
-                .zip(state_version)
-                .map(|(shard, state_version)| (Shard::from(shard as u32), StateVersion::new(state_version as u64)));
+            let unspent_at = shard.zip(state_version).map(|(shard, state_version)| {
+                (Shard::from(shard as u32), StateVersion::new(sql_to_u64(state_version)))
+            });
             let entry = QueuedEntry {
                 id: i64::from(id),
                 account: parse_queued_account_address(&account_addr)?,
-                generation: generation as u64,
+                generation: sql_to_u64(generation),
             };
             pairs
                 .entry((resource_address, tag, public_nonce))
@@ -2079,7 +2079,7 @@ impl WalletStoreReader for ReadTransaction<'_> {
             };
             let count = utxo_process_queue::table
                 .filter(utxo_process_queue::id.eq(id))
-                .filter(utxo_process_queue::generation.eq(entry.generation as i64))
+                .filter(utxo_process_queue::generation.eq(u64_to_sql(entry.generation)))
                 .count()
                 .get_result::<i64>(self.connection())
                 .map_err(|e| WalletStorageError::general(OPERATION, e))?;
@@ -2246,7 +2246,7 @@ impl WalletStoreReader for ReadTransaction<'_> {
 
         let validator_set = trusted_validator_sets::table
             .select(trusted_validator_sets::validator_set)
-            .filter(trusted_validator_sets::epoch.eq(epoch.as_u64() as i64))
+            .filter(trusted_validator_sets::epoch.eq(u64_to_sql(epoch.as_u64())))
             .first::<String>(self.connection())
             .optional()
             .map_err(|e| WalletStorageError::general(OPERATION, e))?

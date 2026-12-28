@@ -2,7 +2,7 @@
 //   SPDX-License-Identifier: BSD-3-Clause
 
 use diesel::{Identifiable, Queryable};
-use tari_ootle_common_types::Epoch;
+use tari_ootle_common_types::{Epoch, sql_to_u64};
 use tari_ootle_wallet_sdk::storage::WalletStorageError;
 use time::PrimitiveDateTime;
 
@@ -40,7 +40,7 @@ impl Account {
             owner_key_id: self.owner_key_id.as_ref().map(deserialize_json).transpose()?,
             view_only_key_id: deserialize_json(&self.view_only_key_id)?,
             owner_public_key: deserialize_hex_try_from(&self.owner_public_key)?,
-            birthday_epoch: Epoch(self.birthday_epoch as u64),
+            birthday_epoch: Epoch(sql_to_u64(self.birthday_epoch)),
             is_confirmed_on_chain: self.is_confirmed_on_chain,
             is_default: self.is_default,
         })
@@ -49,6 +49,7 @@ impl Account {
 
 #[cfg(test)]
 mod tests {
+    use tari_ootle_common_types::u64_to_sql;
     use tari_ootle_wallet_sdk::models::KeyId;
     use tari_template_lib_types::{ComponentAddress, ObjectKey, crypto::RistrettoPublicKeyBytes};
     use time::macros::datetime;
@@ -81,7 +82,7 @@ mod tests {
         let converted = sample_account(42).try_convert().unwrap();
         assert_eq!(converted.birthday_epoch, Epoch(42));
 
-        let converted = sample_account(u64::MAX as i64).try_convert().unwrap();
+        let converted = sample_account(u64_to_sql(u64::MAX)).try_convert().unwrap();
         assert_eq!(converted.birthday_epoch, Epoch(u64::MAX));
     }
 }

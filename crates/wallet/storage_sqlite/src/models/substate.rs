@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use diesel::{Identifiable, Queryable};
 use tari_engine_types::substate::SubstateId;
-use tari_ootle_common_types::{SubstateVersion, VersionedSubstateId};
+use tari_ootle_common_types::{SubstateVersion, VersionedSubstateId, sql_to_u64};
 use tari_ootle_wallet_sdk::{models::SubstateModel, storage::WalletStorageError};
 use tari_template_lib_types::Hash32;
 use time::PrimitiveDateTime;
@@ -32,7 +32,7 @@ impl Substate {
             item: "address",
             details: e.to_string(),
         })?;
-        let version = SubstateVersion::new(self.version as u64);
+        let version = SubstateVersion::new(sql_to_u64(self.version));
         let parent_address = self
             .parent_address
             .as_ref()
@@ -65,6 +65,7 @@ impl Substate {
 
 #[cfg(test)]
 mod tests {
+    use tari_ootle_common_types::u64_to_sql;
     use tari_template_lib_types::{ComponentAddress, ObjectKey};
     use time::macros::datetime;
 
@@ -108,7 +109,7 @@ mod tests {
         ));
 
         let mut max_version = sample_substate();
-        max_version.version = u64::MAX as i64;
+        max_version.version = u64_to_sql(u64::MAX);
         let model = max_version.try_to_record().unwrap();
         assert_eq!(model.substate_id.version(), SubstateVersion::new(u64::MAX));
     }

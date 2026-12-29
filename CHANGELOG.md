@@ -29,8 +29,10 @@ spend.
 - **App and wallet developers:**
   - Stealth outputs with a condition root no longer count toward the balance, so a wallet holding
     them reports a lower balance after upgrading. An output with both a spend key and a condition
-    root is spent only by naming it in `InputSelection::Specific`, and a script-only output is
-    listed as `Invalid`. The wallet database migrates automatically. (#4426)
+    root is spent only by naming it in `InputSelection::Specific`: a transfer that selects by
+    amount rejects it in its `inputs`. `stealth_utxos.list` still reports such an output as
+    `Unspent`, so a client that totals the list must check `auth`. A script-only output is listed
+    as `Invalid`. The wallet database migrates automatically. (#4426)
   - A transaction that declares a validator fee pool as an input is refused at submission unless
     the pool's claim key signs it. (#4093)
   - Manifests refuse access rules nested deeper than 64 levels, and apply the transaction's
@@ -56,8 +58,8 @@ spend.
   decode. (#3760)
 - **engine:** instantiating a template keeps only the exports the engine uses, and publishing caps
   exports and mutable globals. (#4425)
-- **mempool:** only a fee pool's owner can lock it as an input, so another party cannot hold up a
-  validator's fee claims. (#4093)
+- **mempool:** a transaction that declares a fee pool input without the signature of the pool's
+  claim key is refused at submission, so a client cannot hold up a validator's fee claims. (#4093)
 - **epoch_manager:** concurrent committee lookups on a cold cache no longer deadlock the epoch
   manager, and a committee with no members is an error rather than a zero quorum. (#4255, #3549)
 - **state sync:** a stream that completes in the middle of a state version is rejected, and epoch

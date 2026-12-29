@@ -8,6 +8,7 @@ use tari_state_tree::{
     SPARSE_MERKLE_PLACEHOLDER_HASH,
     StateTreeError,
     TreeHash,
+    compute_keyed_root,
 };
 
 fn leaf(i: u8) -> (LeafKey, TreeHash) {
@@ -67,5 +68,44 @@ fn it_rejects_two_leaves_with_the_same_key() {
     let Err(err) = KeyedProofTree::build([(key, value), (key, TreeHash::new([7; 32]))]) else {
         panic!("a duplicate key must be rejected");
     };
+    assert!(matches!(err, StateTreeError::DuplicateLeafKey { .. }), "{err}");
+}
+
+/// Leaves whose keys differ in their first two bytes and their last, so each pair shares a long run of key bits.
+fn long_prefix_leaves(pairs: u16) -> Vec<(LeafKey, TreeHash)> {
+    (0..pairs)
+        .flat_map(|i| {
+            (0..2u8).map(move |last| {
+                let mut key = [0u8; 32];
+                key[..2].copy_from_slice(&i.to_be_bytes());
+                key[31] = last;
+                (LeafKey::new(TreeHash::new(key)), TreeHash::new([last + 1; 32]))
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn the_computed_root_is_the_root_of_the_built_tree() {
+    let cases = [
+        vec![],
+        vec![leaf(1)],
+        (1..=5).map(leaf).collect(),
+        (1..=200).rev().map(leaf).collect(),
+        long_prefix_leaves(1),
+        long_prefix_leaves(300),
+    ];
+    for leaves in cases {
+        assert_eq!(
+            compute_keyed_root(leaves.clone()).unwrap(),
+            KeyedProofTree::build(leaves).unwrap().root()
+        );
+    }
+}
+
+#[test]
+fn the_computed_root_rejects_two_leaves_with_the_same_key() {
+    let (key, value) = leaf(1);
+    let err = compute_keyed_root([(key, value), (leaf(2).0, value), (key, TreeHash::new([7; 32]))]).unwrap_err();
     assert!(matches!(err, StateTreeError::DuplicateLeafKey { .. }), "{err}");
 }

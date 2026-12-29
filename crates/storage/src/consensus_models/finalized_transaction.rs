@@ -5,7 +5,7 @@ use tari_consensus_types::{BlockId, Decision};
 use tari_ootle_common_types::hashing::finalized_transaction_hasher;
 use tari_ootle_transaction::TransactionId;
 use tari_sidechain::FixedHash;
-use tari_state_tree::{KeyedProofTree, LeafKey, SparseMerkleProofExt, TreeHash};
+use tari_state_tree::{KeyedProofTree, LeafKey, SparseMerkleProofExt, TreeHash, compute_keyed_root};
 
 use super::{BlockCommands, BlockError, Command};
 
@@ -47,16 +47,25 @@ pub fn transaction_leaf_key(transaction_id: &TransactionId) -> LeafKey {
     LeafKey::new(TreeHash::from(transaction_id.into_array()))
 }
 
-/// The tree over the transactions `commands` finalize: `LocalOnly`, `AllAccept` and `SomeAccept`.
-pub fn build_finalized_transaction_tree(commands: &BlockCommands) -> Result<KeyedProofTree, BlockError> {
-    let leaves = commands.iter().filter_map(Command::finalising).map(|atom| {
+/// The leaves of the transactions `commands` finalize: `LocalOnly`, `AllAccept` and `SomeAccept`.
+fn finalized_transaction_leaves(commands: &BlockCommands) -> impl Iterator<Item = (LeafKey, TreeHash)> + '_ {
+    commands.iter().filter_map(Command::finalising).map(|atom| {
         let leaf = FinalizedTransactionLeaf {
             transaction_id: atom.id(),
             decision: atom.decision(),
         };
         (leaf.key(), leaf.hash())
-    });
-    Ok(KeyedProofTree::build(leaves)?)
+    })
+}
+
+/// The tree over the transactions `commands` finalize, for proving a leaf or its absence.
+pub fn build_finalized_transaction_tree(commands: &BlockCommands) -> Result<KeyedProofTree, BlockError> {
+    Ok(KeyedProofTree::build(finalized_transaction_leaves(commands))?)
+}
+
+/// The root of [`build_finalized_transaction_tree`], computed without building the tree.
+pub fn compute_finalized_transaction_root(commands: &BlockCommands) -> Result<TreeHash, BlockError> {
+    Ok(compute_keyed_root(finalized_transaction_leaves(commands))?)
 }
 
 #[cfg(test)]
@@ -69,7 +78,7 @@ mod tests {
     use tari_template_lib_types::crypto::SchnorrSignatureBytes;
 
     use super::*;
-    use crate::consensus_models::{Block, LocalOnlyAtom, MultiShardAtom};
+    use crate::consensus_models::{Block, LocalOnlyAtom, MAX_COMMANDS_PER_BLOCK, MultiShardAtom};
 
     fn tx(seed: u8) -> TransactionId {
         TransactionId::new([seed; 32])
@@ -254,6 +263,31 @@ mod tests {
         );
 
         assert!(mismatched.compute_abort_proofs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_header_root_is_the_root_of_the_proof_tree() {
+        let ids = (0..=u16::try_from(MAX_COMMANDS_PER_BLOCK / 2).unwrap()).flat_map(|i| {
+            [0u8, 1].map(|last| {
+                let mut id = [0u8; 32];
+                id[..2].copy_from_slice(&i.to_be_bytes());
+                id[31] = last;
+                id
+            })
+        });
+        let commands = BlockCommands::init(ids.take(MAX_COMMANDS_PER_BLOCK).map(|id| {
+            Command::LocalOnly(LocalOnlyAtom {
+                id: TransactionId::new(id),
+                decision: Decision::Commit,
+                transaction_fee: 0,
+                leader_fee: None,
+            })
+        }))
+        .unwrap();
+
+        let tree = build_finalized_transaction_tree(&commands).unwrap();
+        let block = block(ProtocolVersion::V0, commands).unwrap();
+        assert_eq!(root_of(&block), tree.root());
     }
 
     #[test]

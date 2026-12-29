@@ -1,7 +1,7 @@
 //   Copyright 2024 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use tari_jellyfish::{JmtStorageError, TreeHash, Version};
+use tari_jellyfish::{JmtStorageError, SortedLeafRootError, TreeHash, Version};
 use tari_ootle_common_types::{SubstateAddress, optional::IsNotFoundError, shard::Shard};
 
 #[derive(Debug, thiserror::Error)]
@@ -18,6 +18,8 @@ pub enum StateTreeError {
     },
     #[error("Two leaves share the key {key}, so a keyed tree cannot hold both")]
     DuplicateLeafKey { key: TreeHash },
+    #[error(transparent)]
+    SortedLeafRoot(#[from] SortedLeafRootError),
     #[error("{shard} is not one of the shards the shard group root tree was built over")]
     ShardNotInShardGroupTree { shard: Shard },
     #[error("{shard} appears more than once in the shard states a shard group root tree is built over")]

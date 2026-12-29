@@ -15,6 +15,7 @@ use tari_jellyfish::{
     Node,
     NodeKey,
     ProofValue,
+    SortedLeafRootBuilder,
     SparseMerkleProofExt,
     StaleTreeNode,
     TreeHash,
@@ -463,6 +464,22 @@ pub fn compute_proof_for_hashes<I: Iterator<Item = TreeHash>>(
     hash_to_prove: TreeHash,
 ) -> Result<(Option<ProofValue<()>>, SparseMerkleProofExt), StateTreeError> {
     RootProofTree::build(hashes)?.get_proof(hash_to_prove)
+}
+
+/// The root of the [`KeyedProofTree`] over `leaves`, computed without building the tree. Memory is bounded by the
+/// number of leaves, not by how their keys share prefixes. Fails if two leaves share a key.
+pub fn compute_keyed_root<I: IntoIterator<Item = (LeafKey, TreeHash)>>(leaves: I) -> Result<TreeHash, StateTreeError> {
+    let mut leaves = leaves.into_iter().collect::<Vec<_>>();
+    leaves.sort_unstable_by_key(|(key, _)| *key);
+    if let Some(pair) = leaves.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(StateTreeError::DuplicateLeafKey { key: pair[0].0.bytes });
+    }
+
+    let mut builder = SortedLeafRootBuilder::new(JmtHashScheme::V1);
+    for (key, value) in &leaves {
+        builder.push(*key, value)?;
+    }
+    Ok(builder.finish())
 }
 
 /// An ephemeral tree over leaves placed at caller-chosen keys. Each leaf can be proved, and any other key shown

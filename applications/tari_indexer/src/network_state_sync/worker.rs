@@ -28,7 +28,15 @@ use tari_epoch_manager::{
 };
 use tari_indexer_client::event::{IndexerEvent, NewEpochEvent, TransactionEvent, TransactionFinalizedEvent};
 use tari_networking::NetworkingHandle;
-use tari_ootle_common_types::{Epoch, ShardGroup, StateVersion, ValidatorSetHash, optional::Optional, shard::Shard};
+use tari_ootle_common_types::{
+    Epoch,
+    NumPreshards,
+    ShardGroup,
+    StateVersion,
+    ValidatorSetHash,
+    optional::Optional,
+    shard::Shard,
+};
 use tari_ootle_p2p::{PeerAddress, TariMessagingSpec, proto::rpc};
 use tari_ootle_storage::{
     StorageError,
@@ -66,13 +74,14 @@ use crate::{
         config::NetworkWideStateSyncConfig,
         consensus_epoch::ConsensusEpoch,
         error::NetworkStateSyncError,
+        ratified_set::ValidatorSetRatifier,
         shard_snapshot::{ShardSnapshot, SnapshotError},
         shard_watermarks::ShardWatermarks,
         stats::SyncStats,
         sync_plan::SyncPlan,
         sync_progress::{SharedSyncProgress, SyncProgress, VerifiedShardVersion},
         sync_status::{GroupPhase, SnapshotProgress, SyncStatusMonitor, key_fraction},
-        validator_status::{ProvedShardLeaf, ValidatorStatusMonitor, VerifiedProbe},
+        validator_status::{ProbeError, ProvedShardLeaf, ValidatorStatusMonitor, VerifiedProbe},
         verified_stage::{
             AccumulatedVersion,
             MAX_ACCUMULATOR_HISTORY,
@@ -200,6 +209,7 @@ pub struct NetworkWideStateSync {
     shard_watermarks: Arc<ShardWatermarks>,
     consensus_epoch: ConsensusEpoch,
     network: Network,
+    validator_sets: ValidatorSetRatifier<EpochManagerHandle<PeerAddress>>,
     /// Each streamed shard's transition accumulator, from its last verified version through the versions staged above
     /// it, checked against verified leaves. A shard's stage is restored from the store at the start of every round of
     /// its group.
@@ -228,12 +238,14 @@ impl NetworkWideStateSync {
         shard_watermarks: Arc<ShardWatermarks>,
         consensus_epoch: ConsensusEpoch,
         network: Network,
+        num_preshards: NumPreshards,
         #[cfg(feature = "metrics")] metrics: NetworkStateMetrics,
         #[cfg(feature = "metrics")] substate_cache_metrics: SubstateCacheMetrics,
         #[cfg(feature = "metrics")] substate_manager: SubstateManager,
     ) -> Self {
         config.work_interval = config.work_interval.max(MIN_WORK_INTERVAL);
         Self {
+            validator_sets: ValidatorSetRatifier::new(network, num_preshards, epoch_manager.clone()),
             epoch_manager,
             networking,
             store: storage,
@@ -522,7 +534,7 @@ impl NetworkWideStateSync {
             for checkpoint in checkpoints {
                 let checkpoint_epoch = checkpoint.epoch();
                 let leaves = self
-                    .store_checkpoint(shard_group, checkpoint, prev_epoch, Some(progress))
+                    .store_checkpoint(shard_group, checkpoint, prev_epoch, progress, true)
                     .await?;
                 self.apply_checkpoint_leaves(shards, leaves, checkpoint_epoch, progress)
                     .await?;
@@ -565,7 +577,9 @@ impl NetworkWideStateSync {
             .fetch_group_checkpoints(shard_group, pool, prev_epoch, prev_epoch)
             .await?;
         for checkpoint in checkpoints {
-            let leaves = self.store_checkpoint(shard_group, checkpoint, prev_epoch, None).await?;
+            let leaves = self
+                .store_checkpoint(shard_group, checkpoint, prev_epoch, progress, false)
+                .await?;
             self.apply_checkpoint_leaves(shards, leaves, prev_epoch, progress)
                 .await?;
         }
@@ -612,15 +626,17 @@ impl NetworkWideStateSync {
         Ok(checkpoints)
     }
 
-    /// Verifies `checkpoint` and stores it, advancing `shard_group`'s checkpoint progress to its epoch when `progress`
-    /// is given. Returns the shard leaves of a quorum-signed checkpoint; one checked for form only carries shard
+    /// Verifies `checkpoint` and stores it, advancing `shard_group`'s checkpoint progress to its epoch when
+    /// `advances_group` is set. A quorum-signed checkpoint must be signed by a ratified validator set, and ratifies the
+    /// next epoch's. Returns the shard leaves of a quorum-signed checkpoint; one checked for form only carries shard
     /// states its sender chose, and has none.
     async fn store_checkpoint(
         &self,
         shard_group: ShardGroup,
         checkpoint: EpochCheckpoint,
         prev_epoch: Epoch,
-        progress: Option<&SharedSyncProgress>,
+        progress: &SharedSyncProgress,
+        advances_group: bool,
     ) -> Result<Vec<VerifiedShardLeaf>, NetworkStateSyncError> {
         info!(target: LOG_TARGET, "🌍️ Validating checkpoint for shard group {shard_group}: {}", checkpoint.header().calculate_hash());
 
@@ -640,7 +656,22 @@ impl NetworkWideStateSync {
         )
         .await?;
 
-        info!(target: LOG_TARGET, "🌍️ Inserting checkpoint for {}, shard group {}", checkpoint.epoch(), checkpoint_shard_group);
+        let checkpoint_epoch = checkpoint.epoch();
+        // The progress lock is held until the snapshot is written, as `SharedSyncProgress` requires.
+        let mut progress = progress.lock().await;
+        let ratified_validator_set = if checked == CheckpointCheck::QuorumSigned {
+            self.validator_sets
+                .ratify(
+                    progress.ratified_validator_set,
+                    checkpoint_epoch,
+                    checkpoint.next_epoch_validator_set_hash(),
+                )
+                .await?
+        } else {
+            progress.ratified_validator_set
+        };
+
+        info!(target: LOG_TARGET, "🌍️ Inserting checkpoint for {checkpoint_epoch}, shard group {checkpoint_shard_group}");
 
         let xtr_exhausted = checkpoint_exhaust_burn(&checkpoint)?;
         let leaves = if checked == CheckpointCheck::QuorumSigned {
@@ -649,16 +680,11 @@ impl NetworkWideStateSync {
             Vec::new()
         };
         self.stats.increment_checkpoints();
-        let checkpoint_epoch = checkpoint.epoch();
-        // The progress lock is held until the snapshot is written, as `SharedSyncProgress` requires.
-        let mut progress = match progress {
-            Some(progress) => Some(progress.lock().await),
-            None => None,
-        };
-        let sync_progress_snapshot = progress.as_deref_mut().map(|progress| {
+        progress.ratified_validator_set = ratified_validator_set;
+        if advances_group {
             progress.record_checkpoint(shard_group, checkpoint_epoch);
-            progress.clone()
-        });
+        }
+        let sync_progress_snapshot = progress.clone();
         let stored_leaves = leaves
             .iter()
             .map(|leaf| CheckpointShardLeaf {
@@ -717,7 +743,14 @@ impl NetworkWideStateSync {
         for (i, (shard_group, pool)) in committee_pools.into_iter().enumerate() {
             let (leaves_tx, leaves_rx) = mpsc::channel(PROBED_LEAVES_CAPACITY);
             let burst = Arc::new(tokio_sync::Notify::new());
-            probes.push(self.probe_group_tips(*shard_group, pool.clone(), i == 0, leaves_tx, burst.clone()));
+            probes.push(self.probe_group_tips(
+                *shard_group,
+                pool.clone(),
+                i == 0,
+                sync_plan.sync_progress().clone(),
+                leaves_tx,
+                burst.clone(),
+            ));
             groups.push(self.clone().follow_shard_group(
                 *shard_group,
                 pool.clone(),
@@ -770,6 +803,7 @@ impl NetworkWideStateSync {
         shard_group: ShardGroup,
         mut pool: ValidatorCommitteeRpcPool,
         syncs_global_shard: bool,
+        progress: SharedSyncProgress,
         leaves: mpsc::Sender<Vec<VerifiedShardLeaf>>,
         burst: Arc<tokio_sync::Notify>,
     ) -> Infallible {
@@ -805,8 +839,7 @@ impl NetworkWideStateSync {
                 self.leaf_shards(shard_group, syncs_global_shard)
             };
             match self
-                .validator_status
-                .probe(&mut session, shard_group, &leaf_shards)
+                .probe_ratified_tip(&mut session, shard_group, &leaf_shards, &progress)
                 .await
             {
                 Ok(Some(probe)) => {
@@ -827,6 +860,33 @@ impl NetworkWideStateSync {
                     warn!(target: LOG_TARGET, "⚠️ Validator {} for shard group {} served an INVALID commit proof: {}", session.peer_address(), shard_group, e);
                 },
             }
+        }
+    }
+
+    /// Probes `session`'s committed tip, as [`ValidatorStatusMonitor::probe`] does, and returns it only if a ratified
+    /// validator set signed it.
+    async fn probe_ratified_tip(
+        &self,
+        session: &mut ValidatorRpcSession,
+        shard_group: ShardGroup,
+        leaf_shards: &BTreeSet<Shard>,
+        progress: &SharedSyncProgress,
+    ) -> Result<Option<VerifiedProbe>, ProbeError> {
+        let Some(probe) = self.validator_status.probe(session, shard_group, leaf_shards).await? else {
+            return Ok(None);
+        };
+        let ratified = progress.lock().await.ratified_validator_set;
+        let epoch = probe.tip.epoch;
+        match self.validator_sets.is_ratified(ratified, epoch).await {
+            Ok(true) => Ok(Some(probe)),
+            Ok(false) => {
+                debug!(target: LOG_TARGET, "Ignoring the committed tip of validator {} in {epoch}: no verified checkpoint commits to that epoch's validator set yet", session.peer_address());
+                Ok(None)
+            },
+            Err(e) => {
+                warn!(target: LOG_TARGET, "⚠️ Ignoring the committed tip of validator {} in {epoch}: that epoch's validator set could not be checked: {e}", session.peer_address());
+                Ok(None)
+            },
         }
     }
 
@@ -879,7 +939,20 @@ impl NetworkWideStateSync {
             match round {
                 Ok(RoundEnd::Cancelled) => return Ok(()),
                 Ok(RoundEnd::Reopen) => {},
-                Ok(RoundEnd::Pause(reason)) => self.pause(shard_group, reason, &cancel, &mut epoch).await,
+                Ok(RoundEnd::Pause(reason)) => {
+                    self.pause(shard_group, reason, self.config.work_interval, &cancel, &mut epoch)
+                        .await
+                },
+                Ok(RoundEnd::AwaitCheckpoint(interval)) => {
+                    self.pause(
+                        shard_group,
+                        "no verified checkpoint commits to the current validator set yet",
+                        interval,
+                        &cancel,
+                        &mut epoch,
+                    )
+                    .await
+                },
                 Err(NetworkStateSyncError::UnverifiedHistory {
                     details,
                     blamed,
@@ -930,6 +1003,10 @@ impl NetworkWideStateSync {
     /// One round of [`Self::follow_shard_group`]: restores the stage, syncs checkpoints, probes, and follows a stream
     /// until it ends. A failure the peer is at fault for ends the round in a pause, except one that blames the peer for
     /// unverified history, which is returned.
+    ///
+    /// While the current epoch's validator set is not ratified, the round ends once its checkpoints are synced. The
+    /// epoch oracle that assigned the set may follow a config that peers served, and only the checkpoint that commits
+    /// to the set shows it is the network's.
     #[expect(clippy::too_many_arguments)]
     async fn follow_round(
         &mut self,
@@ -959,6 +1036,11 @@ impl NetworkWideStateSync {
         if cancel.is_cancelled() {
             return Ok(RoundEnd::Cancelled);
         }
+        if let Some(last_ratified) = self.unratified_after(current_epoch, progress).await? {
+            let interval = checkpoint_backoff.next(current_epoch);
+            warn!(target: LOG_TARGET, "⚠️ Shard group {shard_group} is not syncing state in {current_epoch}: its validator set differs from that of {last_ratified}, the last one a verified checkpoint commits to. Syncing checkpoints again in {interval:.0?}. If no committee member serves the checkpoint that commits to the new set, check this indexer's epoch oracle configuration and resync it from an empty data directory");
+            return Ok(RoundEnd::AwaitCheckpoint(interval));
+        }
         // Wallets verify the validator set of an epoch through the checkpoint that ends the epoch
         // before it, so a missing checkpoint is fetched again soon after the stream shows it exists.
         let checkpoints_due = checkpoint_backoff.checkpoints_due(checkpoints_reached_epoch, current_epoch);
@@ -972,8 +1054,7 @@ impl NetworkWideStateSync {
         self.sync_status.set_stream_peer(shard_group, *session.peer_address());
         let leaf_shards = self.leaf_shards(shard_group, shards.contains(&Shard::global()));
         match self
-            .validator_status
-            .probe(&mut session, shard_group, &leaf_shards)
+            .probe_ratified_tip(&mut session, shard_group, &leaf_shards, progress)
             .await
         {
             Ok(Some(probe)) => {
@@ -1048,17 +1129,30 @@ impl NetworkWideStateSync {
         })
     }
 
-    /// Waits the work interval before a shard group tries again, or less if the plan is wound down
+    /// The epoch of the last ratified validator set if `epoch`'s set is not ratified, or `None` if it is.
+    async fn unratified_after(
+        &self,
+        epoch: Epoch,
+        progress: &SharedSyncProgress,
+    ) -> Result<Option<Epoch>, NetworkStateSyncError> {
+        let last = progress.lock().await.ratified_validator_set;
+        if self.validator_sets.is_ratified(last, epoch).await? {
+            return Ok(None);
+        }
+        Ok(last.map(|last| last.epoch))
+    }
+
+    /// Waits `interval` before a shard group tries again, or less if the plan is wound down
     /// or the epoch moves - the new epoch wants its checkpoints synced and its committee resolved
     /// before anything is retried.
     async fn pause(
         &self,
         shard_group: ShardGroup,
         reason: &'static str,
+        interval: Duration,
         cancel: &CancellationToken,
         epoch: &mut watch::Receiver<Epoch>,
     ) {
-        let interval = self.config.work_interval;
         debug!(target: LOG_TARGET, "🌍️ Shard group {shard_group}: {reason}. Retrying in {interval:.0?}");
         self.sync_status.set_phase(shard_group, GroupPhase::Paused {
             reason,
@@ -1155,8 +1249,7 @@ impl NetworkWideStateSync {
                 continue;
             }
             let probe = match self
-                .validator_status
-                .probe(session, shard_group, &BTreeSet::from([shard]))
+                .probe_ratified_tip(session, shard_group, &BTreeSet::from([shard]), progress)
                 .await
             {
                 Ok(probe) => probe,
@@ -2243,6 +2336,8 @@ enum RoundEnd {
     Reopen,
     /// The next round waits the work interval first, for the given reason.
     Pause(&'static str),
+    /// The next round waits this long first, for the checkpoint that commits to the current validator set.
+    AwaitCheckpoint(Duration),
     /// The plan is being wound down.
     Cancelled,
 }
@@ -2749,24 +2844,21 @@ fn check_validator_set(
 }
 
 /// Stores `checkpoint` of `shard_group` with its verified `leaves`, adding `xtr_exhausted` to the accumulated exhaust
-/// burn the first time it is stored, and `progress` when given.
+/// burn the first time it is stored, and `progress`.
 fn write_checkpoint(
     tx: &mut SqliteStoreWriteTransaction<'_>,
     checkpoint: &EpochCheckpoint,
     shard_group: ShardGroup,
     xtr_exhausted: Amount,
     leaves: &[CheckpointShardLeaf],
-    progress: Option<SyncProgress>,
+    progress: SyncProgress,
 ) -> Result<(), StorageError> {
     if !tx.epoch_checkpoint_exists(shard_group, checkpoint.epoch())? {
         tx.insert_or_ignore_epoch_checkpoint(checkpoint)?;
         add_to_total(tx, Key::TariAccumulatedExhaustBurn, xtr_exhausted)?;
     }
     tx.checkpoint_shard_leaves_insert(leaves)?;
-    if let Some(progress) = progress {
-        tx.key_value_set(Key::SyncProgress, progress)?;
-    }
-    Ok(())
+    tx.key_value_set(Key::SyncProgress, progress)
 }
 
 /// Whether a checkpoint sync from `from_epoch` backfills epochs before `prev_epoch`, whose checkpoint is then synced
@@ -4179,20 +4271,19 @@ mod tests {
 
             let ahead = head.clone();
             store
-                .with_write_tx(move |tx| write_checkpoint(tx, &ahead, shard_group, burn, &[], None))
+                .with_write_tx(move |tx| write_checkpoint(tx, &ahead, shard_group, burn, &[], SyncProgress::default()))
                 .await
                 .unwrap();
             let progress = store
                 .with_read_tx(|tx| tx.key_value_get_value::<_, SyncProgress>(Key::SyncProgress))
                 .await
-                .optional()
                 .unwrap();
-            assert!(progress.is_none());
+            assert_eq!(progress.checkpoint_epoch(shard_group), None);
 
             let mut backfilled = SyncProgress::default();
             backfilled.record_checkpoint(shard_group, Epoch(250));
             store
-                .with_write_tx(move |tx| write_checkpoint(tx, &head, shard_group, burn, &[], Some(backfilled)))
+                .with_write_tx(move |tx| write_checkpoint(tx, &head, shard_group, burn, &[], backfilled))
                 .await
                 .unwrap();
             let progress = store

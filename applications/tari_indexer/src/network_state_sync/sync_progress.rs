@@ -10,7 +10,7 @@ use tari_ootle_common_types::{Epoch, ShardGroup, StateVersion, shard::Shard};
 use tari_state_tree::TransitionAccumulator;
 use tokio::sync::{Mutex, MutexGuard};
 
-use crate::network_state_sync::verified_stage::AccumulatedVersion;
+use crate::network_state_sync::{ratified_set::RatifiedValidatorSet, verified_stage::AccumulatedVersion};
 
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -26,6 +26,10 @@ pub struct SyncProgress {
     /// indexed tables through.
     #[serde_as(as = "Seq<(_, _)>")]
     pub verified: IndexMap<Shard, VerifiedShardVersion>,
+    /// The latest validator set a quorum-signed checkpoint of any shard group committed to, or `None` before the
+    /// first.
+    #[serde(default)]
+    pub ratified_validator_set: Option<RatifiedValidatorSet>,
 }
 
 /// A shard's state version, with the epoch it was committed at and the transition accumulator after it, as a verified
@@ -104,5 +108,36 @@ impl SharedSyncProgress {
 
     pub async fn lock(&self) -> MutexGuard<'_, SyncProgress> {
         self.inner.lock().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_ootle_common_types::ValidatorSetHash;
+
+    use super::*;
+
+    #[test]
+    fn the_ratified_validator_set_is_kept_and_progress_stored_without_one_loads() {
+        let ratified = RatifiedValidatorSet {
+            epoch: Epoch(4),
+            hash: ValidatorSetHash::from_array([7; 32]),
+        };
+        let progress = SyncProgress {
+            ratified_validator_set: Some(ratified),
+            ..Default::default()
+        };
+        let mut stored = serde_json::to_value(&progress).unwrap();
+
+        let loaded = serde_json::from_value::<SyncProgress>(stored.clone()).unwrap();
+        assert_eq!(loaded.ratified_validator_set, Some(ratified));
+
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("ratified_validator_set")
+            .unwrap();
+        let loaded = serde_json::from_value::<SyncProgress>(stored).unwrap();
+        assert_eq!(loaded.ratified_validator_set, None);
     }
 }

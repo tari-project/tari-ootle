@@ -3,6 +3,111 @@
 All notable changes to this project will be documented in this file.
 See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [0.58.0](https://github.com/tari-project/tari-ootle/compare/v0.57.0...v0.58.0) (2026-12-29)
+
+A hardening release. Leader skipping is read from the justify block's own chain, so validators
+agree on the next proposer after a dummy block. Published templates have a cap on exports, and the
+work of decoding a peer's block is bounded. The indexer syncs only from validator sets that a
+verified checkpoint commits to, and the wallet counts only stealth outputs the account alone can
+spend.
+
+### ⚠️ Upgrade notes
+
+- **Validators upgrade together.** Leader selection and template admission change on deployment
+  with no activation epoch. Validators on different binaries can expect different proposers in the
+  three blocks after a dummy block, and disagree on whether a template may be published. (#4418,
+  #4425)
+- **Operators:**
+  - Each node recompiles its cached templates once, on first use, because the engine fingerprint
+    covers the new export limits. Fees and execution are unchanged. (#4425)
+  - When the validator set changes, an indexer pauses a shard group until it has a verified
+    checkpoint that commits to the new set. If no committee member serves that checkpoint, check
+    the epoch oracle configuration and resync from an empty data directory. (#4427)
+- **Template authors:** publishing refuses a module with more than 16 mutable globals, more than
+  64 exports, or an export name longer than 128 bytes. Templates already published keep loading.
+  (#4425)
+- **App and wallet developers:**
+  - Stealth outputs with a condition root no longer count toward the balance, so a wallet holding
+    them reports a lower balance after upgrading. An output with both a spend key and a condition
+    root is spent only by naming it in `InputSelection::Specific`, and a script-only output is
+    listed as `Invalid`. The wallet database migrates automatically. (#4426)
+  - A transaction that declares a validator fee pool as an input is refused at submission unless
+    the pool's claim key signs it. (#4093)
+  - Manifests refuse access rules nested deeper than 64 levels, and apply the transaction's
+    instruction limits when parsed. (#4071)
+  - `ootle-wasm` refuses to seal a transaction with an invalid authorization signature, and refuses
+    an all-zero secret key. (#4257)
+  - JSON memos are validated when deserialized, so a malformed `U256`, `SenderAddress` or
+    `DestinationTagAndBytes` memo is rejected. (#4258)
+  - Crates that embed the wallet SDK link `libsqlite3-sys` 0.40 through diesel 2.4. (#4381)
+- **Wallet CLI users:** `accounts create` takes `--is-default`, `--default` or `-d`, and
+  `transactions send` takes `--source-account-name`, `--account` or `-a`. The positional forms no
+  longer parse. (#4405)
+
+### Bug fixes
+
+- **consensus:** the leader skip set is anchored on the last 3-chain below the justify block, so
+  every node holding that block computes the same proposer and dummy block ids. (#4418)
+- **consensus:** LocalAccept pledges the exact version a transaction locked, so a leader fee
+  deposit into a locked fee pool no longer stops a shard group from producing blocks. (#4091)
+- **consensus:** a block's transaction root is computed without building a tree, and a block with
+  more than 2,048 commands is refused before its commands are converted. (#4430)
+- **consensus:** quorum and timeout certificates with an oversized signer bitmap are refused on
+  decode. (#3760)
+- **engine:** instantiating a template keeps only the exports the engine uses, and publishing caps
+  exports and mutable globals. (#4425)
+- **mempool:** only a fee pool's owner can lock it as an input, so another party cannot hold up a
+  validator's fee claims. (#4093)
+- **epoch_manager:** concurrent committee lookups on a cold cache no longer deadlock the epoch
+  manager, and a committee with no members is an error rather than a zero quorum. (#4255, #3549)
+- **state sync:** a stream that completes in the middle of a state version is rejected, and epoch
+  checkpoints for the global shard are refused. (#3798, #3455)
+- **state store:** clearing a transaction's leader fee takes effect, and the state tree iterator
+  stays finished after its last item. (#3505, #3766)
+- **validator_rollback:** rollback cleans up the block, foreign proposal and finalized transaction
+  indexes, and `inspect` prints the real format version. (#3505)
+- **networking:** peer sync wakes queued connections and bounds its retries, dial results reach the
+  caller that started the dial, and messaging and substream events stay balanced when a connection
+  closes. (#4379, #3494, #4384, #4385, #3526)
+- **rpc:** the last payload of a stream is delivered when it arrives with the closing flag, pings
+  are no longer refused for having no deadline, and a substate batch must account for every
+  requested ID. (#3555, #3483, #3496)
+- **rpc_macros:** `#[tari_rpc]` accepts path-qualified types and reports invalid `#[rpc]`
+  attributes. (#3495)
+- **base_node_client:** connection failures and gRPC status codes are returned instead of panicking
+  or being replaced. (#4383)
+- **indexer:** state is synced only from validator sets a verified checkpoint commits to. (#4427)
+- **indexer:** a committed transaction no longer reports an earlier mempool rejection. (#4261)
+- **indexer_client:** substate IDs are percent-encoded, and endpoints under a subpath work without
+  a trailing slash. (#4256)
+- **wallet:** balances and automatic input selection leave out stealth outputs with a condition
+  root. (#4426)
+- **wallet SDK:** input detection resolves live component versions and their resources, and omits
+  spent substates. (#4090)
+- **wallet storage:** a transaction with several locks on one vault finalizes instead of staying
+  pending, and never rewinds a newer vault version. (#4079)
+- **wallet crypto:** a stealth output with a malformed memo is recovered with its raw memo bytes
+  instead of being skipped. (#4258)
+- **walletd:** `CreateAccount` for an existing account declares that account as an input, and
+  funding from the faucet reports `AccountCreatedOnChain` only for a new account. (#4089, #4262)
+- **transaction:** auto-filled inputs include the substates that `CreateAccount` rules reference.
+  (#4084)
+- **ootle-rs:** `get_receipt_trusting` reports `TransactionRejected` with the reason when a pending
+  transaction aborts. (#4380)
+- **ootle-wasm:** signing again with the same key replaces the old signature, and odd-length hex is
+  reported as `InvalidHex`. (#4257, #4382)
+- **ootle_sdk_ffi_c:** an error message containing a NUL keeps its text. (#4259)
+- **ootle_address:** addresses deserialize from bytes-only binary formats, with a length limit.
+  (#4260)
+- **template_macros:** templates can use module-local and `super::` types in public functions, and
+  raw identifiers and destructured parameters produce valid ABI names. (#4082)
+- **ledger:** the device app builds with the current Ledger builder image. (#4409)
+- **web UIs:** WalletConnect pairing and events work in the wallet daemon UI, and the swarm UI shows
+  stopped validators as stopped. (#4051, #4036)
+- **dependencies:** `snow` 0.10.3 fixes a denial of service in the Noise handshake
+  (RUSTSEC-2026-0626). Updates to `curve25519-dalek`, `serde_json`, `ark-crypto-primitives` and
+  `webrtc` clear further advisories. (#4429, #4414, #4413, #4424)
+
 ## [0.57.0](https://github.com/tari-project/tari-ootle/compare/v0.56.0...v0.57.0) (2026-11-27)
 
 A consensus and wallet hardening release. Timeout views advance on certificates rather than local

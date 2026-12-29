@@ -116,8 +116,6 @@ Main indexer application settings.
 # validators run (default: true). A validator added or removed after this release then needs no indexer
 # upgrade. A config is adopted once two validators serve it, and only if it agrees with the epochs this
 # indexer has already processed. It is kept across restarts; resyncing the indexer from scratch replays it.
-# State sync pauses when the validator set changes, until the outgoing validators' epoch checkpoint
-# commits to the new set.
 #follow_validator_oracle_config = true
 
 # How long each pruner idles between passes once it has nothing left to prune, in seconds. While a
@@ -225,6 +223,9 @@ peer_seeds = []
 ### Epoch Oracle Configuration `[epoch_oracle]`
 
 Configures how the indexer determines network epochs and validator committees.
+
+Whichever oracle is used, state sync pauses when the validator set changes, until the outgoing validators' epoch
+checkpoint commits to the new set.
 
 ```toml
 [epoch_oracle]

@@ -23,6 +23,7 @@ use tari_ootle_common_types::{
     SubstateVersion,
     VersionedSubstateIdRef,
     committee::CommitteeInfo,
+    displayable::Displayable,
     optional::{IsNotFoundError, Optional},
 };
 use tari_ootle_storage::{
@@ -42,7 +43,8 @@ use tari_ootle_storage::{
         VersionedSubstateIdLockIntent,
     },
 };
-use tari_ootle_transaction::{Transaction, TransactionId};
+use tari_ootle_transaction::{Network, Transaction, TransactionId};
+use tari_template_lib_types::Hash32;
 
 use super::{PledgedTransaction, PreparedTransaction, UncommittedTemplateStore};
 use crate::{
@@ -66,6 +68,7 @@ const LOG_TARGET: &str = "tari::ootle::consensus::hotstuff::block_transaction_ex
 #[derive(Debug, Clone)]
 pub struct ConsensusTransactionManager<TExecutor, TStateStore> {
     executor: TExecutor,
+    network: Network,
     uncommitted_templates: UncommittedTemplateStore,
     max_transaction_validity_epochs: u64,
     max_transaction_pledge_bytes: usize,
@@ -78,12 +81,14 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
 {
     pub fn new(
         executor: TExecutor,
+        network: Network,
         max_transaction_validity_epochs: u64,
         max_transaction_pledge_bytes: usize,
         max_transaction_input_load_bytes: usize,
     ) -> Self {
         Self {
             executor,
+            network,
             uncommitted_templates: UncommittedTemplateStore::default(),
             max_transaction_validity_epochs,
             max_transaction_pledge_bytes,
@@ -302,6 +307,7 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
                 block,
                 execution_epoch.clone(),
                 pool_tx.is_fee_intent_only(),
+                pool_tx.outcome_hash(),
             ),
             ResolvedTransactionInputs::OnlyForeignInputs { non_local_inputs } => self
                 .prepare_multishard_output_only_transaction(
@@ -313,6 +319,7 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
                     change_set,
                     execution_epoch.clone(),
                     pool_tx.is_fee_intent_only(),
+                    pool_tx.outcome_hash(),
                 ),
             ResolvedTransactionInputs::OnlyTombstones => {
                 // Because we have only local inputs, this shard group unilaterally decides the locked epoch (though
@@ -429,15 +436,36 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
 
         let resolved_inputs =
             resolve_pledged_inputs(pledged_transaction.local_pledges, pledged_transaction.foreign_pledges);
-        let transaction = pledged_transaction.transaction.transaction();
-        self.executor.execute(
-            transaction,
-            execution_epoch,
-            input_fanout(transaction, local_committee_info),
+        self.execute_with_inputs(
+            store,
+            local_committee_info,
+            &pledged_transaction.transaction,
             &resolved_inputs,
-            &self.uncommitted_templates.templates_for(store)?,
-            &LocalCreationCheck::new(store, local_committee_info, pledged_transaction.transaction.id()),
+            execution_epoch,
         )
+    }
+
+    fn execute_with_inputs<TTx: StateStoreReadTransaction>(
+        &self,
+        store: &PendingSubstateStore<TTx>,
+        local_committee_info: &CommitteeInfo,
+        transaction: &TransactionRecord,
+        resolved_inputs: &HashMap<SubstateRequirement, Substate>,
+        execution_epoch: LockedEpoch,
+    ) -> Result<TransactionExecution, BlockTransactionExecutorError> {
+        let epoch = execution_epoch.epoch();
+        let mut execution = self.executor.execute(
+            transaction.transaction(),
+            execution_epoch,
+            input_fanout(transaction.transaction(), local_committee_info),
+            resolved_inputs,
+            &self.uncommitted_templates.templates_for(store)?,
+            &LocalCreationCheck::new(store, local_committee_info, transaction.id()),
+        )?;
+        execution
+            .settle_outcome_hash(self.network, epoch)
+            .map_err(|e| BlockTransactionExecutorError::InvariantError(e.to_string()))?;
+        Ok(execution)
     }
 
     pub fn execute_or_fetch<TTx: StateStoreReadTransaction>(
@@ -481,13 +509,12 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
             "👨‍🔧 PREPARE: Executing transaction {}",
             transaction.id(),
         );
-        self.executor.execute(
-            transaction.transaction(),
-            execution_locked_epoch,
-            input_fanout(transaction.transaction(), local_committee_info),
+        self.execute_with_inputs(
+            store,
+            local_committee_info,
+            transaction,
             resolved_inputs,
-            &self.uncommitted_templates.templates_for(store)?,
-            &LocalCreationCheck::new(store, local_committee_info, transaction.id()),
+            execution_locked_epoch,
         )
     }
 
@@ -702,6 +729,7 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
         block: LeafBlock,
         execution_locked_epoch: LockedEpoch,
         fee_intent_only: bool,
+        accepted_outcome: Option<&Hash32>,
     ) -> Result<PreparedTransaction, BlockTransactionExecutorError> {
         // CASE: Multishard transaction, some inputs are local, some are foreign
 
@@ -743,6 +771,7 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
                 *transaction.id(),
                 exec,
                 fee_intent_only,
+                accepted_outcome,
             ),
             None => self.prepare_multishard_no_execution(
                 store,
@@ -755,7 +784,8 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
     }
 
     /// Locks the inputs and local outputs of the multishard `execution`. `fee_intent_only` is set if another shard
-    /// group has found that the transaction commits only its fee intent.
+    /// group has found that the transaction commits only its fee intent. `accepted_outcome` is the outcome that the
+    /// shard groups that have accepted the transaction executed it to.
     fn prepare_multishard_from_execution<TTx: StateStoreReadTransaction>(
         &self,
         store: &mut PendingSubstateStore<TTx>,
@@ -763,7 +793,9 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
         transaction_id: TransactionId,
         execution: TransactionExecution,
         fee_intent_only: bool,
+        accepted_outcome: Option<&Hash32>,
     ) -> Result<PreparedTransaction, BlockTransactionExecutorError> {
+        let execution = hold_to_accepted_outcome(&transaction_id, execution, accepted_outcome);
         if let Some(reason) = execution.decision().abort_reason() {
             warn!(target: LOG_TARGET, "⚠️ PREPARE: Transaction {transaction_id} is ABORTED before prepare: {reason}");
             // No locks
@@ -919,6 +951,7 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
         change_set: &ProposedBlockChangeSet,
         execution_locked_epoch: LockedEpoch,
         fee_intent_only: bool,
+        accepted_outcome: Option<&Hash32>,
     ) -> Result<PreparedTransaction, BlockTransactionExecutorError> {
         let transaction_id = *transaction.id();
         // We're output-only, so only need to gather foreign pledges
@@ -966,7 +999,14 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
             execution.decision()
         );
 
-        self.prepare_multishard_from_execution(store, local_committee_info, transaction_id, execution, fee_intent_only)
+        self.prepare_multishard_from_execution(
+            store,
+            local_committee_info,
+            transaction_id,
+            execution,
+            fee_intent_only,
+            accepted_outcome,
+        )
     }
 }
 
@@ -1264,6 +1304,35 @@ pub fn lock_multishard_execution<TTx: StateStoreReadTransaction>(
     })
 }
 
+/// The abort of a transaction that the shard groups involved in it executed to different outcomes.
+pub fn abort_for_outcome_mismatch(transaction_id: &TransactionId) -> TransactionExecution {
+    TransactionExecution::abort(transaction_id, RejectReason::Abort {
+        reason: AbortReason::ExecutionOutcomeMismatch,
+    })
+}
+
+/// `execution` if it reached `accepted_outcome`, the outcome of the shard groups that have accepted the transaction, or
+/// if none has. Otherwise the shard groups cannot commit one result, so the transaction aborts.
+pub fn hold_to_accepted_outcome(
+    transaction_id: &TransactionId,
+    execution: TransactionExecution,
+    accepted_outcome: Option<&Hash32>,
+) -> TransactionExecution {
+    let Some(accepted_outcome) = accepted_outcome else {
+        return execution;
+    };
+    if execution.decision().is_abort() || execution.outcome_hash().is_some_and(|hash| hash == accepted_outcome) {
+        return execution;
+    }
+    warn!(
+        target: LOG_TARGET,
+        "⚠️ Transaction {transaction_id} executed to outcome {} here, but to {accepted_outcome} in another shard group. \
+         Aborting.",
+        execution.outcome_hash().display(),
+    );
+    abort_for_outcome_mismatch(transaction_id)
+}
+
 /// The execution this shard group commits once another shard group has found that the transaction commits only its
 /// fee intent: the fee-intent commit of `execution`. An execution that already commits only its fee intent is kept,
 /// and so is an aborting one, since an abort from any shard group aborts the transaction everywhere.
@@ -1475,7 +1544,7 @@ mod tests {
     }
 
     fn manager() -> ConsensusTransactionManager<RefusingExecutor, RocksDbStateStore<String>> {
-        ConsensusTransactionManager::new(RefusingExecutor, 2160, usize::MAX, usize::MAX)
+        ConsensusTransactionManager::new(RefusingExecutor, Network::LocalNet, 2160, usize::MAX, usize::MAX)
     }
 
     fn calling(component: ComponentAddress) -> PledgedTransaction {
@@ -1774,6 +1843,7 @@ mod tests {
                 block,
                 pinned_to(1),
                 false,
+                None,
             )?
             else {
                 panic!("expected a multishard preparation");
@@ -1952,6 +2022,7 @@ mod tests {
                 let execution = executing_to(transaction, &spec.vault, &creates, spec.with_fallback);
                 let manager = ConsensusTransactionManager::<_, RocksDbStateStore<String>>::new(
                     FixedExecutor(execution),
+                    Network::LocalNet,
                     2160,
                     usize::MAX,
                     usize::MAX,
@@ -2365,6 +2436,7 @@ mod tests {
                 block,
                 pinned_to(1),
                 false,
+                None,
             )?
             else {
                 panic!("expected a multishard preparation");
@@ -2425,6 +2497,7 @@ mod tests {
             let execution = executing_to(&transaction, &vault, &[&foreign_out], false);
             let manager = ConsensusTransactionManager::<_, RocksDbStateStore<String>>::new(
                 FixedExecutor(execution.clone()),
+                Network::LocalNet,
                 2160,
                 usize::MAX,
                 usize::MAX,
@@ -2435,6 +2508,7 @@ mod tests {
                 *transaction.id(),
                 execution,
                 false,
+                None,
             )?;
             assert!(
                 matches!(prepared, PreparedTransaction::PledgeBudgetReached { .. }),
@@ -2492,6 +2566,7 @@ mod tests {
             let execution = executing_to(&transaction, &vault, &[&foreign_out], false);
             let manager = ConsensusTransactionManager::<_, RocksDbStateStore<String>>::new(
                 FixedExecutor(execution.clone()),
+                Network::LocalNet,
                 2160,
                 usize::MAX,
                 usize::MAX,
@@ -2502,6 +2577,7 @@ mod tests {
                 *transaction.id(),
                 execution,
                 false,
+                None,
             )?;
             assert!(prepared.lock_status().is_any_failed(), "{prepared:?}");
             // Locking failed before `pledge_local_inputs`, so no pledge budget was consumed.
@@ -2621,6 +2697,7 @@ mod tests {
             let execution = executing_to(&transaction, &vault, &[&local_output, &foreign_output], false);
             let manager = ConsensusTransactionManager::<_, RocksDbStateStore<String>>::new(
                 FixedExecutor(execution),
+                Network::LocalNet,
                 2160,
                 usize::MAX,
                 usize::MAX,
@@ -2650,6 +2727,7 @@ mod tests {
                         *transaction.id(),
                         execution,
                         false,
+                        None,
                     )?
                 },
             };
@@ -2813,12 +2891,14 @@ mod tests {
         }
 
         /// The execution of `transaction` that writes `free` at version 0, reads `held` at version 0 (requiring that
-        /// version if `requires_held_version`), and creates `foreign`.
+        /// version if `requires_held_version`), and creates `foreign` and its receipt.
         fn execution(&self, transaction: &TransactionRecord, requires_held_version: bool) -> TransactionExecution {
+            let receipt = SubstateId::TransactionReceipt(transaction.id().as_hash().into());
             let mut diff = SubstateDiff::new();
             diff.down(self.free.clone(), SubstateVersion::ZERO);
             diff.up(self.free.clone(), substate(1));
             diff.up(self.foreign.clone(), substate(0));
+            diff.up(receipt, substate(0));
             let resulting_outputs = diff
                 .up_iter()
                 .map(|(id, substate)| {
@@ -2959,6 +3039,7 @@ mod tests {
                 block,
                 pinned_to(1),
                 false,
+                None,
             )
         })
     }
@@ -2974,6 +3055,7 @@ mod tests {
                 *transaction.id(),
                 fixture.execution(&transaction, requires_held_version),
                 false,
+                None,
             )
         })
     }
@@ -2988,6 +3070,7 @@ mod tests {
         fixture.prepare_behind_held_lock(&transaction, |store, block| {
             let manager = ConsensusTransactionManager::<_, RocksDbStateStore<String>>::new(
                 FixedExecutor(fixture.execution(&transaction, requires_held_version)),
+                Network::LocalNet,
                 2160,
                 usize::MAX,
                 usize::MAX,

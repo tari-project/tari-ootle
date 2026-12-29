@@ -836,6 +836,7 @@ mod tests {
             0,
             0,
             false,
+            None,
         )
     }
 

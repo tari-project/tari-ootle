@@ -37,6 +37,7 @@ use tari_ootle_storage::{
     },
 };
 use tari_ootle_transaction::TransactionId;
+use tari_template_lib_types::Hash32;
 
 use crate::{
     hotstuff::{
@@ -44,7 +45,7 @@ use crate::{
         block_change_set::ProposedBlockChangeSet,
         error::HotStuffError,
         substate_store::PendingSubstateStore,
-        transaction_manager::adopt_fee_intent_commit,
+        transaction_manager::{abort_for_outcome_mismatch, adopt_fee_intent_commit},
     },
     tracing::TraceTimer,
 };
@@ -429,6 +430,8 @@ pub fn process_foreign_block<TTx: StateStoreReadTransaction>(
                     atom.id, atom.decision, foreign_block_id,
                 );
 
+                let foreign_outcome_hash = foreign_outcome_hash(atom, foreign_block_id, foreign_shard_group)?;
+
                 let Some(mut tx_rec) = get_or_sequence_transaction(
                     tx,
                     local_committee_info.num_preshards(),
@@ -481,6 +484,24 @@ pub fn process_foreign_block<TTx: StateStoreReadTransaction>(
                             end_shard: foreign_shard_group.end().as_u32(),
                             abort_reason,
                         });
+                    tx_rec.set_local_decision(exec.decision());
+                    proposed_block_change_set.add_abort_execution(*tx_rec.id(), exec);
+                }
+
+                // Every involved shard group receives every LocalAccept before any of them can finalize a commit, and
+                // all of them compare the same hashes, so if two differ, all of them abort. This precedes adopting a
+                // fee-intent commit, which relies on the shard groups having executed the transaction alike.
+                if let Some(outcome_hash) = foreign_outcome_hash &&
+                    tx_rec.current_decision().is_commit() &&
+                    !tx_rec.record_outcome_hash(outcome_hash)
+                {
+                    warn!(
+                        target: LOG_TARGET,
+                        "⚠️ Foreign {foreign_shard_group} executed {} to a different outcome than this or another shard \
+                         group. Update overall decision to ABORT. Local stage: {}, Leaf: {}",
+                        tx_rec.id(), tx_rec.current_stage(), local_leaf
+                    );
+                    let exec = abort_for_outcome_mismatch(tx_rec.id());
                     tx_rec.set_local_decision(exec.decision());
                     proposed_block_change_set.add_abort_execution(*tx_rec.id(), exec);
                 }
@@ -972,11 +993,31 @@ fn foreign_locked_epoch(
     Ok(atom.locked_epoch.clone())
 }
 
+/// The outcome the foreign shard group executed the transaction of the LocalAccept `atom` to, or `None` if it aborts
+/// the transaction. A commit must name its outcome, since that is what the other shard groups compare theirs with.
+fn foreign_outcome_hash(
+    atom: &MultiShardAtom,
+    block_id: BlockId,
+    shard_group: ShardGroup,
+) -> Result<Option<Hash32>, ProposalValidationError> {
+    if atom.decision.is_abort() {
+        return Ok(None);
+    }
+    match atom.outcome_hash {
+        Some(outcome_hash) => Ok(Some(outcome_hash)),
+        None => Err(ProposalValidationError::ForeignCommitWithoutOutcome {
+            block_id,
+            shard_group,
+            transaction_id: atom.id,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tari_common_types::types::PrivateKey;
     use tari_crypto::{keys::SecretKey, tari_utilities::ByteArray};
-    use tari_engine_types::fees::ExhaustBurnRate;
+    use tari_engine_types::{commit_result::AbortReason, fees::ExhaustBurnRate};
     use tari_ootle_common_types::{
         Epoch,
         ExtraData,
@@ -1211,6 +1252,7 @@ mod tests {
                 Default::default(),
                 ExhaustBurnRate::try_new(rate_bps).unwrap(),
             ),
+            outcome_hash: None,
         }
     }
 
@@ -1383,6 +1425,7 @@ mod tests {
             leader_fee: None,
             fee_intent_only: false,
             locked_epoch: LockedEpoch::new(Epoch(5), Default::default(), ExhaustBurnRate::try_new(500).unwrap()),
+            outcome_hash: Some(Hash32::from_array([9; 32])),
         };
 
         let tmp_a = tempfile::tempdir().unwrap();
@@ -1634,6 +1677,7 @@ mod tests {
                 leader_fee: None,
                 fee_intent_only: true,
                 locked_epoch: locked_epoch.clone(),
+                outcome_hash: None,
             }))
         };
         let proposal = foreign_proposal_with_commands(group_a, 5, 500, vec![
@@ -1684,6 +1728,120 @@ mod tests {
                 Ok::<_, tari_ootle_storage::StorageError>(())
             })
             .unwrap();
+    }
+
+    /// The pool record of a transaction with an input in each of three shard groups, once the last of them has
+    /// processed the LocalAccepts in which the other two commit it with `foreign_outcomes`. `own_outcome` is the
+    /// outcome the last shard group itself executed the transaction to, if it has.
+    fn process_foreign_accepts(
+        own_outcome: Option<Hash32>,
+        foreign_outcomes: [Option<Hash32>; 2],
+    ) -> Result<TransactionPoolRecord, HotStuffError> {
+        use tari_consensus_types::PcId;
+        use tari_engine_types::SubstateVersion;
+        use tari_ootle_common_types::SubstateLockType;
+        use tari_ootle_storage::{
+            StateStore,
+            StateStoreWriteTransaction,
+            consensus_models::{Block, CommandOrHash},
+        };
+        use tari_state_store_rocksdb::{DatabaseOptions, RocksDbStateStore};
+
+        let network = Network::MainNet;
+        let num_preshards = NumPreshards::P256;
+        let groups = num_preshards.all_shard_groups_iter(3).collect::<Vec<_>>();
+        let [group_a, group_b, local_group] = groups[..] else {
+            panic!("expected three shard groups");
+        };
+
+        let transaction = Transaction::builder(network, Epoch(100)).build_and_seal(&PrivateKey::from(12u64));
+        let tx_id = transaction.calculate_id();
+        let mut evidence = Evidence::empty();
+        for group in [group_a, group_b, local_group] {
+            evidence.add_shard_group(group).insert(
+                substate_in_group(num_preshards, group),
+                SubstateVersion::ZERO,
+                SubstateLockType::Write,
+                None,
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RocksDbStateStore::<String>::open(tmp.path(), DatabaseOptions::default()).unwrap();
+        let zero = Block::zero_block(network, num_preshards);
+        store.with_write_tx(|tx| {
+            zero.insert(tx)?;
+            tx.blocks_set_qcs(zero.id(), Some(&PcId::zero()), None)?;
+            TransactionRecord::new(transaction).insert(tx)?;
+            tx.transaction_pool_insert_new(tx_id, Decision::Commit, &evidence, false, false, Epoch(100), 1)
+        })?;
+
+        store.with_read_tx(|tx| {
+            let committee = CommitteeInfo::new(num_preshards, 4, 3, local_group, Epoch(5), VotePower::of(1));
+            let mut substate_store = PendingSubstateStore::init(tx, zero.as_leaf(), num_preshards)?;
+            let mut change_set = ProposedBlockChangeSet::new(zero.as_leaf());
+            let chain = tx.pending_chain_get(zero.id())?;
+            let mut rec = change_set.get_transaction_pool_record(tx, &chain, &tx_id)?;
+            rec.set_outcome_hash(own_outcome);
+            change_set.set_next_transaction_update(rec)?;
+
+            for (group, outcome_hash) in [group_a, group_b].into_iter().zip(foreign_outcomes) {
+                let accept = Command::LocalAccept(MultiShardAtom {
+                    id: tx_id,
+                    evidence: evidence.clone(),
+                    outcome_hash,
+                    ..atom_pinned_to(5, 500)
+                });
+                let proposal = foreign_proposal_with_commands(group, 5, 500, vec![CommandOrHash::Command(accept)]);
+                process_foreign_block(tx, &proposal, &committee, &mut substate_store, &mut change_set)?;
+            }
+            Ok(change_set.get_transaction_pool_record(tx, &chain, &tx_id)?)
+        })
+    }
+
+    #[test]
+    fn foreign_accepts_of_one_outcome_commit() {
+        let outcome = Hash32::from_array([1; 32]);
+        for own_outcome in [None, Some(outcome)] {
+            let rec = process_foreign_accepts(own_outcome, [Some(outcome), Some(outcome)]).unwrap();
+            assert_eq!(rec.current_decision(), Decision::Commit);
+            assert_eq!(rec.outcome_hash(), Some(&outcome));
+        }
+    }
+
+    #[test]
+    fn a_foreign_accept_of_another_outcome_than_this_shard_group_executed_to_aborts() {
+        let (own, other) = (Hash32::from_array([1; 32]), Hash32::from_array([2; 32]));
+        for foreign in [[own, other], [other, own], [other, other]] {
+            let rec = process_foreign_accepts(Some(own), foreign.map(Some)).unwrap();
+            assert_eq!(
+                rec.current_decision(),
+                Decision::Abort(AbortReason::ExecutionOutcomeMismatch)
+            );
+            assert_eq!(rec.outcome_hash(), None);
+        }
+    }
+
+    #[test]
+    fn foreign_accepts_of_different_outcomes_abort_before_this_shard_group_executes() {
+        let (one, other) = (Hash32::from_array([1; 32]), Hash32::from_array([2; 32]));
+        let rec = process_foreign_accepts(None, [Some(one), Some(other)]).unwrap();
+        assert_eq!(
+            rec.current_decision(),
+            Decision::Abort(AbortReason::ExecutionOutcomeMismatch)
+        );
+    }
+
+    #[test]
+    fn a_foreign_accept_that_commits_without_an_outcome_is_rejected() {
+        let err = process_foreign_accepts(None, [None, None]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HotStuffError::ProposalValidationError(ProposalValidationError::ForeignCommitWithoutOutcome { .. })
+            ),
+            "{err}"
+        );
     }
 
     /// Shard group A has moved to epoch 6 and prepares a transaction whose minimum epoch is 6. Shard group B, which
@@ -1795,6 +1953,7 @@ mod tests {
             leader_fee: None,
             fee_intent_only: false,
             locked_epoch: LockedEpoch::new(Epoch(6), Default::default(), ExhaustBurnRate::try_new(500).unwrap()),
+            outcome_hash: None,
         };
 
         let tmp_a = tempfile::tempdir().unwrap();

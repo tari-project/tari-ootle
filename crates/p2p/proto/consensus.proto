@@ -147,6 +147,7 @@ message MultiShardAtom {
   LeaderFee leader_fee = 6;
   bool fee_intent_only = 7;
   LockedEpoch locked_epoch = 8;
+  optional bytes outcome_hash = 9;
 }
 
 message LockedEpoch {
@@ -184,6 +185,7 @@ enum AbortReason {
   INPUT_PLEDGE_TOO_LARGE = 11;
   GOVERNANCE_CALL_AFTER_PINNED_EPOCH = 12;
   INPUT_LOAD_TOO_LARGE = 13;
+  EXECUTION_OUTCOME_MISMATCH = 14;
 }
 
 message Evidence {

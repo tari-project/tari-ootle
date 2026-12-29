@@ -64,6 +64,7 @@ use crate::{
             MultishardLockScope,
             PledgedTransaction,
             PreparedTransaction,
+            hold_to_accepted_outcome,
             lock_multishard_execution,
         },
     },
@@ -396,6 +397,7 @@ where
             Some(execution) => execution.transaction_execution().clone(),
             None => self.execute_transaction(substate_store, locked_epoch, transaction, change_set)?,
         };
+        let execution = hold_to_accepted_outcome(&transaction_id, execution, pool_record.outcome_hash());
 
         let num_preshards = self.local_committee_info.num_preshards();
         let num_committees = self.local_committee_info.num_committees();
@@ -526,6 +528,14 @@ where
                 transaction_id,
                 fee_intent_only: pool_record.is_fee_intent_only(),
                 execution_fee_intent_only: execution.is_fee_intent_commit,
+            }
+            .into()));
+        }
+        if execution.outcome_hash() != pool_record.outcome_hash() {
+            return Ok(Err(NoVoteReason::OutcomeExecutionMismatch {
+                transaction_id,
+                agreed: pool_record.outcome_hash().copied(),
+                executed: execution.outcome_hash().copied(),
             }
             .into()));
         }

@@ -93,6 +93,7 @@ pub fn create_tx_atom() -> MultiShardAtom {
         leader_fee: None,
         fee_intent_only: false,
         locked_epoch: LockedEpoch::new(Epoch(1), Default::default(), Default::default()),
+        outcome_hash: None,
     }
 }
 

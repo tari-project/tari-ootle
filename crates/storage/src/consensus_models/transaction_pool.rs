@@ -26,7 +26,7 @@ use tari_ootle_common_types::{
     optional::IsNotFoundError,
 };
 use tari_ootle_transaction::{Transaction, TransactionId};
-use tari_template_lib_types::TransactionReceiptAddress;
+use tari_template_lib_types::{Hash32, TransactionReceiptAddress};
 
 use crate::{
     PendingChain,
@@ -638,6 +638,10 @@ pub struct TransactionPoolRecord {
     /// Whether the transaction commits only its fee intent. See [`MultiShardAtom::fee_intent_only`].
     #[n(17)]
     fee_intent_only: bool,
+    /// The outcome that every shard group known to have executed the transaction, this one included, executed it to.
+    /// See [`MultiShardAtom::outcome_hash`].
+    #[n(18)]
+    outcome_hash: Option<Hash32>,
 }
 
 impl TransactionPoolRecord {
@@ -661,6 +665,7 @@ impl TransactionPoolRecord {
             transaction_weight: transaction.calculate_transaction_weight().as_u64(),
             exhaust_burn: 0,
             fee_intent_only: false,
+            outcome_hash: None,
         }
     }
 
@@ -684,6 +689,7 @@ impl TransactionPoolRecord {
         transaction_weight: u64,
         exhaust_burn: u64,
         fee_intent_only: bool,
+        outcome_hash: Option<Hash32>,
     ) -> Self {
         Self {
             transaction_id: id,
@@ -704,6 +710,7 @@ impl TransactionPoolRecord {
             transaction_weight,
             exhaust_burn,
             fee_intent_only,
+            outcome_hash,
         }
     }
 
@@ -869,6 +876,7 @@ impl TransactionPoolRecord {
             leader_fee: self.leader_fee().cloned(),
             fee_intent_only: self.is_fee_intent_only(),
             locked_epoch,
+            outcome_hash: self.outcome_hash().copied(),
         })
     }
 
@@ -926,6 +934,27 @@ impl TransactionPoolRecord {
 
     pub fn set_fee_intent_only(&mut self, fee_intent_only: bool) -> &mut Self {
         self.fee_intent_only = fee_intent_only;
+        self
+    }
+
+    /// The outcome the shard groups known to have executed the transaction agree on. An aborting transaction has none.
+    pub fn outcome_hash(&self) -> Option<&Hash32> {
+        if self.current_decision().is_abort() {
+            return None;
+        }
+        self.outcome_hash.as_ref()
+    }
+
+    /// Records that a shard group executed the transaction to `outcome_hash`, and returns whether that agrees with
+    /// every outcome recorded before it. A disagreeing outcome is not recorded.
+    pub fn record_outcome_hash(&mut self, outcome_hash: Hash32) -> bool {
+        *self.outcome_hash.get_or_insert(outcome_hash) == outcome_hash
+    }
+
+    /// Sets the agreed outcome to the given value, for merging pool updates. Use [`Self::record_outcome_hash`] for
+    /// the outcome a shard group reached.
+    pub fn set_outcome_hash(&mut self, outcome_hash: Option<Hash32>) -> &mut Self {
+        self.outcome_hash = outcome_hash;
         self
     }
 
@@ -1013,6 +1042,9 @@ impl TransactionPoolRecord {
 
         self.set_transaction_fee(execution.transaction_fee());
         self.set_exhaust_burn(execution.exhaust_burn());
+        if let Some(outcome_hash) = execution.outcome_hash() {
+            self.record_outcome_hash(*outcome_hash);
+        }
         self
     }
 
@@ -1343,6 +1375,7 @@ mod tests {
                 transaction_weight: weight,
                 exhaust_burn: 0,
                 fee_intent_only: false,
+                outcome_hash: None,
             }
         }
 
@@ -1688,6 +1721,7 @@ mod tests {
                 transaction_weight: 0,
                 exhaust_burn: 0,
                 fee_intent_only: false,
+                outcome_hash: None,
             }
         }
 
@@ -1766,6 +1800,7 @@ mod tests {
                 transaction_weight: 0,
                 exhaust_burn,
                 fee_intent_only: false,
+                outcome_hash: None,
             }
         }
 

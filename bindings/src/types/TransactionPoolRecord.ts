@@ -3,6 +3,7 @@ import type { BlockId } from "./BlockId";
 import type { Decision } from "./Decision";
 import type { Epoch } from "./Epoch";
 import type { Evidence } from "./Evidence";
+import type { Hash32 } from "./Hash32";
 import type { LeaderFee } from "./LeaderFee";
 import type { LockedEpoch } from "./LockedEpoch";
 import type { TransactionPoolStage } from "./TransactionPoolStage";
@@ -45,4 +46,9 @@ export type TransactionPoolRecord = {
    * Whether the transaction commits only its fee intent. See [`MultiShardAtom::fee_intent_only`].
    */
   fee_intent_only: boolean;
+  /**
+   * The outcome that every shard group known to have executed the transaction, this one included, executed it to.
+   * See [`MultiShardAtom::outcome_hash`].
+   */
+  outcome_hash: Hash32 | null;
 };

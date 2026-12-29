@@ -1010,6 +1010,7 @@ impl<'tx, TAddr: NodeAddressable + 'tx> StateStoreWriteTransaction for RocksDbSt
             transaction_weight,
             0,
             false,
+            None,
         );
 
         self.db()
@@ -1035,6 +1036,7 @@ impl<'tx, TAddr: NodeAddressable + 'tx> StateStoreWriteTransaction for RocksDbSt
             transaction_fee: update.transaction_fee(),
             exhaust_burn: update.exhaust_burn(),
             fee_intent_only: update.is_fee_intent_only(),
+            outcome_hash: update.outcome_hash().copied(),
             leader_fee: update.leader_fee().cloned(),
             stage: update.stage(),
             local_decision: update.decision(),
@@ -1105,6 +1107,7 @@ impl<'tx, TAddr: NodeAddressable + 'tx> StateStoreWriteTransaction for RocksDbSt
             pool.set_transaction_fee(update.transaction_fee);
             pool.set_exhaust_burn(update.exhaust_burn);
             pool.set_fee_intent_only(update.fee_intent_only);
+            pool.set_outcome_hash(update.outcome_hash);
             if let Some(leader_fee) = update.leader_fee {
                 pool.set_leader_fee(leader_fee);
             }

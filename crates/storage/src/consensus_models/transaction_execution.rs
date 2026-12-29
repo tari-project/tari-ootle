@@ -6,9 +6,20 @@ use std::{collections::HashSet, fmt::Display, time::Duration};
 use minicbor::{CborLen, Decode, Encode};
 use serde::{Deserialize, Serialize};
 use tari_consensus_types::{BlockId, Decision, LeafBlock};
-use tari_engine_types::commit_result::{ExecuteResult, FeeIntentFallback, RejectReason};
-use tari_ootle_common_types::{Epoch, LockIntent, NodeHeight, NumPreshards, VersionedSubstateId};
-use tari_ootle_transaction::TransactionId;
+use tari_engine_types::{
+    commit_result::{ExecuteResult, FeeIntentFallback, RejectReason},
+    substate::SubstateDiff,
+};
+use tari_ootle_common_types::{
+    Epoch,
+    LockIntent,
+    NodeHeight,
+    NumPreshards,
+    VersionedSubstateId,
+    hashing::hash_execution_outcome,
+};
+use tari_ootle_transaction::{Network, TransactionId};
+use tari_template_lib_types::Hash32;
 use time::PrimitiveDateTime;
 
 use crate::{
@@ -47,6 +58,14 @@ pub struct TransactionExecution {
     #[serde(skip)]
     #[cfg_attr(feature = "ts", ts(skip))]
     pub rejected_outputs: Vec<VersionedSubstateIdLockIntent>,
+    /// Commits to the outcome of the full execution and of its fee-intent fallback (see
+    /// [`MultiShardAtom::outcome_hash`](super::MultiShardAtom::outcome_hash)). A fee-intent commit keeps the hash of
+    /// the execution it was taken from. `None` for an abort, which commits nothing. Set by
+    /// [`Self::settle_outcome_hash`] and node-internal.
+    #[n(6)]
+    #[serde(skip)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    pub outcome_hash: Option<Hash32>,
 }
 
 impl TransactionExecution {
@@ -62,12 +81,40 @@ impl TransactionExecution {
             fee_intent_fallback: None,
             is_fee_intent_commit: false,
             rejected_outputs: Vec::new(),
+            outcome_hash: None,
         }
     }
 
     pub fn with_fee_intent_fallback(mut self, fallback: Option<FeeIntentFallback>) -> Self {
         self.fee_intent_fallback = fallback.map(Box::new);
         self
+    }
+
+    /// Records the hash of what this execution, made under `epoch`, may commit. A receipt covers the whole diff it is
+    /// part of, along with the events and the fees, so the hashes of the receipts are all it needs to cover.
+    pub fn settle_outcome_hash(&mut self, network: Network, epoch: Epoch) -> Result<(), MissingReceiptError> {
+        let hash_receipt = |diff: &SubstateDiff| {
+            diff.up_iter()
+                .find(|(id, _)| id.is_transaction_receipt())
+                .map(|(_, receipt)| receipt.to_value_hash(network, epoch))
+                .ok_or(MissingReceiptError {
+                    transaction_hash: self.result.finalize.transaction_hash,
+                })
+        };
+        let outcome_hash = match self.result.finalize.any_accept() {
+            Some(diff) => {
+                let receipt_hash = hash_receipt(diff)?;
+                let fee_intent_receipt_hash = self
+                    .fee_intent_fallback
+                    .as_ref()
+                    .map(|fallback| hash_receipt(&fallback.diff))
+                    .transpose()?;
+                Some(hash_execution_outcome(&receipt_hash, fee_intent_receipt_hash.as_ref()))
+            },
+            None => None,
+        };
+        self.outcome_hash = outcome_hash;
+        Ok(())
     }
 
     /// The execution committing only this execution's fee intent, rejecting the rest for `reason`, or `None` if
@@ -105,6 +152,7 @@ impl TransactionExecution {
             fee_intent_fallback: None,
             is_fee_intent_commit: true,
             rejected_outputs,
+            outcome_hash: self.outcome_hash,
         })
     }
 
@@ -116,6 +164,7 @@ impl TransactionExecution {
             fee_intent_fallback: None,
             is_fee_intent_commit: false,
             rejected_outputs: Vec::new(),
+            outcome_hash: None,
         }
     }
 
@@ -129,6 +178,10 @@ impl TransactionExecution {
 
     pub fn decision(&self) -> Decision {
         Decision::from(&self.result.finalize.result)
+    }
+
+    pub fn outcome_hash(&self) -> Option<&Hash32> {
+        self.outcome_hash.as_ref()
     }
 
     pub fn transaction_fee(&self) -> u64 {
@@ -231,6 +284,12 @@ impl Display for TransactionExecution {
             self.execution_time()
         )
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Transaction {transaction_hash} commits without a transaction receipt")]
+pub struct MissingReceiptError {
+    pub transaction_hash: Hash32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode, CborLen)]
@@ -337,5 +396,127 @@ impl Display for BlockTransactionExecution {
             self.decision(),
             self.execution_time()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_engine_types::{
+        commit_result::{FinalizeResult, TransactionResult},
+        fees::FeeReceipt,
+        substate::{Substate, SubstateId},
+        transaction_receipt::{FinalizeOutcome, TransactionReceipt},
+    };
+    use tari_ootle_common_types::SubstateVersion;
+    use tari_template_lib_types::TransactionReceiptAddress;
+
+    use super::*;
+
+    const EPOCH: Epoch = Epoch(3);
+
+    fn receipt_diff(outcome: FinalizeOutcome) -> SubstateDiff {
+        let mut diff = SubstateDiff::new();
+        diff.up(
+            SubstateId::TransactionReceipt(TransactionReceiptAddress::from(Hash32::from_array([1; 32]))),
+            Substate::new(SubstateVersion::ZERO, TransactionReceipt {
+                outcome,
+                diff_summary: Default::default(),
+                fee_withdrawals: Default::default(),
+                events: Default::default(),
+                fee_receipt: FeeReceipt::default(),
+                epoch: EPOCH,
+                intent_commitment: Default::default(),
+            }),
+        );
+        diff
+    }
+
+    fn execution(result: TransactionResult, fallback_diff: Option<SubstateDiff>) -> TransactionExecution {
+        let result = ExecuteResult {
+            finalize: FinalizeResult::new(
+                Hash32::from_array([1; 32]),
+                vec![],
+                vec![],
+                result,
+                FeeReceipt::default(),
+            ),
+            execution_time: Duration::ZERO,
+            execute_epoch: Some(EPOCH),
+            wasm_execution_points: 0,
+            native_execution_points: 0,
+        };
+        let fallback = fallback_diff.map(|diff| FeeIntentFallback {
+            diff,
+            events: vec![],
+            logs: vec![],
+            fee_receipt: FeeReceipt::default(),
+        });
+        TransactionExecution::new(result, vec![], vec![]).with_fee_intent_fallback(fallback)
+    }
+
+    fn settled(mut execution: TransactionExecution) -> TransactionExecution {
+        execution.settle_outcome_hash(Network::LocalNet, EPOCH).unwrap();
+        execution
+    }
+
+    fn reason() -> RejectReason {
+        RejectReason::execution_failure_unclassified("rejected")
+    }
+
+    #[test]
+    fn a_full_commit_and_a_fee_only_commit_have_different_outcomes() {
+        let full = settled(execution(
+            TransactionResult::Accept(receipt_diff(FinalizeOutcome::Commit)),
+            None,
+        ));
+        let fee_only = settled(execution(
+            TransactionResult::AcceptFeeRejectRest(receipt_diff(FinalizeOutcome::FeeIntentCommit), reason()),
+            None,
+        ));
+
+        assert_eq!(full.decision(), fee_only.decision());
+        assert!(full.outcome_hash().is_some());
+        assert!(fee_only.outcome_hash().is_some());
+        assert_ne!(full.outcome_hash(), fee_only.outcome_hash());
+    }
+
+    /// The shard group that cannot create an output commits the fallback before the others know of it, so the outcome
+    /// must be the same before and after the fallback is taken.
+    #[test]
+    fn a_fee_intent_commit_keeps_the_outcome_of_its_execution() {
+        let mut full = settled(execution(
+            TransactionResult::Accept(receipt_diff(FinalizeOutcome::Commit)),
+            Some(receipt_diff(FinalizeOutcome::FeeIntentCommit)),
+        ));
+        let outcome = full.outcome_hash().copied();
+        assert!(outcome.is_some());
+
+        let commit = full.take_fee_intent_commit(reason()).unwrap();
+        assert!(commit.is_fee_intent_commit);
+        assert_eq!(commit.outcome_hash().copied(), outcome);
+    }
+
+    #[test]
+    fn an_outcome_covers_the_fee_intent_fallback() {
+        let accept = || TransactionResult::Accept(receipt_diff(FinalizeOutcome::Commit));
+        let with_fallback = settled(execution(
+            accept(),
+            Some(receipt_diff(FinalizeOutcome::FeeIntentCommit)),
+        ));
+        let without = settled(execution(accept(), None));
+        assert_ne!(with_fallback.outcome_hash(), without.outcome_hash());
+    }
+
+    #[test]
+    fn an_abort_has_no_outcome() {
+        let aborted = settled(execution(TransactionResult::Reject(reason()), None));
+        assert_eq!(aborted.outcome_hash(), None);
+    }
+
+    #[test]
+    fn the_outcome_of_a_commit_without_a_receipt_cannot_be_settled() {
+        let mut commit = execution(TransactionResult::Accept(SubstateDiff::new()), None);
+        commit.settle_outcome_hash(Network::LocalNet, EPOCH).unwrap_err();
+        assert_eq!(commit.outcome_hash(), None);
     }
 }

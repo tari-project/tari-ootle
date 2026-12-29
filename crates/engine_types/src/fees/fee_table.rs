@@ -1,6 +1,8 @@
 //   Copyright 2023 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
+use ootle_network::Network;
+
 use super::{FeeRates, FeeScale, LITERAL_BYTE_DIVISOR};
 
 /// The narrowest `max_fee` a run can meter at is `1`, which a dry run clamps to. `Amount` encodes as
@@ -30,7 +32,7 @@ const MAX_FEE_LITERAL_WEIGHT_DRIFT: u64 = FEE_LITERAL_BYTE_SPAN.div_ceil(LITERAL
 /// the same width. The span is therefore the literal's.
 const MAX_FEE_RESIDUAL_BYTE_DRIFT: u64 = FEE_LITERAL_BYTE_SPAN;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeeTable {
     pub per_transaction_weight_cost: u64,
     pub per_module_call_cost: u64,
@@ -111,6 +113,79 @@ impl FeeTable {
             template_size_premium_unit_bytes: 1,
             per_template_size_premium_unit_cost: 0,
             per_template_publish_cost: 0,
+        }
+    }
+
+    /// Returns the fee table for `network`.
+    ///
+    /// MainNet shares it with the testnets until its economics are modelled; a network that needs
+    /// its own rates gets its own table and arm here. The match stays exhaustive so that adding a
+    /// network forces a decision about its rates.
+    pub const fn for_network(network: Network) -> &'static Self {
+        const FEE_TABLE: FeeTable = FeeTable {
+            per_transaction_weight_cost: 1,
+            per_module_call_cost: 1,
+            per_byte_storage_cost: 1,
+            // Bumped from 1 to better reflect worst-case cold wasmer instantiation: a 2 MiB template (the
+            // current cap) costs ~7000 µT to load vs ~700 µT previously.
+            per_template_load_cost_unit: 10,
+            // Slot premium for a newly-created substate, on top of `per_byte_storage_cost`. A created
+            // substate adds a record shell (id, version, state hash, created and destroyed markers) and a
+            // head-index entry that outlive pruning of its value, plus a state-tree leaf with its share of
+            // internal nodes for as long as the substate is up; every syncing node replicates them. That
+            // is roughly 250 bytes, so the premium charges it at the per-byte rate. An update swaps the
+            // leaf for its new version's, and its own byte charge covers the shell it leaves.
+            per_substate_create_cost: 250,
+            // µT charged per `wasm_points_cost_divisor` Wasmer metering points. Opcode → point mapping
+            // lives in `wasm/metering.rs` (most arithmetic = 1, calls = 4, heavy ops up to 40). Starts at
+            // 1 µT per 1000 points; revisit once we have hardware-benchmarked numbers.
+            per_wasm_point_cost: 1,
+            // Divides the raw `per_byte_storage_cost × bytes` storage charge. `1` charges the full byte
+            // cost — storage is the only indefinite-liability category, so we don't haircut it further
+            // until a proper rent/endowment model lands.
+            storage_cost_divisor: 1,
+            // 3 KB = 1 template-load unit. Lower values increase the load fee.
+            template_load_bytes_cost_divisor: 3000,
+            // 1 µT per 1000 Wasmer points. Lower values make metering more aggressive.
+            wasm_points_cost_divisor: 1000,
+            // A log byte costs a 64th of a persisted byte. A log is retained in each validator's record of
+            // the execution rather than in consensus state, so it is priced well under permanent storage:
+            // a max-size entry (32 KiB) is ~512 µT and a transaction that fills `max_logs` with them is
+            // ~0.13 tTARI, against ~8.4 tTARI for the same bytes in a substate. An ordinary diagnostic line
+            // costs about as much as the host call that emits it.
+            log_bytes_cost_divisor: 64,
+            // A declared input byte costs a 64th of a persisted byte to load: every executing validator reads
+            // and decodes it once, and retains none of it. A 1 MiB input is ~16,000 µT, which the native
+            // execution points price as roughly two milliseconds of CPU. Provisional until loading a large
+            // input is measured.
+            input_load_bytes_cost_divisor: 64,
+            // A declared input byte costs a quarter of a persisted byte for each other shard group it is
+            // pledged to. The pledge is carried rather than stored, but it draws on each block's bounded
+            // pledge budget: a 1 MiB input pledged to one other group is ~262,000 µT. Provisional.
+            input_fanout_bytes_cost_divisor: 4,
+            // First 96 KiB of a template binary are priced at the per-byte storage rate; beyond that the
+            // quadratic publish premium applies. A published template carries ~25 KiB of fixed
+            // `template_lib` machinery before any author code, and a minimal component template optimised
+            // the way the publish path optimises it lands around 76 KiB, so the allowance sits just above
+            // the floor: the premium prices author content, not library overhead.
+            template_size_premium_free_bytes: 96 * 1024,
+            // 1 KiB per premium unit.
+            template_size_premium_unit_bytes: 1024,
+            // 100 µT per unit². e.g. a 256 KiB template (160 units over the free allowance) pays
+            // 160² × 100 ≈ 2.6 tTARI premium; a 512 KiB template pays ≈ 17.3 tTARI.
+            per_template_size_premium_unit_cost: 100,
+            // 250_000 µT flat per publish. The size premium alone cannot price a small template above the
+            // noise floor, since most of a small binary is library overhead rather than author content.
+            per_template_publish_cost: 250_000,
+        };
+
+        match network {
+            Network::LocalNet |
+            Network::Igor |
+            Network::Esmeralda |
+            Network::StageNet |
+            Network::NextNet |
+            Network::MainNet => &FEE_TABLE,
         }
     }
 

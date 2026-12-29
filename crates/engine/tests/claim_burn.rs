@@ -495,12 +495,7 @@ mod fee_estimate {
     fn setup() -> TemplateTest {
         let mut test = TemplateTest::new(CRATE_PATH, &[] as &[&str]);
         test.set_claim_proof_verifier(AcceptingVerifier);
-        // Price a created substate as the shipped tables do, so the slots the claim creates carry the
-        // weight they do on a real network.
-        test.set_fee_table(FeeTable {
-            per_substate_create_cost: 250,
-            ..test.fee_table().clone()
-        });
+        test.use_network_fee_table();
         test.enable_fees();
         test.set_burn_rate_bps(BURN_RATE_BPS);
         test

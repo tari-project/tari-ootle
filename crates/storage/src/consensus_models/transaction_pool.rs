@@ -14,7 +14,7 @@ use log::*;
 use rand::{Rng, RngExt, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
 use tari_consensus_types::{BlockId, Decision, LeafBlock};
-use tari_engine_types::{SubstateVersion, substate::SubstateId};
+use tari_engine_types::{SubstateVersion, commit_result::AbortReason, substate::SubstateId};
 use tari_ootle_common_types::{
     Epoch,
     NumPreshards,
@@ -947,6 +947,7 @@ impl TransactionPoolRecord {
 
     /// Records that a shard group executed the transaction to `outcome_hash`, and returns whether that agrees with
     /// every outcome recorded before it. A disagreeing outcome is not recorded.
+    #[must_use]
     pub fn record_outcome_hash(&mut self, outcome_hash: Hash32) -> bool {
         *self.outcome_hash.get_or_insert(outcome_hash) == outcome_hash
     }
@@ -1020,15 +1021,31 @@ impl TransactionPoolRecord {
         self
     }
 
+    /// Takes the decision, evidence, fees and outcome of `execution`. An execution that reached another outcome than
+    /// the one already recorded aborts the transaction, so the record never commits to an outcome it did not
+    /// execute to.
     pub fn update_from_execution(
         &mut self,
         num_preshards: NumPreshards,
         num_committees: u32,
         execution: &TransactionExecution,
     ) -> &mut Self {
+        let agrees_on_outcome = execution
+            .outcome_hash()
+            .is_none_or(|outcome_hash| self.record_outcome_hash(*outcome_hash));
+        let (decision, transaction_fee, exhaust_burn) = if agrees_on_outcome {
+            (
+                execution.decision(),
+                execution.transaction_fee(),
+                execution.exhaust_burn(),
+            )
+        } else {
+            (Decision::Abort(AbortReason::ExecutionOutcomeMismatch), 0, 0)
+        };
+
         // Only change the local decision if we haven't already decided to ABORT
         if self.local_decision().is_none_or(|d| d.is_commit()) {
-            self.set_local_decision(execution.decision());
+            self.set_local_decision(decision);
         }
 
         if self.current_decision().is_commit() {
@@ -1040,11 +1057,8 @@ impl TransactionPoolRecord {
             self.evidence.abort();
         }
 
-        self.set_transaction_fee(execution.transaction_fee());
-        self.set_exhaust_burn(execution.exhaust_burn());
-        if let Some(outcome_hash) = execution.outcome_hash() {
-            self.record_outcome_hash(*outcome_hash);
-        }
+        self.set_transaction_fee(transaction_fee);
+        self.set_exhaust_burn(exhaust_burn);
         self
     }
 
@@ -1773,6 +1787,70 @@ mod tests {
             rec.set_next_stage_and_readiness(TransactionPoolStage::SomeAccepted, local_group())
                 .unwrap();
             assert_eq!(rec.current_stage(), TransactionPoolStage::SomeAccepted);
+        }
+    }
+
+    mod execution_outcome {
+        use std::time::Duration;
+
+        use tari_engine_types::{
+            commit_result::{ExecuteResult, FinalizeResult, TransactionResult},
+            fees::FeeReceipt,
+            substate::SubstateDiff,
+        };
+
+        use super::{proposal_weight::record_with_weight_and_stage, *};
+
+        /// An execution that commits with `outcome_hash` and pays `fee`.
+        fn commit_to(outcome_hash: Hash32, fee: u64) -> TransactionExecution {
+            let fee_receipt = FeeReceipt::builder()
+                .with_total_fee_payment(fee)
+                .with_total_fees_paid(fee)
+                .build();
+            let result = ExecuteResult {
+                finalize: FinalizeResult::new(
+                    Hash32::default(),
+                    vec![],
+                    vec![],
+                    TransactionResult::Accept(SubstateDiff::new()),
+                    fee_receipt,
+                ),
+                execution_time: Duration::ZERO,
+                execute_epoch: None,
+                wasm_execution_points: 0,
+                native_execution_points: 0,
+            };
+            let mut execution = TransactionExecution::new(result, vec![], vec![]);
+            execution.outcome_hash = Some(outcome_hash);
+            execution
+        }
+
+        #[test]
+        fn an_execution_that_reached_the_recorded_outcome_commits() {
+            let outcome = Hash32::from_array([1; 32]);
+            let mut rec = record_with_weight_and_stage(0, TransactionPoolStage::LocalPrepared);
+            assert!(rec.record_outcome_hash(outcome));
+
+            rec.update_from_execution(NumPreshards::P256, 2, &commit_to(outcome, 100));
+
+            assert_eq!(rec.current_decision(), Decision::Commit);
+            assert_eq!(rec.outcome_hash(), Some(&outcome));
+            assert_eq!(rec.transaction_fee(), 100);
+        }
+
+        #[test]
+        fn an_execution_that_reached_another_outcome_than_the_recorded_one_aborts() {
+            let mut rec = record_with_weight_and_stage(0, TransactionPoolStage::LocalPrepared);
+            assert!(rec.record_outcome_hash(Hash32::from_array([1; 32])));
+
+            rec.update_from_execution(NumPreshards::P256, 2, &commit_to(Hash32::from_array([2; 32]), 100));
+
+            assert_eq!(
+                rec.current_decision(),
+                Decision::Abort(AbortReason::ExecutionOutcomeMismatch)
+            );
+            assert_eq!(rec.outcome_hash(), None);
+            assert_eq!(rec.transaction_fee(), 0);
         }
     }
 

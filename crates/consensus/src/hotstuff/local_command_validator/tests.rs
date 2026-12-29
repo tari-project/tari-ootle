@@ -537,6 +537,20 @@ impl Replica {
     /// Pins a pooled transaction to `locked_epoch` in a pending update at the parent block, as processing a foreign
     /// proposal does.
     fn pin_in_parent(&self, id: &TransactionId, locked_epoch: LockedEpoch) {
+        self.update_in_parent(id, |rec| {
+            rec.update_locked_epoch(locked_epoch);
+        });
+    }
+
+    /// Records in a pending update at the parent block that another shard group accepted a pooled transaction with
+    /// `outcome_hash`, as processing a foreign proposal does.
+    fn record_outcome_in_parent(&self, id: &TransactionId, outcome_hash: Hash32) {
+        self.update_in_parent(id, |rec| {
+            assert!(rec.record_outcome_hash(outcome_hash));
+        });
+    }
+
+    fn update_in_parent(&self, id: &TransactionId, update: impl FnOnce(&mut TransactionPoolRecord)) {
         let parent = self.parent.as_leaf();
         self.store
             .with_write_tx(|tx| {
@@ -545,7 +559,7 @@ impl Replica {
                     .into_iter()
                     .find(|rec| rec.id() == id)
                     .unwrap();
-                rec.update_locked_epoch(locked_epoch);
+                update(&mut rec);
                 tx.transaction_pool_add_pending_update(&parent, &TransactionPoolStatusUpdate::new(rec, false))
             })
             .unwrap();
@@ -1782,6 +1796,27 @@ mod local_accept_from_new {
         assert_voted(&evaluation, TransactionPoolStage::LocalAccepted, true);
     }
 
+    /// An output-only shard group executes after the input shard groups have accepted the transaction. If it reaches
+    /// another outcome than they did, it accepts the transaction as an abort, which aborts it everywhere.
+    #[test]
+    fn an_output_only_execution_that_reaches_another_outcome_than_the_input_group_aborts() {
+        let (replica, id) = output_only();
+        replica.record_outcome_in_parent(&id, Hash32::from_array([9; 32]));
+
+        let command = replica.honest_new_multishard_command(&id);
+        assert!(matches!(command, Command::LocalAccept(_)), "{command}");
+        let atom = multishard_atom(&command);
+        assert_eq!(atom.decision, Decision::Abort(AbortReason::ExecutionOutcomeMismatch));
+        assert_eq!(atom.outcome_hash, None);
+
+        let evaluation = replica.evaluate(&[command]);
+
+        assert_voted(&evaluation, TransactionPoolStage::LocalAccepted, true);
+        assert_eq!(evaluation.reject_reasons, [Some(RejectReason::Abort {
+            reason: AbortReason::ExecutionOutcomeMismatch
+        })]);
+    }
+
     #[test]
     fn an_output_only_commit_pledged_by_every_foreign_group_is_voted_for() {
         let (replica, id) = output_only_with_two_foreign_input_groups(true);
@@ -2559,6 +2594,36 @@ mod local_accept_from_local_prepared {
         });
 
         assert_voted(&evaluation, TransactionPoolStage::LocalAccepted, true);
+    }
+
+    /// A foreign LocalAccept may arrive before this shard group executes the transaction. If the execution then reaches
+    /// another outcome, this shard group accepts the transaction as an abort, which aborts it everywhere.
+    #[test]
+    fn an_execution_that_reaches_another_outcome_than_a_foreign_accept_aborts() {
+        let (_, foreign) = local_and_foreign_halves();
+        let (replica, id) = pledging_cross_shard();
+        let prepare = multishard_atom(&replica.honest_new_multishard_command(&id));
+        replica.prepare_in_parent(&prepare);
+        replica.receive_input_pledges(&id, foreign, &[&component_id_in(foreign)]);
+        let mut rec = replica.pending_record(&id);
+        rec.evidence_mut().add_shard_group(foreign).set_prepare_qc(PcId::zero());
+        rec.set_outcome_hash(Some(Hash32::from_array([9; 32])));
+        rec.set_ready(true);
+
+        let proposed = propose_local_accept(&replica, rec.clone(), usize::MAX);
+        assert!(proposed.new_locks.is_empty(), "{:?}", proposed.new_locks);
+        let command = proposed.command.expect("the abort is proposed");
+        assert!(matches!(command, Command::LocalAccept(_)), "{command}");
+        let atom = multishard_atom(&command);
+        assert_eq!(atom.decision, Decision::Abort(AbortReason::ExecutionOutcomeMismatch));
+        assert_eq!(atom.outcome_hash, None);
+
+        let evaluation = evaluate_accept(&replica, rec, atom);
+
+        assert_voted(&evaluation, TransactionPoolStage::LocalAccepted, true);
+        assert_eq!(evaluation.reject_reasons, [Some(RejectReason::Abort {
+            reason: AbortReason::ExecutionOutcomeMismatch
+        })]);
     }
 
     #[test]

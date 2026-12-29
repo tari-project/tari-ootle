@@ -488,9 +488,10 @@ pub fn process_foreign_block<TTx: StateStoreReadTransaction>(
                     proposed_block_change_set.add_abort_execution(*tx_rec.id(), exec);
                 }
 
-                // Every involved shard group receives every LocalAccept before any of them can finalize a commit, and
-                // all of them compare the same hashes, so if two differ, all of them abort. This precedes adopting a
-                // fee-intent commit, which relies on the shard groups having executed the transaction alike.
+                // Before a shard group can finalize a commit, it receives the LocalAccept of every input shard group
+                // and of every other shard group it waits on, and compares their outcomes with its own.
+                // If two differ, no shard group commits. This precedes adopting a fee-intent commit,
+                // which relies on the shard groups having executed the transaction alike.
                 if let Some(outcome_hash) = foreign_outcome_hash &&
                     tx_rec.current_decision().is_commit() &&
                     !tx_rec.record_outcome_hash(outcome_hash)

@@ -2,7 +2,7 @@
 //   SPDX-License-Identifier: BSD-3-Clause
 
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, hash_map::Entry},
     fmt::Display,
     marker::PhantomData,
 };
@@ -1085,9 +1085,9 @@ fn lock_failure_reject_reason(err: &LockFailedError) -> RejectReason {
     }
 }
 
-/// Locks the inputs and outputs of `execution`, a transaction whose inputs and outputs are all local. A transaction
-/// that cannot create one of its outputs in this or any later block still commits its fee intent, which pays for its
-/// execution, and that is what is locked and returned instead.
+/// Locks the inputs and outputs of `execution`, a transaction whose inputs and involved outputs are all local, so its
+/// fee-intent commit is local-only too. A transaction that cannot create one of its outputs in this or any later block
+/// still commits its fee intent, which pays for its execution, and that is what is locked and returned instead.
 fn lock_local_only_execution<TTx: StateStoreReadTransaction>(
     store: &mut PendingSubstateStore<TTx>,
     transaction_id: TransactionId,
@@ -1203,7 +1203,9 @@ fn is_output_never_creatable<TTx: StateStoreReadTransaction>(
     }
 }
 
-/// The locks a shard group takes for a multishard execution.
+/// The locks a shard group takes for a multishard execution. The local outputs include those only its fee-intent commit
+/// creates: another shard group may find that the transaction commits only its fee intent after this one has accepted
+/// the full execution, so a shard group holds the outputs of both outcomes before it accepts either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MultishardLockScope {
     /// The local inputs, the local outputs and the receipt, taken by a shard group that executes at the New stage.
@@ -1213,24 +1215,28 @@ pub enum MultishardLockScope {
 }
 
 impl MultishardLockScope {
-    fn locks<'a>(
+    fn locks(
         self,
-        execution: &'a TransactionExecution,
+        execution: &TransactionExecution,
         local_committee_info: &CommitteeInfo,
-    ) -> Vec<&'a VersionedSubstateIdLockIntent> {
+    ) -> Vec<VersionedSubstateIdLockIntent> {
+        let outputs = execution
+            .resulting_outputs()
+            .iter()
+            .cloned()
+            .chain(execution.fee_intent_only_outputs());
         match self {
             Self::Execution => execution
                 .resolved_inputs()
                 .iter()
-                .chain(execution.resulting_outputs())
+                .cloned()
+                .chain(outputs)
                 .filter(|lock| {
                     lock.substate_id().is_transaction_receipt() ||
                         local_committee_info.includes_substate_id(lock.substate_id())
                 })
                 .collect(),
-            Self::LocalOutputs => execution
-                .resulting_outputs()
-                .iter()
+            Self::LocalOutputs => outputs
                 .filter(|lock| local_committee_info.includes_substate_id(lock.substate_id()))
                 .collect(),
         }
@@ -1351,26 +1357,15 @@ pub fn adopt_fee_intent_commit(
     })
 }
 
-/// The fee-intent commit of the multishard `execution`. `None` if there is no fee intent to commit, or if the fee
-/// intent creates a substate that the full execution does not: a shard group that adopts the fee-intent commit after
-/// accepting the full execution holds locks only for the full execution's outputs. Every shard group executes the
-/// transaction alike, so each one reaches the same answer. The reject reason names no substate, because only the
-/// shard group holding the output knows which one it is, and every shard group must report the same result.
+/// The fee-intent commit of the multishard `execution`, or `None` if there is no fee intent to commit. Every shard
+/// group executes the transaction alike, so each one reaches the same answer. The reject reason names no substate,
+/// because only the shard group holding the output knows which one it is, and every shard group must report the same
+/// result.
 fn take_multishard_fee_intent_commit(execution: &mut TransactionExecution) -> Option<TransactionExecution> {
     let reason = RejectReason::FailedToLockOutputs(
         "one of the transaction's outputs exists or is being created by another transaction".to_string(),
     );
-    let fee_intent_commit = execution.take_fee_intent_commit(reason)?;
-    let full_outputs = execution
-        .resulting_outputs()
-        .iter()
-        .map(|output| output.to_versioned_substate_id_ref())
-        .collect::<HashSet<_>>();
-    fee_intent_commit
-        .resulting_outputs()
-        .iter()
-        .all(|output| full_outputs.contains(&output.to_versioned_substate_id_ref()))
-        .then_some(fee_intent_commit)
+    execution.take_fee_intent_commit(reason)
 }
 
 /// Collects the input pledges of a transaction the local shard group has inputs in into the inputs it executes
@@ -2816,21 +2811,165 @@ mod tests {
         assert!(matches!(err, BlockTransactionExecutorError::InvariantError(_)), "{err}");
     }
 
-    /// A shard group that accepted the full execution holds no lock on what only the fee intent writes
-    #[test]
-    fn a_fee_intent_writing_what_the_full_execution_does_not_is_not_committed_alone() {
-        let transaction = multishard_transaction(1);
-        let mut execution = executing_to(&transaction, &component_id(1), &[&component_id(2)], true);
+    /// `execution` with a fee intent that also creates `id`, which the main intent spends.
+    fn spending_fee_intent_output(mut execution: TransactionExecution, id: &SubstateId) -> TransactionExecution {
         execution
             .fee_intent_fallback
             .as_mut()
-            .unwrap()
+            .expect("an execution with a fee-intent fallback")
             .diff
-            .up(component_id(4), substate(0));
+            .up(id.clone(), substate(0));
+        execution
+    }
 
-        let fee_intent_commit = take_multishard_fee_intent_commit(&mut execution);
+    /// Another shard group may still find that the transaction commits only its fee intent, so what that would create
+    /// is locked with the full execution.
+    #[test]
+    fn a_full_execution_locks_what_only_its_fee_intent_creates() {
+        let transaction = multishard_transaction(1);
+        let execution = executing_to(&transaction, &component_id(1), &[&component_id(2)], true);
+        let execution = spending_fee_intent_output(execution, &component_id(4));
 
-        assert!(fee_intent_commit.is_none());
+        let (locked, locked_ids) = lock_local_accept_outputs(&[], &transaction, execution, false);
+
+        assert!(!locked.fee_intent_only);
+        assert!(!locked.lock_status.is_any_failed(), "{:?}", locked.lock_status);
+        assert!(locked.execution.result().finalize.is_full_accept());
+        for id in [component_id(2), component_id(4)] {
+            assert!(locked_ids.contains(&id), "{id} not in {locked_ids:?}");
+        }
+    }
+
+    #[test]
+    fn a_fee_intent_creating_what_the_full_execution_does_not_is_committed_alone() {
+        let transaction = multishard_transaction(1);
+        let execution = executing_to(&transaction, &component_id(1), &[&component_id(2)], true);
+        let execution = spending_fee_intent_output(execution, &component_id(4));
+
+        let (locked, locked_ids) = lock_local_accept_outputs(&[component_id(2)], &transaction, execution, false);
+
+        assert!(locked.fee_intent_only);
+        assert!(!locked.lock_status.is_any_failed(), "{:?}", locked.lock_status);
+        assert!(locked.execution.result().finalize.is_fee_only());
+        assert!(locked_ids.contains(&component_id(4)), "{locked_ids:?}");
+        assert!(!locked_ids.contains(&component_id(2)), "{locked_ids:?}");
+    }
+
+    /// The shard groups agree on the evidence whichever of the two outcomes each of them has settled on.
+    #[test]
+    fn a_full_execution_and_its_fee_intent_commit_involve_the_same_outputs() {
+        let transaction = multishard_transaction(1);
+        let execution = executing_to(&transaction, &component_id(1), &[&component_id(2)], true);
+        let mut execution = spending_fee_intent_output(execution, &component_id(4));
+        let evidence = |execution: &TransactionExecution| {
+            Evidence::from_lock_intents(NumPreshards::P256, 2, execution.involved_locks())
+        };
+
+        let full = evidence(&execution);
+        let fee_intent_commit = execution
+            .take_fee_intent_commit(RejectReason::FailedToLockOutputs("exists".to_string()))
+            .unwrap();
+
+        assert!(full.all_outputs_iter().any(|(_, id, _)| *id == component_id(4)));
+        assert!(full.eq_pledges(&evidence(&fee_intent_commit)));
+    }
+
+    /// Every input and every output of the full execution is local, but the fee intent creates a foreign output. The
+    /// transaction then prepares as multishard whichever of the two it commits.
+    #[test]
+    fn a_fee_intent_creating_a_foreign_output_prepares_as_multishard() {
+        let committee = CommitteeInfo::new(
+            NumPreshards::P256,
+            1,
+            2,
+            ShardGroup::new(1u32, 128u32),
+            Epoch(1),
+            VotePower::of(1),
+        );
+        let (local, foreign): (Vec<_>, Vec<_>) = (1..=u8::MAX)
+            .map(component_id)
+            .partition(|id| committee.includes_substate_id(id));
+        let [vault, output] = [0, 1].map(|i| local[i].clone());
+        let foreign_output = foreign[0].clone();
+        // The receipt is an output of the full execution, so it has to be local as well
+        let transaction = (1..=u64::from(u8::MAX))
+            .map(|signer| {
+                TransactionRecord::new(
+                    Transaction::builder_localnet(Epoch(100))
+                        .add_input(SubstateRequirement::unversioned(vault.clone()))
+                        .build_and_seal(&PrivateKey::from(signer)),
+                )
+            })
+            .find(|transaction| {
+                committee.includes_substate_id(&SubstateId::TransactionReceipt(transaction.id().as_hash().into()))
+            })
+            .unwrap();
+
+        for output_exists in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = RocksDbStateStore::<String>::open(dir.path().join("db"), Default::default()).unwrap();
+            let zero = Block::zero_block(Network::LocalNet, NumPreshards::P256);
+            db.with_write_tx(|tx| zero.insert(tx)).unwrap();
+            let block = zero.as_leaf();
+            db.with_read_tx(|tx| {
+                let mut store = PendingSubstateStore::init(tx, block, NumPreshards::P256)?;
+                // The builder also declares the fee resource, which may share the local shard group
+                let ups = transaction
+                    .transaction()
+                    .all_inputs_iter()
+                    .map(|input| input.substate_id().clone())
+                    .filter(|id| committee.includes_substate_id(id))
+                    .chain(output_exists.then(|| output.clone()));
+                for id in ups {
+                    store.put(SubstateChange::Up {
+                        shard: shard_of(&id),
+                        id,
+                        substate: Box::new(substate(0)),
+                    })?;
+                }
+                let execution = executing_to(&transaction, &vault, &[&output], true);
+                let manager = ConsensusTransactionManager::<_, RocksDbStateStore<String>>::new(
+                    FixedExecutor(spending_fee_intent_output(execution, &foreign_output)),
+                    Network::LocalNet,
+                    2160,
+                    usize::MAX,
+                    usize::MAX,
+                );
+                let ResolvedTransactionInputs::OnlyLocalInputs { local_versions } =
+                    manager.resolve_inputs(&mut store, &transaction, &committee)?
+                else {
+                    panic!("expected only local inputs");
+                };
+
+                let prepared = manager.prepare_local_input_transaction(
+                    &mut store,
+                    &committee,
+                    &transaction,
+                    local_versions,
+                    block,
+                    pinned_to(1),
+                    false,
+                )?;
+
+                let PreparedTransaction::MultiShard(multishard) = prepared else {
+                    panic!("expected a multishard preparation, got {prepared:?}");
+                };
+                let EvidenceOrExecution::Execution {
+                    execution,
+                    fee_intent_only,
+                } = multishard.into_evidence_or_execution()
+                else {
+                    panic!("expected an execution");
+                };
+                assert!(execution.decision().is_commit());
+                assert_eq!(fee_intent_only, output_exists);
+                assert!(!store.new_locks().contains_key(&foreign_output));
+                let evidence = Evidence::from_lock_intents(NumPreshards::P256, 2, execution.involved_locks());
+                assert_eq!(evidence.num_shard_groups(), 2, "{evidence}");
+                Ok::<_, BlockTransactionExecutorError>(())
+            })
+            .unwrap();
+        }
     }
 
     /// Substates of a shard group of one shard in a network of two shard groups: `free` and `held` are local,

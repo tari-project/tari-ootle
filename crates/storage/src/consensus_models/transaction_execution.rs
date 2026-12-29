@@ -122,23 +122,8 @@ impl TransactionExecution {
     /// fee intent touches. The outputs only this execution creates become the commit's rejected outputs.
     pub fn take_fee_intent_commit(&mut self, reason: RejectReason) -> Option<Self> {
         let fallback = self.fee_intent_fallback.take()?;
-        let resulting_outputs = fallback
-            .diff
-            .up_iter()
-            .map(|(id, substate)| {
-                VersionedSubstateIdLockIntent::output(VersionedSubstateId::new(id.clone(), substate.version()))
-            })
-            .collect::<Vec<_>>();
-        let fee_intent_outputs = resulting_outputs
-            .iter()
-            .map(|output| output.to_versioned_substate_id_ref())
-            .collect::<HashSet<_>>();
-        let rejected_outputs = self
-            .resulting_outputs
-            .iter()
-            .filter(|output| !fee_intent_outputs.contains(&output.to_versioned_substate_id_ref()))
-            .cloned()
-            .collect();
+        let resulting_outputs = output_locks(&fallback.diff);
+        let rejected_outputs = outputs_not_in(&self.resulting_outputs, &resulting_outputs);
         Some(Self {
             result: ExecuteResult {
                 finalize: fallback.into_finalize_result(&self.result.finalize, reason),
@@ -216,15 +201,29 @@ impl TransactionExecution {
         &self.rejected_outputs
     }
 
-    /// The outputs whose shard groups the transaction involves: those it creates, and those a fee-intent commit
-    /// rejects.
-    pub fn involved_outputs(&self) -> impl Iterator<Item = &VersionedSubstateIdLockIntent> {
-        self.resulting_outputs.iter().chain(&self.rejected_outputs)
+    /// The outputs that this execution does not create but its fee-intent commit would: the substates that the fee
+    /// intent creates or writes and the main intent then spends. Empty if there is no fee intent to fall back to.
+    pub fn fee_intent_only_outputs(&self) -> Vec<VersionedSubstateIdLockIntent> {
+        self.fee_intent_fallback
+            .as_ref()
+            .map(|fallback| outputs_not_in(&output_locks(&fallback.diff), &self.resulting_outputs))
+            .unwrap_or_default()
+    }
+
+    /// The outputs whose shard groups the transaction involves: those of the full execution and those of its
+    /// fee-intent commit. Any involved shard group may find that only the fee intent can commit, so both outcomes
+    /// involve the same shard groups, and an execution and the fee-intent commit taken from it return the same outputs.
+    pub fn involved_outputs(&self) -> impl Iterator<Item = VersionedSubstateIdLockIntent> {
+        self.resulting_outputs
+            .iter()
+            .chain(&self.rejected_outputs)
+            .cloned()
+            .chain(self.fee_intent_only_outputs())
     }
 
     /// The inputs and outputs whose shard groups the transaction involves.
-    pub fn involved_locks(&self) -> impl Iterator<Item = &VersionedSubstateIdLockIntent> {
-        self.resolved_inputs.iter().chain(self.involved_outputs())
+    pub fn involved_locks(&self) -> impl Iterator<Item = VersionedSubstateIdLockIntent> {
+        self.resolved_inputs.iter().cloned().chain(self.involved_outputs())
     }
 
     pub fn abort_reason(&self) -> Option<&RejectReason> {
@@ -235,8 +234,8 @@ impl TransactionExecution {
         self.result.execution_time
     }
 
-    /// The evidence of a local-only execution, listing the outputs it creates. A local-only execution's rejected
-    /// outputs are local, so they involve no shard group beyond those listed.
+    /// The evidence of a local-only execution, listing the outputs it creates. Every output a local-only execution
+    /// involves is local, so those it does not create involve no shard group beyond those listed.
     pub fn to_evidence(&self, num_preshards: NumPreshards, num_committees: u32) -> Evidence {
         let mut evidence = Evidence::from_lock_intents(
             num_preshards,
@@ -256,6 +255,31 @@ impl TransactionExecution {
             execution: self,
         }
     }
+}
+
+/// The OUTPUT locks on every substate `diff` puts up.
+fn output_locks(diff: &SubstateDiff) -> Vec<VersionedSubstateIdLockIntent> {
+    diff.up_iter()
+        .map(|(id, substate)| {
+            VersionedSubstateIdLockIntent::output(VersionedSubstateId::new(id.clone(), substate.version()))
+        })
+        .collect()
+}
+
+/// The locks in `outputs` on substate versions that no lock in `excluded` names.
+fn outputs_not_in(
+    outputs: &[VersionedSubstateIdLockIntent],
+    excluded: &[VersionedSubstateIdLockIntent],
+) -> Vec<VersionedSubstateIdLockIntent> {
+    let excluded = excluded
+        .iter()
+        .map(|output| output.to_versioned_substate_id_ref())
+        .collect::<HashSet<_>>();
+    outputs
+        .iter()
+        .filter(|output| !excluded.contains(&output.to_versioned_substate_id_ref()))
+        .cloned()
+        .collect()
 }
 
 impl TransactionExecution {

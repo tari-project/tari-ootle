@@ -49,7 +49,15 @@ pub struct ExecuteSpec {
     /// A template the main intent calls. Execution commits only the fee intent unless the template resolves, from the
     /// uncommitted ancestors of the block it executes in or from durably committed state.
     pub calls_template: Option<PublishedTemplateAddress>,
-    /// When set, a commit also settles a fee-intent fallback charging this fee, which writes the transaction's
-    /// write-locked inputs and its receipt but none of `new_outputs`.
-    pub fee_intent_fallback_fee: Option<u64>,
+    /// When set, a commit also settles this fee-intent fallback.
+    pub fee_intent_fallback: Option<FeeIntentFallbackSpec>,
+}
+
+/// A fee-intent fallback that writes the transaction's write-locked inputs and its receipt but none of its
+/// `new_outputs`.
+#[derive(Debug, Clone)]
+pub struct FeeIntentFallbackSpec {
+    pub fee: u64,
+    /// Substates the fee intent creates and the main intent spends, so the full execution creates none of them.
+    pub spent_outputs: Vec<SubstateId>,
 }

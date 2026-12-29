@@ -30,6 +30,7 @@ use tari_ootle_transaction::{Transaction, TransactionId};
 
 use crate::support::{
     ExecuteSpec,
+    FeeIntentFallbackSpec,
     TEST_NUM_PRESHARDS,
     Test,
     TestAddress,
@@ -55,17 +56,20 @@ fn creating_with_fee_intent(
     outputs: &[SubstateId],
     fee_intent_fee: Option<u64>,
 ) -> TransactionRecord {
-    creating_from(test, signer, std::slice::from_ref(vault), outputs, fee_intent_fee)
+    let fallback = fee_intent_fee.map(|fee| FeeIntentFallbackSpec {
+        fee,
+        spent_outputs: vec![],
+    });
+    creating_from(test, signer, std::slice::from_ref(vault), outputs, fallback)
 }
 
-/// A transaction that writes every one of `vaults` and creates `outputs`, settling a fee-intent fallback of
-/// `fee_intent_fee`.
+/// A transaction that writes every one of `vaults` and creates `outputs`, settling `fee_intent_fallback`.
 fn creating_from(
     test: &Test,
     signer: u8,
     vaults: &[VersionedSubstateId],
     outputs: &[SubstateId],
-    fee_intent_fee: Option<u64>,
+    fee_intent_fallback: Option<FeeIntentFallbackSpec>,
 ) -> TransactionRecord {
     let transaction = vaults
         .iter()
@@ -87,7 +91,7 @@ fn creating_from(
         new_outputs: outputs.to_vec(),
         validator_fee_withdrawals: vec![],
         calls_template: None,
-        fee_intent_fallback_fee: fee_intent_fee,
+        fee_intent_fallback,
     });
     TransactionRecord::new(transaction)
 }
@@ -470,7 +474,11 @@ async fn assert_colliding_outputs_involve_every_shard_group(
                 .remove(0)
         })
         .collect::<Vec<_>>();
-    let duplicate = creating_from(&test, 1, &vaults, &outputs, Some(FEE_INTENT_FEE));
+    let fallback = FeeIntentFallbackSpec {
+        fee: FEE_INTENT_FEE,
+        spent_outputs: vec![],
+    };
+    let duplicate = creating_from(&test, 1, &vaults, &outputs, Some(fallback));
 
     for (_, creator) in &creators {
         test.send_transaction_to_destination(TestVnDestination::All, creator.clone())
@@ -519,4 +527,204 @@ async fn output_only_shard_groups_that_all_collide_share_one_fee() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_colliding_input_shard_group_involves_the_output_only_shard_group() {
     assert_colliding_outputs_involve_every_shard_group(3, &[0, 1], &[1]).await;
+}
+
+/// The signer of a transaction that creates an output alongside a [`SpentFeeIntentOutput`] transaction, which has a
+/// lower one.
+const CREATOR_SIGNER: u8 = 200;
+
+/// A finalized transaction whose fee intent creates `spent_output`, in committee 1, and whose main intent spends it.
+struct SpentFeeIntentOutput {
+    test: Test,
+    transaction: TransactionRecord,
+    spent_output: SubstateId,
+    /// A substate in committee 1 that no transaction has used.
+    unused_vault: VersionedSubstateId,
+}
+
+impl SpentFeeIntentOutput {
+    /// Runs the transaction to finality in a network of `num_committees` committees of one validator. It has inputs in
+    /// `input_committees` and creates an output in `output_committee`, which exists before the transaction is sent if
+    /// `output_exists`.
+    async fn finalize(
+        num_committees: u32,
+        input_committees: &[u32],
+        output_committee: u32,
+        output_exists: bool,
+    ) -> Self {
+        const ADDRESSES: [&str; 3] = ["1", "2", "3"];
+        setup_logger();
+        let mut builder = Test::builder();
+        for (committee, address) in (0..num_committees).zip(ADDRESSES) {
+            builder = builder.add_committee(committee, vec![address]);
+        }
+        let mut test = builder.start().await;
+
+        let output = test.build_outputs_for_committee(output_committee, 1).remove(0);
+        let spent_output = test.build_outputs_for_committee(1, 1).remove(0);
+        let vaults = input_committees
+            .iter()
+            .map(|committee| {
+                test.create_substates_on_vns(TestVnDestination::Committee(*committee), 1)
+                    .remove(0)
+            })
+            .collect::<Vec<_>>();
+        let fallback = FeeIntentFallbackSpec {
+            fee: FEE_INTENT_FEE,
+            spent_outputs: vec![spent_output.clone()],
+        };
+        // The receipt is an output too, so it has to be in an input committee for committee 1 to be involved through
+        // the spent output alone. Where it lands depends on the transaction ID.
+        let input_shard_group = test.get_validator(&TestAddress::new("1")).shard_group;
+        let transaction = (1..CREATOR_SIGNER)
+            .map(|signer| {
+                creating_from(
+                    &test,
+                    signer,
+                    &vaults,
+                    std::slice::from_ref(&output),
+                    Some(fallback.clone()),
+                )
+            })
+            .find(|transaction| {
+                let receipt = SubstateId::TransactionReceipt((*transaction.id()).into());
+                let shard = VersionedSubstateIdRef::new(&receipt, SubstateVersion::ZERO).to_shard(TEST_NUM_PRESHARDS);
+                input_shard_group.contains(&shard)
+            })
+            .expect("a signer whose transaction has its receipt in committee 0");
+
+        let destination = TestVnDestination::Committee(output_committee);
+        let creator_vault = test.create_substates_on_vns(destination.clone(), 1).remove(0);
+        let unused_vault = test
+            .create_substates_on_vns(TestVnDestination::Committee(1), 1)
+            .remove(0);
+
+        test.start_epoch(Epoch(1)).await;
+        if output_exists {
+            let creator = creating(&test, CREATOR_SIGNER, &creator_vault, std::slice::from_ref(&output));
+            test.send_transaction_to_destination(destination.clone(), creator.clone())
+                .await;
+            wait_for_finalized_at(&mut test, destination, &[&creator]).await;
+        }
+        test.send_transaction_to_destination(TestVnDestination::All, transaction.clone())
+            .await;
+        wait_for_finalized(&mut test, &[&transaction]).await;
+
+        Self {
+            test,
+            transaction,
+            spent_output,
+            unused_vault,
+        }
+    }
+
+    /// Whether committee 1, which holds the shard of the spent output, has created it.
+    fn is_spent_output_created(&self) -> bool {
+        self.test
+            .get_validator(&TestAddress::new("2"))
+            .state_store
+            .with_read_tx(|tx| tx.substates_exists_any_version(&self.spent_output))
+            .unwrap()
+    }
+
+    /// Asserts that every shard group committed the fee intent alone and counts every committee as involved, so the
+    /// leaders together take no more than the fee intent pays.
+    async fn assert_commits_the_fee_intent_everywhere(mut self) {
+        self.test.stop();
+        self.test
+            .assert_all_validators_have_decision(self.transaction.id(), Decision::Commit)
+            .await;
+        assert!(is_fee_intent_commit_everywhere(&self.test, &self.transaction));
+        assert!(self.is_spent_output_created());
+
+        let num_committees = self.test.num_committees() as usize;
+        let mut total_leader_fee = 0;
+        for address in ["1", "2", "3"].into_iter().take(num_committees) {
+            let (num_shard_groups, leader_fee) = committed_involvement(&self.test, address, self.transaction.id());
+            assert_eq!(num_shard_groups, num_committees, "{address}");
+            total_leader_fee += leader_fee;
+        }
+        assert!(
+            total_leader_fee > 0 && total_leader_fee <= FEE_INTENT_FEE,
+            "leaders took {total_leader_fee} of a fee of {FEE_INTENT_FEE}"
+        );
+        self.test.assert_clean_shutdown().await;
+    }
+}
+
+/// The shard group of an output that the fee intent creates and the main intent spends accepts the transaction with
+/// nothing of its own to write, and leaves the output free for another transaction to create.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_main_intent_spending_a_foreign_fee_intent_output_commits_in_full() {
+    let mut finalized = SpentFeeIntentOutput::finalize(2, &[0], 0, false).await;
+
+    for validator in finalized.test.validators_iter() {
+        let execution = validator.get_transaction_execution(finalized.transaction.id());
+        assert!(
+            execution.result().finalize.is_full_accept(),
+            "{}: {}",
+            validator.address,
+            execution.result().finalize.result
+        );
+    }
+    for address in ["1", "2"] {
+        let (num_shard_groups, _) = committed_involvement(&finalized.test, address, finalized.transaction.id());
+        assert_eq!(num_shard_groups, 2, "{address}");
+    }
+    assert!(!finalized.is_spent_output_created());
+
+    let destination = TestVnDestination::Committee(1);
+    let creator = creating(
+        &finalized.test,
+        CREATOR_SIGNER,
+        &finalized.unused_vault,
+        std::slice::from_ref(&finalized.spent_output),
+    );
+    finalized
+        .test
+        .send_transaction_to_destination(destination.clone(), creator.clone())
+        .await;
+    wait_for_finalized_at(&mut finalized.test, destination, &[&creator]).await;
+    finalized.test.stop();
+    let execution = finalized
+        .test
+        .get_validator(&TestAddress::new("2"))
+        .get_transaction_execution(creator.id());
+    assert!(
+        execution.result().finalize.is_full_accept(),
+        "{}",
+        execution.result().finalize.result
+    );
+    assert!(finalized.is_spent_output_created());
+
+    finalized.test.assert_clean_shutdown().await;
+}
+
+/// Every input and every output of the full execution is in one shard group, where the output exists. The fee intent
+/// creates an output in another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fee_intent_creating_a_foreign_output_the_main_intent_spends_is_committed_by_both_shard_groups() {
+    SpentFeeIntentOutput::finalize(2, &[0], 0, true)
+        .await
+        .assert_commits_the_fee_intent_everywhere()
+        .await;
+}
+
+/// An output-only shard group finds its output exists, when the shard group of the fee intent's output may already have
+/// accepted the full execution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_output_only_shard_group_colliding_commits_a_fee_intent_output_the_main_intent_spends() {
+    SpentFeeIntentOutput::finalize(3, &[0], 2, true)
+        .await
+        .assert_commits_the_fee_intent_everywhere()
+        .await;
+}
+
+/// One of two input shard groups finds at LocalAccept that its output exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_input_shard_group_colliding_commits_a_fee_intent_output_the_main_intent_spends() {
+    SpentFeeIntentOutput::finalize(3, &[0, 2], 2, true)
+        .await
+        .assert_commits_the_fee_intent_everywhere()
+        .await;
 }

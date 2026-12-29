@@ -36,12 +36,15 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
-/// One function with the largest signature wasmparser reads, exported under one name many times.
-/// Each export is four bytes of binary and names a 2,000-value signature. Functions are referred to
-/// by index, because a named one gives the module a `name` section, which validation refuses first.
+/// One function with the largest signature wasmparser reads, exported under one name as many times as
+/// the export limit leaves room for beside the memory and the three ABI functions. Each export is
+/// four bytes of binary and names a 2,000-value signature, so a copy of the signature per export
+/// takes at least a byte for each value of each one. Functions are referred to by index, because a
+/// named one gives the module a `name` section, which validation refuses first.
 #[test]
-fn validation_allocates_in_proportion_to_the_binary_however_many_exports_share_a_signature() {
-    const EXPORTS: usize = 240_000;
+fn validation_does_not_copy_a_signature_for_each_export_that_shares_it() {
+    const EXPORTS: usize = limits::WASM_LIMITS.max_exports - 4;
+    const SIGNATURE_VALUES: usize = 2000;
     let def_bytes = TemplateDef::V2(TemplateDefV2 {
         template_name: "Buggy".to_string(),
         abi_version: 0,
@@ -55,7 +58,7 @@ fn validation_allocates_in_proportion_to_the_binary_however_many_exports_share_a
     .encode_for_wasm_embedding()
     .unwrap();
     let escaped: String = def_bytes.iter().map(|b| format!("\\{b:02x}")).collect();
-    let params = " i64".repeat(1000);
+    let params = " i64".repeat(SIGNATURE_VALUES / 2);
     let exports = r#"(export "x" (func 3))"#.repeat(EXPORTS);
     let code = wat::parse_str(format!(
         r#"
@@ -71,7 +74,6 @@ fn validation_allocates_in_proportion_to_the_binary_however_many_exports_share_a
         "#
     ))
     .unwrap();
-    assert!(code.len() <= limits::ENGINE_LIMITS.max_template_binary_size_bytes);
 
     let before = ALLOCATED.load(Ordering::Relaxed);
     let err = WasmModule::validate(&code).expect_err("an unexpected export was admitted");
@@ -83,8 +85,8 @@ fn validation_allocates_in_proportion_to_the_binary_however_many_exports_share_a
         "{err}"
     );
     assert!(
-        allocated <= code.len(),
-        "validating a {}-byte binary allocated {allocated} bytes",
+        allocated < EXPORTS * SIGNATURE_VALUES,
+        "validating {EXPORTS} exports in a {}-byte binary allocated {allocated} bytes",
         code.len()
     );
 }

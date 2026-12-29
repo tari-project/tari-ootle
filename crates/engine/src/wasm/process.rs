@@ -20,6 +20,8 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+use std::sync::Arc;
+
 use log::*;
 use tari_bor::{decode_exact, encode_into_writer, encoded_len};
 use tari_engine_types::{indexed_value::IndexedValue, limits};
@@ -75,7 +77,7 @@ const WASM_DEBUG_LOG_TARGET: &str = "tari::ootle::wasm";
 pub struct WasmProcess {
     module: LoadedWasmTemplate,
     fn_env: FunctionEnv<WasmEnv<Runtime>>,
-    instance: Instance,
+    instance: Arc<Instance>,
 }
 
 impl WasmProcess {
@@ -103,7 +105,7 @@ impl WasmProcess {
         Ok(Self {
             module,
             fn_env,
-            instance,
+            instance: Arc::new(instance),
         })
     }
 
@@ -642,7 +644,7 @@ impl WasmProcess {
         // visible to budget/allowance checks made mid-call (native verification pre-charges,
         // nested cross-template call budgets), not only after the call returns.
         self.env_mut(store)
-            .begin_metered_invocation(self.instance.clone(), points_before, binding_allowance);
+            .begin_metered_invocation(Arc::clone(&self.instance), points_before, binding_allowance);
 
         let outcome = self.run_metered(store, &func, &encoded_call_info);
 

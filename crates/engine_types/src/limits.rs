@@ -88,13 +88,15 @@ pub struct WasmLimits {
     /// module set is the same on each. `rustc`'s wasm32 output for the built-in templates lists at
     /// most a few hundred.
     pub max_br_table_targets: usize,
-    /// Maximum number of exports a module may declare, of every kind together. An export costs as
-    /// little as ~5 bytes of binary and any number of them may name the same item. The template ABI
-    /// needs four, the memory and three functions, and the engine drops every other one at compile.
-    /// `rustc`'s wasm32 output can add a few globals such as `__data_end` and `__heap_base`.
+    /// Maximum number of exports a module may declare, of every kind together. The template ABI
+    /// needs four, the memory and three functions, and the engine drops every other one at compile,
+    /// so further exports are dead weight in a binary every validator stores and parses. The limit
+    /// refuses such a binary at publish, with room for the few globals `rustc`'s wasm32 output can
+    /// add, such as `__data_end` and `__heap_base`.
     pub max_exports: usize,
-    /// Maximum length in bytes of an export's name. The longest name the template ABI needs is the
-    /// `<template name>_main` entrypoint.
+    /// Maximum length in bytes of an export's name, which with [`WasmLimits::max_exports`] bounds
+    /// the bytes a published binary spends on exports. The longest name the template ABI needs is
+    /// the `<template name>_main` entrypoint.
     pub max_export_name_length: usize,
 }
 

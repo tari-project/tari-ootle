@@ -214,6 +214,18 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn cbor_and_serde_decoders_refuse_more_than_the_command_limit() {
+        let at_limit = BlockCommands::init((0..MAX_COMMANDS_PER_BLOCK).map(local_only_with_id)).unwrap();
+        let over_limit = BlockCommands::init((0..=MAX_COMMANDS_PER_BLOCK).map(local_only_with_id)).unwrap();
+
+        minicbor::decode::<BlockCommands>(&minicbor::to_vec(&at_limit).unwrap()).unwrap();
+        serde_json::from_str::<BlockCommands>(&serde_json::to_string(&at_limit).unwrap()).unwrap();
+
+        assert!(minicbor::decode::<BlockCommands>(&minicbor::to_vec(&over_limit).unwrap()).is_err());
+        assert!(serde_json::from_str::<BlockCommands>(&serde_json::to_string(&over_limit).unwrap()).is_err());
+    }
+
     fn end_epoch(seed: u8) -> Command {
         Command::EndEpoch(EndEpochAtom::new(FixedHash::from([seed; 32])))
     }

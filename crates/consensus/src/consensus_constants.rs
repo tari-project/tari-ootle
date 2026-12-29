@@ -106,8 +106,8 @@ pub struct ConsensusConstants {
     pub max_block_weight: u64,
     /// A hard upper bound on the number of commands in a block, independent of weight. Bounds the
     /// on-the-wire/`BTreeSet` overhead so a flood of near-zero-weight commands cannot bloat a block.
-    /// Like `max_block_weight`, this is a propose-time heuristic. A receiver refuses only a block over
-    /// `MAX_COMMANDS_PER_BLOCK`, so this must not exceed it.
+    /// Like `max_block_weight`, this is a propose-time heuristic. It must not exceed `MAX_COMMANDS_PER_BLOCK`, the
+    /// most commands a receiver accepts in a block.
     pub max_commands_in_block: usize,
     /// The maximum total transaction execution weight a block may contain to be considered valid. Unlike
     /// `max_block_weight` (a local proposing heuristic) this IS enforced when receiving/voting on a block:

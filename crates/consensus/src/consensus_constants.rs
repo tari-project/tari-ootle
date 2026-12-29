@@ -106,7 +106,8 @@ pub struct ConsensusConstants {
     pub max_block_weight: u64,
     /// A hard upper bound on the number of commands in a block, independent of weight. Bounds the
     /// on-the-wire/`BTreeSet` overhead so a flood of near-zero-weight commands cannot bloat a block.
-    /// Like `max_block_weight`, this is a propose-time heuristic and is not validated on receive.
+    /// Like `max_block_weight`, this is a propose-time heuristic. It must not exceed `MAX_COMMANDS_PER_BLOCK`, the
+    /// most commands a receiver accepts in a block.
     pub max_commands_in_block: usize,
     /// The maximum total transaction execution weight a block may contain to be considered valid. Unlike
     /// `max_block_weight` (a local proposing heuristic) this IS enforced when receiving/voting on a block:
@@ -899,6 +900,23 @@ mod tests {
                 constants.max_commands_in_block as u64 >= commands,
                 "max_commands_in_block ({}) cuts the weight budget short at {commands} transfers",
                 constants.max_commands_in_block,
+            );
+        }
+    }
+
+    #[test]
+    fn a_proposer_never_packs_more_commands_than_a_receiver_accepts() {
+        for constants in [
+            ConsensusConstants::mainnet(),
+            ConsensusConstants::devnet(7),
+            ConsensusConstants::esmeralda(),
+            ConsensusConstants::testnet(),
+        ] {
+            assert!(
+                constants.max_commands_in_block <= tari_ootle_storage::consensus_models::MAX_COMMANDS_PER_BLOCK,
+                "max_commands_in_block ({}) exceeds the {} commands a block may carry",
+                constants.max_commands_in_block,
+                tari_ootle_storage::consensus_models::MAX_COMMANDS_PER_BLOCK,
             );
         }
     }

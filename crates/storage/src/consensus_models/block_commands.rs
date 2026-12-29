@@ -8,6 +8,10 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 
 use super::Command;
 
+/// The most commands a block may carry. A proposer packs at most `max_commands_in_block` (1000 on every network), so
+/// this is the bound on the work a receiver does for a block, whatever a peer sends.
+pub const MAX_COMMANDS_PER_BLOCK: usize = 2048;
+
 /// The commands of a block, in canonical order: sorted by each command's ordering key (see [`Command`]), with no two
 /// commands sharing a key. Replicas process a block's commands in this order, and the command merkle root commits to
 /// it.
@@ -43,6 +47,7 @@ impl BlockCommands {
 
     /// Accepts `commands` only if they are already in canonical order, i.e. their ordering keys strictly increase.
     pub fn try_from_canonical(commands: Vec<Command>) -> Result<Self, BlockCommandsError> {
+        Self::check_len(commands.len())?;
         for pair in commands.windows(2) {
             match pair[0].as_ordering().cmp(&pair[1].as_ordering()) {
                 Ordering::Less => {},
@@ -61,6 +66,18 @@ impl BlockCommands {
             }
         }
         Ok(Self(commands.into_boxed_slice()))
+    }
+
+    /// Fails if a block may not carry `count` commands. A decoder checks the count it is given before it converts
+    /// each command.
+    pub fn check_len(count: usize) -> Result<(), BlockCommandsError> {
+        if count > MAX_COMMANDS_PER_BLOCK {
+            return Err(BlockCommandsError::TooMany {
+                count,
+                max: MAX_COMMANDS_PER_BLOCK,
+            });
+        }
+        Ok(())
     }
 
     pub fn as_slice(&self) -> &[Command] {
@@ -128,6 +145,8 @@ impl<C> CborLen<C> for BlockCommands {
 pub enum BlockCommandsError {
     #[error("Commands {first} and {second} share an ordering key, so a block cannot hold both")]
     DuplicateKey { first: String, second: String },
+    #[error("A block holds at most {max} commands but {count} were given")]
+    TooMany { count: usize, max: usize },
     #[error("Command {command} is listed after {previous}, but canonical order places it first")]
     OutOfOrder { previous: String, command: String },
 }
@@ -170,6 +189,41 @@ mod tests {
             transaction_fee: 0,
             leader_fee: None,
         })
+    }
+
+    fn local_only_with_id(index: usize) -> Command {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&u64::try_from(index).unwrap().to_be_bytes());
+        Command::LocalOnly(LocalOnlyAtom {
+            id: TransactionId::new(id),
+            decision: Decision::Commit,
+            transaction_fee: 0,
+            leader_fee: None,
+        })
+    }
+
+    #[test]
+    fn a_block_holds_at_most_the_command_limit() {
+        let at_limit = (0..MAX_COMMANDS_PER_BLOCK).map(local_only_with_id).collect::<Vec<_>>();
+        BlockCommands::try_from_canonical(at_limit).unwrap();
+
+        let over_limit = (0..=MAX_COMMANDS_PER_BLOCK).map(local_only_with_id).collect::<Vec<_>>();
+        assert!(matches!(
+            BlockCommands::try_from_canonical(over_limit),
+            Err(BlockCommandsError::TooMany { .. })
+        ));
+    }
+
+    #[test]
+    fn cbor_and_serde_decoders_refuse_more_than_the_command_limit() {
+        let at_limit = BlockCommands::init((0..MAX_COMMANDS_PER_BLOCK).map(local_only_with_id)).unwrap();
+        let over_limit = BlockCommands::init((0..=MAX_COMMANDS_PER_BLOCK).map(local_only_with_id)).unwrap();
+
+        minicbor::decode::<BlockCommands>(&minicbor::to_vec(&at_limit).unwrap()).unwrap();
+        serde_json::from_str::<BlockCommands>(&serde_json::to_string(&at_limit).unwrap()).unwrap();
+
+        assert!(minicbor::decode::<BlockCommands>(&minicbor::to_vec(&over_limit).unwrap()).is_err());
+        assert!(serde_json::from_str::<BlockCommands>(&serde_json::to_string(&over_limit).unwrap()).is_err());
     }
 
     fn end_epoch(seed: u8) -> Command {

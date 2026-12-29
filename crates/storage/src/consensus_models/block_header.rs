@@ -37,7 +37,7 @@ use tari_sidechain::{BlockHeaderHashFields, BlockHeaderHashFieldsV1, FixedHash};
 use tari_state_tree::{TreeHash, compute_merkle_root_for_hashes};
 use tari_template_lib_types::crypto::{RistrettoPublicKeyBytes, SchnorrSignatureBytes};
 
-use super::{BlockCommands, BlockError, build_finalized_transaction_tree};
+use super::{BlockCommands, BlockError, compute_finalized_transaction_root};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode, CborLen)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -641,7 +641,7 @@ impl BlockHeader {
     ) -> Result<FixedHash, BlockError> {
         match protocol_version {
             ProtocolVersion::V0 | ProtocolVersion::V1 => {
-                let root = build_finalized_transaction_tree(commands)?.root();
+                let root = compute_finalized_transaction_root(commands)?;
                 Ok(FixedHash::from(root.into_array()))
             },
         }

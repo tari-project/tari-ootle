@@ -652,6 +652,7 @@ impl TryFrom<proto::consensus::Block> for consensus_models::Block {
     type Error = anyhow::Error;
 
     fn try_from(value: proto::consensus::Block) -> Result<Self, Self::Error> {
+        BlockCommands::check_len(value.commands.len())?;
         let commands = value
             .commands
             .into_iter()

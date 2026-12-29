@@ -52,6 +52,7 @@ use tari_template_lib_types::{
     Amount,
     ComponentAddress,
     EncryptedData,
+    Hash32,
     Metadata,
     ResourceAddress,
     ResourceType,
@@ -926,6 +927,60 @@ fn lock_finalize_records_confidential_spend_for_vaultless_account() {
         .unwrap()
     );
     tx.rollback().unwrap();
+}
+
+// An output that commits to a condition root is not balance, so sweeping one to a key-only output is recorded as the
+// account receiving the swept value, and one the account still holds adds nothing.
+#[test]
+fn lock_finalize_counts_a_conditional_output_only_once_it_is_swept() {
+    let (store, _, _, _, _) = setup_store();
+    let stealth_resource = resource_address(3);
+    let account = account_address();
+    let transaction = build_transaction(8);
+    let transaction_id = transaction.calculate_id();
+
+    let mut tx = store.create_write_tx().unwrap();
+    upsert_stealth_resource(&mut tx, &stealth_resource);
+    tx.transactions_insert(&transaction, None, &[account], false).unwrap();
+
+    let mut conditional = stealth_output(account, stealth_resource, 1_000, 7, OutputStatus::Unspent, None);
+    let mut still_held = stealth_output(account, stealth_resource, 2_000, 9, OutputStatus::Unspent, None);
+    for output in [&mut conditional, &mut still_held] {
+        output.auth = SpendAuthorization::KeyAndScript {
+            spend_key: RistrettoPublicKeyBytes::default(),
+            condition_root: Hash32::from_array([7; 32]),
+        };
+        tx.stealth_outputs_insert(output).unwrap();
+    }
+    let lock_id = tx.locks_create(None, LockOwner::Wallet).unwrap();
+    tx.locks_link_transaction(lock_id, transaction_id).unwrap();
+    tx.stealth_outputs_lock_many_for_account(&account, &stealth_resource, &[&conditional.commitment], lock_id)
+        .unwrap();
+    let swept = stealth_output(
+        account,
+        stealth_resource,
+        1_000,
+        8,
+        OutputStatus::LockedUnconfirmed,
+        Some(lock_id),
+    );
+    tx.stealth_outputs_insert(&swept).unwrap();
+
+    let mut diff = SubstateDiff::new();
+    diff.down(SubstateId::Utxo(conditional.to_utxo_address()), SubstateVersion::ZERO);
+    diff.up(SubstateId::Utxo(swept.to_utxo_address()), live_utxo_substate(&swept));
+    tx.locks_unlock_finalized(lock_id, &diff).unwrap();
+
+    let page = tx
+        .balance_changes_get_page_by_account(&account, 0, 10, Some(&stealth_resource), None, None)
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.changes[0].source, BalanceChangeSource::Transaction {
+        transaction_id
+    });
+    assert_eq!(page.changes[0].confidential_before, Amount::zero());
+    assert_eq!(page.changes[0].confidential_after, Amount::from(1_000u64));
+    tx.commit().unwrap();
 }
 
 // A confidential spend from an account whose stealth vault is untouched by the transaction records a

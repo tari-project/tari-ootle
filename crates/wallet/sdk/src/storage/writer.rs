@@ -186,6 +186,8 @@ pub trait WalletStoreWriter: CommittableStore {
     fn confidential_outputs_release_by_lock_id(&mut self, lock_id: WalletLockId) -> Result<(), WalletStorageError>;
 
     // Stealth Outputs
+    /// Locks the smallest output a selection by amount may choose. An output that commits to a condition root is never
+    /// chosen.
     fn stealth_outputs_lock_smallest_amount(
         &mut self,
         account_addr: &ComponentAddress,

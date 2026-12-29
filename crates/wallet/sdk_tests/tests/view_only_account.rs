@@ -254,7 +254,7 @@ fn view_only_account_does_not_accept_condition_tree_output() {
 }
 
 #[test]
-fn view_only_account_does_not_accept_key_and_script_output() {
+fn view_only_account_does_not_count_key_and_script_output_as_balance() {
     let test = setup();
     let (address, mut utxo) = output_to_cold_account(
         &test,
@@ -285,7 +285,7 @@ fn view_only_account_does_not_accept_key_and_script_output() {
         .unwrap();
     assert_eq!(outputs.len(), 1);
     assert!(
-        matches!(outputs[0].status, OutputStatus::Invalid),
+        matches!(outputs[0].status, OutputStatus::Unspent),
         "{:?}",
         outputs[0].status
     );

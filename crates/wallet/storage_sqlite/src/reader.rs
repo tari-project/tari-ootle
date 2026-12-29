@@ -1148,6 +1148,7 @@ impl WalletStoreReader for ReadTransaction<'_> {
             .filter(stealth_outputs::status.eq(OutputStatus::Unspent.as_key_str()))
             // Rows stored before the Burnt status hold a burnt output as Unspent with is_burnt set.
             .filter(stealth_outputs::is_burnt.eq(false))
+            .filter(crate::writer::stealth_output_exclusively_owned_predicate())
             .load::<i64>(self.connection())
             .map_err(|e| WalletStorageError::general(OPERATION, e))?;
 
@@ -1208,6 +1209,7 @@ impl WalletStoreReader for ReadTransaction<'_> {
             .filter(stealth_outputs::status.eq(OutputStatus::Unspent.as_key_str()))
             // Rows stored before the Burnt status hold a burnt output as Unspent with is_burnt set.
             .filter(stealth_outputs::is_burnt.eq(false))
+            .filter(crate::writer::stealth_output_exclusively_owned_predicate())
             .into_boxed();
 
         if let Some(resource_address) = resource_address {
@@ -1249,6 +1251,7 @@ impl WalletStoreReader for ReadTransaction<'_> {
                     .assume_not_null()),
             )
             .filter(crate::writer::stealth_output_spendable_predicate(lock_id))
+            .filter(crate::writer::stealth_output_exclusively_owned_predicate())
             .load_iter::<models::StealthOutput, _>(self.connection())
             .map_err(|e| WalletStorageError::general(OPERATION, e))?;
 

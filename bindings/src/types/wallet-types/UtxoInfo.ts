@@ -17,7 +17,8 @@ export type UtxoInfo = {
    */
   sender_address: OotleAddress | null;
   /**
-   * How this UTXO is authorised at spend time (key path, condition tree, or both).
+   * How this UTXO is authorised at spend time (key path, condition tree, or both). A UTXO with a condition tree is
+   * never part of the account's balance, even when it is `Unspent`, as another party may be able to spend it.
    */
   auth: SpendAuthorization;
   is_burnt: boolean;

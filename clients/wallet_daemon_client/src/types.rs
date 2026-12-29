@@ -2168,7 +2168,8 @@ pub struct UtxoInfo {
     /// The sender's Ootle address, resolved from the memo when it is a `SenderAddress` variant, using the
     /// wallet's configured network. `None` for all other memo types.
     pub sender_address: Option<OotleAddress>,
-    /// How this UTXO is authorised at spend time (key path, condition tree, or both).
+    /// How this UTXO is authorised at spend time (key path, condition tree, or both). A UTXO with a condition tree is
+    /// never part of the account's balance, even when it is `Unspent`, as another party may be able to spend it.
     pub auth: SpendAuthorization,
     pub is_burnt: bool,
     pub is_frozen: bool,

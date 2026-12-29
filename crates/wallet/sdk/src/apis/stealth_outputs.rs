@@ -15,10 +15,7 @@ use tari_crypto::{
 };
 use tari_engine_types::{Utxo, UtxoOutput, component::derive_component_address_from_public_key, limits};
 use tari_ootle_address::RistrettoOotleAddress;
-use tari_ootle_common_types::{
-    displayable::Displayable,
-    optional::{IsNotFoundError, Optional},
-};
+use tari_ootle_common_types::optional::{IsNotFoundError, Optional};
 use tari_ootle_transaction::{MAX_TRANSACTION_INPUTS, TransactionId};
 use tari_ootle_wallet_crypto::{
     DecryptedData,
@@ -255,15 +252,16 @@ impl<'a, TSpec: WalletSdkSpec> StealthOutputsApi<'a, TSpec> {
     ///
     /// Every requested output must use `resource_address`, belong to `account_address`, be wallet-owned (its one-time
     /// spend key is held) and currently eligible for the key-path statement flow — the same eligibility rules as
-    /// [`WalletStoreReader::stealth_outputs_get_unspent_for_spending`] (owner key present, not burnt, not frozen,
+    /// [`WalletStoreWriter::stealth_outputs_lock_many_for_account`] (owner key present, not burnt, not frozen,
     /// condition-spendable / key path), with status and on-chain handled as follows:
     /// - `Unspent` outputs must be confirmed on-chain.
     /// - `LockedUnconfirmed` outputs are accepted only when already associated with `lock_id` (they are off-chain by
     ///   construction, created earlier in this lock's transaction chain).
     /// - Any other status, a `LockedUnconfirmed` under a different lock, or any other off-chain output is rejected.
     ///
-    /// Script-path/condition-tree outputs are rejected — spending those requires the separate generic `SpendWitness`
-    /// follow-up.
+    /// Outputs that only have a script path are rejected — spending those requires the separate generic `SpendWitness`
+    /// follow-up. An output that has both a key path and a condition root is accepted: naming it here is the only way
+    /// to spend it, and lets its receiver sweep it to a key-only output.
     ///
     /// Resolution/validation and locking run inside a single write transaction, so the result is all-or-nothing: if any
     /// requested output is missing or ineligible the transaction rolls back and none are newly locked. The returned
@@ -337,8 +335,9 @@ impl<'a, TSpec: WalletSdkSpec> StealthOutputsApi<'a, TSpec> {
         })
     }
 
-    /// Checks that `account_address` can spend every output `utxo_addresses` names under `lock_id` right now, by the
-    /// same rules as [`Self::lock_specific_outputs`], without locking any of them.
+    /// Checks that a selection by amount under `lock_id` may choose every output `utxo_addresses` names right now (see
+    /// [`Candidates::Only`]), without locking any of them. The rules are those of [`Self::lock_specific_outputs`],
+    /// except that an output with a condition root is rejected.
     pub fn ensure_spendable(
         &self,
         account_address: &ComponentAddress,
@@ -356,6 +355,17 @@ impl<'a, TSpec: WalletSdkSpec> StealthOutputsApi<'a, TSpec> {
                         reason: format!("UTXO {} is not known to this wallet", address),
                     })?;
                 self.validate_output_for_specific_spend(account_address, lock_id, address, &output)?;
+                if output.auth.condition_root().is_some() {
+                    return Err(StealthOutputsApiError::InvalidParameter {
+                        param: "utxo_addresses",
+                        reason: format!(
+                            "UTXO {} commits to conditions under which another party may spend it, so it cannot be an \
+                             input of a transfer that selects by amount. To spend it, create a stealth transfer \
+                             statement that names it in `InputSelection::Specific`",
+                            address
+                        ),
+                    });
+                }
             }
             Ok(())
         })
@@ -363,7 +373,7 @@ impl<'a, TSpec: WalletSdkSpec> StealthOutputsApi<'a, TSpec> {
 
     /// Validates that a resolved stealth output is a wallet-owned, key-path-spendable input for `account_address` that
     /// is currently eligible to be locked under `lock_id`. Mirrors the eligibility predicate of
-    /// [`WalletStoreReader::stealth_outputs_get_unspent_for_spending`], with an explicit account-ownership check so a
+    /// [`WalletStoreWriter::stealth_outputs_lock_many_for_account`], with an explicit account-ownership check so a
     /// caller cannot select another account's output. Status and on-chain are evaluated together: an `Unspent` output
     /// must be on-chain, while a `LockedUnconfirmed` output is accepted only when already bound to `lock_id` (such
     /// outputs are off-chain by construction).
@@ -398,15 +408,12 @@ impl<'a, TSpec: WalletSdkSpec> StealthOutputsApi<'a, TSpec> {
                 reason: format!("UTXO {} is frozen", address),
             });
         }
-        // Key-path eligibility: a script-path/condition-tree output (no owned spend key) cannot be spent through the
+        // Key-path eligibility: an output with only a script path (no owned spend key) cannot be spent through the
         // key-path statement flow. Those require the separate generic SpendWitness follow-up.
         if !output.is_condition_spendable {
             return Err(StealthOutputsApiError::InvalidParameter {
                 param: "utxo_addresses",
-                reason: format!(
-                    "UTXO {} is a condition-tree output and is not key-path spendable",
-                    address
-                ),
+                reason: format!("UTXO {} has only a script path and is not key-path spendable", address),
             });
         }
         // Status and on-chain eligibility, evaluated together:
@@ -719,10 +726,12 @@ impl<'a, TSpec: WalletSdkSpec> StealthOutputsApi<'a, TSpec> {
         })
     }
 
-    /// Whether the wallet can auto-select a UTXO with this authorisation as a spend input. Only key-path UTXOs (whose
-    /// one-time `spend_key` the wallet owns) are auto-spendable. Script-path (condition-tree) UTXOs are opaque from the
-    /// committed root alone — satisfying a hidden leaf requires caller-provided conditions and witnesses — so they are
-    /// not auto-selected and must be spent explicitly by the caller.
+    /// Whether a UTXO with this authorisation has a key path, which the wallet can spend through when it owns the
+    /// one-time `spend_key`. Script-path UTXOs are opaque from the committed root alone: satisfying a hidden leaf
+    /// requires caller-provided conditions and witnesses.
+    ///
+    /// A UTXO that has both a key path and a condition root is spendable here, but only when the caller names it (see
+    /// [`Self::lock_specific_outputs`]). Selection by amount leaves it out, as another party may spend it first.
     pub fn is_spendable_auth(&self, auth: &SpendAuthorization) -> bool {
         auth.spend_key().is_some()
     }
@@ -1186,35 +1195,48 @@ impl<'a, TSpec: WalletSdkSpec> StealthOutputsApi<'a, TSpec> {
                             &output_stealth_public_nonce,
                         )
                         .to_byte_type();
-                    // A key-path output is owned only if its spend_key is our derived stealth address. A
-                    // condition-tree output (no spend_key) is recognised as viewable but not key-spendable here.
-                    if keys.account_key.is_none() && output.auth.condition_root().is_some() {
-                        // A condition tree lets whoever satisfies it spend the output, which a view key cannot rule
-                        // out, so for a view-only account it never counts as balance
-                        warn!(
-                            target: LOG_TARGET,
-                            "⚠️ Output with a condition tree for view-only key {} cannot be confirmed as owned and will be stored as invalid.",
-                            keys.view_only_key.key_id,
-                        );
-                        (decrypted.value(), decrypted.memo, OutputStatus::Invalid)
-                    } else if output.auth.spend_key().is_none_or(|pk| *pk == stealth_address) {
-                        if keys.account_key.is_none() {
-                            info!(
+                    // The account can spend an output only through a spend_key that is our derived stealth address. An
+                    // output that also commits to a condition root is held as unspent, but the store leaves it out of
+                    // the balance and of selection by amount, as the root may let another party spend it.
+                    let status = match output.auth.spend_key() {
+                        Some(spend_key) if *spend_key == stealth_address => {
+                            if keys.account_key.is_none() {
+                                info!(
+                                    target: LOG_TARGET,
+                                    "Output can only be viewed, not spent, as there is no owner key for view key {}",
+                                    keys.view_only_key.key_id,
+                                );
+                            }
+                            if output.auth.condition_root().is_some() {
+                                warn!(
+                                    target: LOG_TARGET,
+                                    "⚠️ Output {} for view key {} commits to conditions under which another party may spend it. It does not count as balance.",
+                                    commitment,
+                                    keys.view_only_key.key_id,
+                                );
+                            }
+                            OutputStatus::Unspent
+                        },
+                        Some(spend_key) => {
+                            warn!(
                                 target: LOG_TARGET,
-                                "Output can only be viewed, not spent, as there is no owner key for view key {}",
+                                "⚠️ Output owner public key does not match the expected stealth address. (expected: {}, actual: {}). Utxo cannot be spent by this account and will be stored as invalid.",
+                                stealth_address,
+                                spend_key
+                            );
+                            OutputStatus::Invalid
+                        },
+                        None => {
+                            warn!(
+                                target: LOG_TARGET,
+                                "⚠️ Output {} for view key {} has no spend key, only conditions the wallet cannot see. Utxo cannot be spent by this account and will be stored as invalid.",
+                                commitment,
                                 keys.view_only_key.key_id,
                             );
-                        }
-                        (decrypted.value(), decrypted.memo, OutputStatus::Unspent)
-                    } else {
-                        warn!(
-                            target: LOG_TARGET,
-                            "⚠️ Output owner public key does not match the expected stealth address. (expected: {}, actual: {}). Utxo cannot be spent by this account and will be stored as invalid.",
-                            stealth_address,
-                            output.auth.spend_key().as_ref().display()
-                        );
-                        (decrypted.value(), decrypted.memo, OutputStatus::Invalid)
-                    }
+                            OutputStatus::Invalid
+                        },
+                    };
+                    (decrypted.value(), decrypted.memo, status)
                 },
                 Err(e) => {
                     debug!(

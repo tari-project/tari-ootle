@@ -180,6 +180,8 @@ pub trait WalletStoreReader {
     ) -> Result<Vec<ConfidentialOutputModel>, WalletStorageError>;
 
     // Stealth outputs
+    /// The total of the wallet's unspent outputs of `resource_address`. An output that commits to a condition root is
+    /// left out, as another party may be able to spend it.
     fn stealth_outputs_get_unspent_balance(
         &mut self,
         resource_address: &ResourceAddress,
@@ -192,6 +194,8 @@ pub trait WalletStoreReader {
         status: OutputStatus,
     ) -> Result<u64, WalletStorageError>;
 
+    /// The unspent outputs that make up the account's balance. An output that commits to a condition root is left out,
+    /// as another party may be able to spend it.
     fn stealth_outputs_get_unspent_by_account(
         &mut self,
         account_addr: &ComponentAddress,
@@ -199,6 +203,9 @@ pub trait WalletStoreReader {
         exclude_locked: bool,
     ) -> Result<Vec<StealthOutputInfo>, WalletStorageError>;
 
+    /// The outputs a selection by amount under `lock_id` may choose from. An output that commits to a condition root is
+    /// left out, and is spent only by naming it to
+    /// [`WalletStoreWriter::stealth_outputs_lock_many_for_account`](super::WalletStoreWriter::stealth_outputs_lock_many_for_account).
     fn stealth_outputs_get_unspent_for_spending(
         &mut self,
         account_addr: &ComponentAddress,

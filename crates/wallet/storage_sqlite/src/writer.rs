@@ -1960,6 +1960,7 @@ impl WalletStoreWriter for WriteTransaction<'_> {
             .filter(stealth_outputs::resource_address.eq(resource_address.to_string()))
             .filter(stealth_outputs::owner_account_id.eq(account_id))
             .filter(stealth_output_spendable_predicate(lock_id))
+            .filter(stealth_output_exclusively_owned_predicate())
             // `value` is u64 stored in a signed BigInt column; values >= 2^63 wrap to negative.
             // Sort non-negatives first (small u64s ascending) then negatives (large u64s ascending) to recover u64 order.
             .order_by(dsl::sql::<diesel::sql_types::Integer>(
@@ -3765,4 +3766,15 @@ pub(crate) fn stealth_output_spendable_predicate(
             .and(stealth_outputs::is_frozen.eq(false))
             .and(stealth_outputs::is_condition_spendable.eq(true)),
     )
+}
+
+/// Matches the outputs no other party can spend. The wallet cannot see which conditions a condition root commits to, so
+/// it cannot rule out that another party satisfies one, even when the account also holds the output's spend key.
+///
+/// Every query that totals outputs as balance, or that picks outputs the caller did not name, must apply this.
+pub(crate) fn stealth_output_exclusively_owned_predicate()
+-> diesel::dsl::IsNull<crate::schema::stealth_outputs::condition_root> {
+    use diesel::ExpressionMethods;
+
+    crate::schema::stealth_outputs::condition_root.is_null()
 }

@@ -1040,6 +1040,14 @@ impl TransactionPoolRecord {
                 execution.exhaust_burn(),
             )
         } else {
+            // Callers replace such an execution with an abort before they get here
+            error!(
+                target: LOG_TARGET,
+                "BUG: Transaction {} executed to outcome {}, but outcome {} is already recorded for it. Aborting.",
+                self.transaction_id,
+                execution.outcome_hash().display(),
+                self.outcome_hash.display(),
+            );
             (Decision::Abort(AbortReason::ExecutionOutcomeMismatch), 0, 0)
         };
 

@@ -2855,6 +2855,73 @@ mod tests {
         assert!(!locked_ids.contains(&component_id(2)), "{locked_ids:?}");
     }
 
+    /// Neither outcome can be accepted if what only the fee intent creates exists, whether or not the outputs of the
+    /// full execution are free.
+    #[test]
+    fn a_fee_intent_output_that_exists_fails_to_lock_either_outcome() {
+        let transaction = multishard_transaction(1);
+        for existing in [vec![component_id(4)], vec![component_id(2), component_id(4)]] {
+            let execution = executing_to(&transaction, &component_id(1), &[&component_id(2)], true);
+            let execution = spending_fee_intent_output(execution, &component_id(4));
+
+            let (locked, locked_ids) = lock_local_accept_outputs(&existing, &transaction, execution, false);
+
+            assert!(locked.fee_intent_only);
+            let err = locked.lock_status.hard_conflict().expect("a hard conflict");
+            assert!(
+                matches!(err, LockFailedError::SubstateExists { id } if *id.substate_id() == component_id(4)),
+                "{err}"
+            );
+            assert!(locked_ids.is_empty(), "{locked_ids:?}");
+        }
+    }
+
+    #[test]
+    fn a_transaction_whose_fee_intent_output_exists_prepares_as_an_abort() {
+        let transaction = multishard_transaction(1);
+        let execution = executing_to(&transaction, &component_id(1), &[&component_id(2)], true);
+        let execution = spending_fee_intent_output(execution, &component_id(4));
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStateStore::<String>::open(dir.path().join("db"), Default::default()).unwrap();
+        let zero = Block::zero_block(Network::LocalNet, NumPreshards::P256);
+        db.with_write_tx(|tx| zero.insert(tx)).unwrap();
+        db.with_read_tx(|tx| {
+            let mut store = PendingSubstateStore::init(tx, zero.as_leaf(), NumPreshards::P256)?;
+            for id in [component_id(1), component_id(4)] {
+                store.put(SubstateChange::Up {
+                    shard: shard_of(&id),
+                    id,
+                    substate: Box::new(substate(0)),
+                })?;
+            }
+
+            let prepared = manager().prepare_multishard_from_execution(
+                &mut store,
+                &single_committee(Epoch(1)),
+                *transaction.id(),
+                execution,
+                false,
+            )?;
+
+            let PreparedTransaction::MultiShard(multishard) = prepared else {
+                panic!("expected a multishard preparation, got {prepared:?}");
+            };
+            let EvidenceOrExecution::Execution {
+                execution,
+                fee_intent_only,
+            } = multishard.into_evidence_or_execution()
+            else {
+                panic!("expected an execution");
+            };
+            assert_eq!(execution.decision(), Decision::Abort(AbortReason::LockOutputsFailed));
+            assert!(!fee_intent_only);
+            assert!(store.new_locks().is_empty(), "{:?}", store.new_locks());
+            Ok::<_, BlockTransactionExecutorError>(())
+        })
+        .unwrap();
+    }
+
     /// The shard groups agree on the evidence whichever of the two outcomes each of them has settled on.
     #[test]
     fn a_full_execution_and_its_fee_intent_commit_involve_the_same_outputs() {

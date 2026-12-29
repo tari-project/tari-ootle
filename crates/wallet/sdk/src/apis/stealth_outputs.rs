@@ -359,8 +359,9 @@ impl<'a, TSpec: WalletSdkSpec> StealthOutputsApi<'a, TSpec> {
                     return Err(StealthOutputsApiError::InvalidParameter {
                         param: "utxo_addresses",
                         reason: format!(
-                            "UTXO {} commits to conditions under which another party may spend it, so it cannot be \
-                             selected by amount. Spend it as a specific input",
+                            "UTXO {} commits to conditions under which another party may spend it, so it cannot be an \
+                             input of a transfer that selects by amount. To spend it, create a stealth transfer \
+                             statement that names it in `InputSelection::Specific`",
                             address
                         ),
                     });

@@ -121,133 +121,50 @@ impl<TEpochManager: EpochManagerReader> ValidatorSetRatifier<TEpochManager> {
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroU32, sync::Arc};
-
-    use diesel::{Connection, SqliteConnection};
     use ootle_byte_type::ToByteType;
     use tari_crypto::{
         keys::PublicKey,
         ristretto::{RistrettoPublicKey, RistrettoSecretKey},
     };
-    use tari_epoch_manager::{
-        epoch_event_oracle::{EpochEvent, EpochEventOracle, ValidatorNodeChange},
-        service::{EpochManagerConfig, EpochManagerHandle, spawn_service},
-        traits::EpochManagerSpec,
-    };
-    use tari_ootle_common_types::{SubstateAddress, VotePower, diagnostics::NoopSink};
-    use tari_ootle_storage::global::GlobalDb;
-    use tari_ootle_storage_sqlite::global::SqliteGlobalDbAdapter;
-    use tari_shutdown::Shutdown;
-    use tari_sidechain::FixedHash;
+    use tari_epoch_manager::service::EpochManagerHandle;
+    use tari_ootle_p2p::PeerAddress;
     use tari_template_lib_types::crypto::RistrettoPublicKeyBytes;
-    use tokio::sync::mpsc;
 
     use super::*;
+    use crate::network_state_sync::scripted_epochs::{ScriptedEpochs, ScriptedValidator};
 
     const NETWORK: Network = Network::LocalNet;
     const NUM_PRESHARDS: NumPreshards = NumPreshards::P256;
 
-    struct ScriptedOracle(mpsc::UnboundedReceiver<EpochEvent>);
-
-    impl EpochEventOracle for ScriptedOracle {
-        async fn next_epoch_event(&mut self) -> Option<EpochEvent> {
-            self.0.recv().await
-        }
-    }
-
-    struct TestSpec;
-
-    impl EpochManagerSpec for TestSpec {
-        type Addr = RistrettoPublicKeyBytes;
-        type EpochEventOracle = ScriptedOracle;
-    }
-
-    /// An epoch manager whose epochs' validator sets the test scripts, two validators to a committee.
+    /// Scripted epochs of two validators to a committee, with a ratifier of their sets.
     struct Epochs {
-        events: mpsc::UnboundedSender<EpochEvent>,
-        epoch_manager: EpochManagerHandle<RistrettoPublicKeyBytes>,
-        ratifier: ValidatorSetRatifier<EpochManagerHandle<RistrettoPublicKeyBytes>>,
-        epoch: Epoch,
-        validators: Vec<u8>,
-        _shutdown: Shutdown,
+        scripted: ScriptedEpochs,
+        ratifier: ValidatorSetRatifier<EpochManagerHandle<PeerAddress>>,
     }
 
     impl Epochs {
         fn new() -> Self {
-            let shutdown = Shutdown::new();
-            let global_db = GlobalDb::new(SqliteGlobalDbAdapter::new(
-                SqliteConnection::establish(":memory:").unwrap(),
-            ));
-            global_db.adapter().migrate().unwrap();
-            let (events, rx) = mpsc::unbounded_channel();
-            let (epoch_manager, _) = spawn_service::<TestSpec>(
-                EpochManagerConfig {
-                    network: NETWORK,
-                    base_layer_confirmations: 0,
-                    committee_size: NonZeroU32::new(2).unwrap(),
-                    validator_node_sidechain_id: None,
-                    num_preshards: NUM_PRESHARDS,
-                    fee_claim_public_key: RistrettoPublicKeyBytes::zero(),
-                },
-                global_db,
-                RistrettoPublicKeyBytes::zero(),
-                ScriptedOracle(rx),
-                Arc::new(NoopSink),
-                shutdown.to_signal(),
-            );
+            let scripted = ScriptedEpochs::new(NETWORK, NUM_PRESHARDS, 2);
             Self {
-                events,
-                ratifier: ValidatorSetRatifier::new(NETWORK, NUM_PRESHARDS, epoch_manager.clone()),
-                epoch_manager,
-                epoch: Epoch(0),
-                validators: vec![],
-                _shutdown: shutdown,
+                ratifier: ValidatorSetRatifier::new(NETWORK, NUM_PRESHARDS, scripted.epoch_manager.clone()),
+                scripted,
             }
         }
 
-        /// Moves to the next epoch with `validators` as its set. Each is named by the first byte of its shard key, so
-        /// those below 128 are in the lower of two shard groups.
+        /// Moves to the next epoch with `validators` as its set, each named by its shard key.
         async fn next(&mut self, validators: &[u8]) -> Epoch {
-            self.epoch += Epoch(1);
-            let epoch = self.epoch;
-            let joins = validators
+            let validators = validators
                 .iter()
-                .filter(|n| !self.validators.contains(n))
-                .map(|&n| ValidatorNodeChange::Add {
-                    claim_public_key: public_key(n),
-                    validator_node_public_key: public_key(n),
-                    activation_epoch: epoch,
-                    minimum_value_promise: 0,
-                    vote_power: VotePower::of(1),
-                    shard_key: SubstateAddress::from_array([n; SubstateAddress::LENGTH]),
-                });
-            let exits =
-                self.validators
-                    .iter()
-                    .filter(|n| !validators.contains(n))
-                    .map(|&n| ValidatorNodeChange::Remove {
-                        public_key: public_key(n),
-                    });
-            let node_changes = joins.chain(exits).collect::<Vec<_>>();
-            self.validators = validators.to_vec();
-            if !node_changes.is_empty() {
-                self.events
-                    .send(EpochEvent::ActiveValidatorNodeSetChanged { epoch, node_changes })
-                    .unwrap();
-            }
-            let epoch_hash = FixedHash::zero();
-            self.events
-                .send(EpochEvent::EpochChanged { epoch, epoch_hash })
-                .unwrap();
-            while self.epoch_manager.get_current_epoch() != epoch {
-                tokio::task::yield_now().await;
-            }
-            epoch
+                .map(|&n| ScriptedValidator {
+                    public_key: public_key(n),
+                    shard_key: n,
+                })
+                .collect::<Vec<_>>();
+            self.scripted.next(&validators).await
         }
 
-        /// The hash the epoch manager committed `epoch`'s set to, which the checkpoint of the epoch before names.
         async fn set_hash(&self, epoch: Epoch) -> ValidatorSetHash {
-            self.epoch_manager.get_validator_set_hash(epoch).await.unwrap()
+            self.scripted.set_hash(epoch).await
         }
 
         /// Applies the checkpoint that ends `epoch`, naming the set this indexer assigned to the next one.
@@ -294,7 +211,7 @@ mod tests {
         for (validators, num_committees) in [(SET, 2), (&[10, 20, 30, 40], 2), (&[10], 1)] {
             let epoch = epochs.next(validators).await;
             assert_eq!(
-                epochs.epoch_manager.get_num_committees(epoch).await.unwrap(),
+                epochs.scripted.epoch_manager.get_num_committees(epoch).await.unwrap(),
                 num_committees
             );
             let hash = epochs.ratifier.hash_committees_as_of(epoch, epoch).await.unwrap();

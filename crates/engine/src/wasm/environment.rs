@@ -20,7 +20,10 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::fmt::{Debug, Formatter};
+use std::{
+    fmt::{Debug, Formatter},
+    sync::Arc,
+};
 
 use tari_template_abi::{EngineOp, WASM_PTR_SIZE};
 use tari_wasmer_middlewares::metering::{MeteringPoints, get_remaining_points, set_remaining_points};
@@ -65,7 +68,8 @@ pub(super) struct TemplatePanic {
 /// running total, so consumption is recorded exactly once across incremental syncs and the final
 /// end-of-invocation accounting.
 pub(super) struct InvocationMeter {
-    instance: Instance,
+    /// Shared with the process, because a clone of an [`Instance`] copies its whole map of exports.
+    instance: Arc<Instance>,
     /// What the meter would read had the invocation consumed nothing, so that `start_points` less
     /// the meter's reading is the invocation's own consumption. Lowering the meter lowers this by
     /// the same amount.
@@ -182,7 +186,7 @@ impl<T> WasmEnv<T> {
     /// own process, with their own meter).
     pub(super) fn begin_metered_invocation(
         &mut self,
-        instance: Instance,
+        instance: Arc<Instance>,
         start_points: u64,
         binding_allowance: Option<ComputeAllowance>,
     ) {

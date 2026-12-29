@@ -349,8 +349,79 @@ fn rejects_more_globals_than_the_limit() {
 /// The exports every template needs: the memory [`template_module`] adds, and [`ABI_EXPORTS`].
 const NUM_ABI_EXPORTS: usize = 4;
 
-/// Every export is an entry in a map wasmer builds for each instantiation, whatever kind of item it
-/// names and however many other exports name the same one.
+/// The names an instance of `code` exports, which wasmer builds a map of at every instantiation.
+fn instance_export_names(code: &[u8]) -> Vec<String> {
+    let tari_engine::template::LoadedTemplate::Wasm(loaded) = WasmModule::load(code).expect("module was rejected");
+    let mut store = loaded.create_store();
+    let instance = wasmer::Instance::new(&mut store, loaded.wasm_module(), &wasmer::imports! {}).unwrap();
+    instance.exports.iter().map(|(name, _)| name.clone()).collect()
+}
+
+/// A stored template loads whatever it exports, so what its instances cost cannot depend on how many
+/// exports it declares.
+#[test]
+fn an_instance_of_a_stored_template_carries_only_the_exports_the_engine_uses() {
+    let exports = ["global", "table", "memory"]
+        .iter()
+        .flat_map(|kind| (0..100).map(move |i| format!("(export \"{kind}{i}\" ({kind} 0))\n")))
+        .collect::<String>();
+    let code = template_module(&format!(
+        r#"
+        (global i32 (i32.const 0))
+        (table 1 funcref)
+        {ABI_EXPORTS}
+        {exports}
+        "#
+    ));
+    WasmModule::validate(&code).expect_err("a module over the export limit was accepted");
+
+    let mut names = instance_export_names(&code);
+    let mut expected = instance_export_names(&template_module(ABI_EXPORTS));
+    names.sort();
+    expected.sort();
+    assert_eq!(names, expected);
+    for name in ["memory", "tari_alloc", "tari_free", "Buggy_main"] {
+        assert!(names.iter().any(|n| n == name), "{name} is not exported");
+    }
+
+    load_and_call(code).expect("call failed");
+}
+
+/// The engine exports every mutable global itself, on top of what the module exports.
+#[test]
+fn the_exports_of_an_instance_are_bounded_for_a_module_at_the_limits() {
+    let max_exports = limits::WASM_LIMITS.max_exports;
+    let max_mutable_globals = limits::WASM_LIMITS.max_mutable_globals;
+    let exports = (NUM_ABI_EXPORTS..max_exports)
+        .map(|i| format!("(export \"e{i}\" (global 0))\n"))
+        .collect::<String>();
+    let module_with_mutable_globals = |count: usize| {
+        let globals = "(global (mut i32) (i32.const 0))\n".repeat(count);
+        template_module(&format!(
+            "(global i32 (i32.const 0))\n{globals}\n{ABI_EXPORTS}\n{exports}"
+        ))
+    };
+
+    let code = module_with_mutable_globals(max_mutable_globals);
+    WasmModule::validate_and_load(&code).expect("a module at the limits was refused");
+    let baseline = instance_export_names(&template_module(ABI_EXPORTS)).len();
+    assert_eq!(instance_export_names(&code).len(), baseline + max_mutable_globals);
+
+    let err = WasmModule::validate(&module_with_mutable_globals(max_mutable_globals + 1))
+        .expect_err("a module over the mutable global limit was accepted");
+    assert!(
+        matches!(
+            err,
+            tari_engine::template::TemplateLoaderError::WasmModuleError(WasmExecutionError::WasmValidationError(
+                WasmValidationError::TooManyMutableGlobals { count, max_mutable_globals: max }
+            )) if count == max_mutable_globals + 1 && max == max_mutable_globals
+        ),
+        "unexpected error: {err}"
+    );
+}
+
+/// The limit counts every export, whatever kind of item it names and however many other exports name
+/// the same one.
 #[test]
 fn rejects_more_exports_than_the_limit() {
     let max = limits::WASM_LIMITS.max_exports;

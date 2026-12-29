@@ -56,6 +56,11 @@ pub struct WasmLimits {
     /// bytes — so the count is bounded rather than left to the binary size. `rustc`'s wasm32 output
     /// declares a handful, its stack pointer among them.
     pub max_globals: usize,
+    /// Maximum number of mutable globals a module may define. The engine exports each one under a
+    /// name of its own so that a reused instance can be restored, which makes it an entry in the
+    /// map of exports wasmer builds at every instantiation, and a lookup and a write at every
+    /// restore. `rustc`'s wasm32 output defines one, its stack pointer.
+    pub max_mutable_globals: usize,
     /// Maximum number of tables a module may declare. Each table's elements are bounded by
     /// [`WasmLimits::max_table_elements`], so together the two bound the host storage a module's
     /// tables can claim at instantiation. `rustc`'s wasm32 output declares one table, its
@@ -83,15 +88,13 @@ pub struct WasmLimits {
     /// module set is the same on each. `rustc`'s wasm32 output for the built-in templates lists at
     /// most a few hundred.
     pub max_br_table_targets: usize,
-    /// Maximum number of exports a module may declare, of every kind together. Wasmer builds a map
-    /// of them by name at every instantiation and copies it for every call, while an export costs
-    /// as little as ~5 bytes of binary and any number of them may name the same item. The template
-    /// ABI needs four, the memory and three functions, and `rustc`'s wasm32 output can add a few
-    /// globals such as `__data_end` and `__heap_base`.
+    /// Maximum number of exports a module may declare, of every kind together. An export costs as
+    /// little as ~5 bytes of binary and any number of them may name the same item. The template ABI
+    /// needs four, the memory and three functions, and the engine drops every other one at compile.
+    /// `rustc`'s wasm32 output can add a few globals such as `__data_end` and `__heap_base`.
     pub max_exports: usize,
-    /// Maximum length in bytes of an export's name. The map of exports owns a copy of each name, so
-    /// this and [`WasmLimits::max_exports`] together bound what building it costs. The longest name
-    /// the template ABI needs is the `<template name>_main` entrypoint.
+    /// Maximum length in bytes of an export's name. The longest name the template ABI needs is the
+    /// `<template name>_main` entrypoint.
     pub max_export_name_length: usize,
 }
 
@@ -109,6 +112,7 @@ pub const WASM_LIMITS: WasmLimits = WasmLimits {
     max_function_nesting_depth: 1024,
     max_memory_pages: 32, // ~2MiB = 32 * 64KiB
     max_globals: 1024,
+    max_mutable_globals: 16,
     max_tables: 4,
     max_table_elements: 16_384,
     max_element_segments: 1,

@@ -193,18 +193,21 @@ fn module_with_empty_data_segments(count: usize) -> Vec<u8> {
     wat::parse_str(&wat).expect("hand-written module is valid wat")
 }
 
-/// A module of `count` exports beyond the ones the template ABI needs, each named with `name_len`
-/// bytes and all naming one global. `Instance::new` builds a map of them keyed by name.
-fn module_with_exports(count: usize, name_len: usize) -> Vec<u8> {
-    let exports = (0..count)
-        .map(|i| format!("(export \"{i:0>name_len$}\" (global 0))"))
+/// A module of `exports` exports beyond the ones the template ABI needs, all naming one immutable
+/// global, and `mutable_globals` globals the engine exports for restoring. `Instance::new` builds a
+/// map of the exports the compile keeps.
+fn module_with_exports(exports: usize, mutable_globals: usize) -> Vec<u8> {
+    let exports = (0..exports)
+        .map(|i| format!("(export \"{i}\" (global 0))"))
         .collect::<Vec<_>>()
         .join("\n");
+    let globals = "(global (mut i32) (i32.const 0))\n".repeat(mutable_globals);
     let wat = format!(
         r#"
         (module
           (memory (export "memory") {pages})
           (global i32 (i32.const 0))
+          {globals}
           (data (i32.const 16) "\05\00\00\00\80")
           {exports}
           (func (export "tari_alloc") (param i32) (result i32) (i32.const 1024))
@@ -247,16 +250,22 @@ fn instantiate_code_ms(code: &[u8]) -> f64 {
     best
 }
 
-/// Prints what the map of exports costs a whole instantiation, with the template ABI's four exports
-/// alone and at the count and name length limits.
+/// Prints what a module's exports and mutable globals cost a whole instantiation: with neither, at
+/// the publish limits, and at counts only the load path admits.
 fn print_export_costs(rate: f64) {
-    const NUM_ABI_EXPORTS: usize = 4;
-    let name_len = limits::WASM_LIMITS.max_export_name_length;
-    for total in [NUM_ABI_EXPORTS, limits::WASM_LIMITS.max_exports] {
-        let code = module_with_exports(total - NUM_ABI_EXPORTS, name_len);
+    let max_mutable_globals = limits::WASM_LIMITS.max_mutable_globals;
+    let max_globals = limits::WASM_LIMITS.max_globals;
+    for (exports, mutable_globals) in [
+        (0, 0),
+        (limits::WASM_LIMITS.max_exports - 4, max_mutable_globals),
+        (100_000, 0),
+        (0, max_globals - 1),
+    ] {
+        let code = module_with_exports(exports, mutable_globals);
         let ms = instantiate_code_ms(&code);
         println!(
-            "{total} exports, {name_len}-byte names beyond the ABI's ({} bytes): {ms:.4} ms -> {} points, charged {}",
+            "{exports} exports beyond the ABI's, {mutable_globals} mutable globals ({} bytes): {ms:.4} ms -> {} \
+             points, charged {}",
             code.len(),
             (ms * rate).ceil() as u64,
             charged_points(&code),

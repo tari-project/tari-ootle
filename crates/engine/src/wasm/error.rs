@@ -163,6 +163,8 @@ pub enum WasmValidationError {
     TooManyTables { count: usize, max_tables: usize },
     #[error("Module declares {count} globals, the maximum is {max_globals}")]
     TooManyGlobals { count: usize, max_globals: usize },
+    #[error("Module defines {count} mutable globals, the maximum is {max_mutable_globals}")]
+    TooManyMutableGlobals { count: usize, max_mutable_globals: usize },
     #[error("Module declares {count} exports, the maximum is {max_exports}")]
     TooManyExports { count: usize, max_exports: usize },
     #[error("Module declares an export name of {length} bytes, more than the maximum of {max_length}")]
@@ -267,6 +269,7 @@ impl WasmValidationError {
             Self::StartSectionNotAllowed |
             Self::TooManyTables { .. } |
             Self::TooManyGlobals { .. } |
+            Self::TooManyMutableGlobals { .. } |
             Self::TooManyExports { .. } |
             Self::ExportNameTooLong { .. } |
             Self::TooManyElementSegments { .. } |

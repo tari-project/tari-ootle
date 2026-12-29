@@ -19,6 +19,11 @@
 //! * **Segments** are stateless: passive segments are refused, so every segment is dropped at instantiation and
 //!   `memory.init`, `data.drop` and `elem.drop` cannot change anything.
 //!
+//! [`ResettableState`] also drops every export the module declares other than its functions and
+//! `memory`. Wasmer builds a map of the exports, keyed by name, at every instantiation, which no
+//! charge covers. The engine reads none of the dropped ones and template code cannot see its own
+//! module's exports, so the map holds only what the engine uses.
+//!
 //! The globals the metering middlewares add are not restored and need not be: they are appended
 //! after [`ResettableState`] runs, the engine sets the meter before every call, and the bulk
 //! metering scratch globals are written before every read.
@@ -52,8 +57,8 @@ const GLOBAL_EXPORT_PREFIX: &str = "__tari_global_";
 const MIN_IMAGE_GAP: usize = 64;
 
 /// Compile middleware that makes every piece of a template instance's state restorable or
-/// immutable. It must be pushed before the metering middlewares, so the globals it exports are
-/// exactly the module's own.
+/// immutable, and drops the exports the engine does not use. It must be pushed before the metering
+/// middlewares, so the globals it exports are exactly the module's own and theirs are kept.
 #[derive(Debug, Default)]
 pub struct ResettableState;
 
@@ -76,6 +81,9 @@ impl ModuleMiddleware for ResettableState {
         {
             return Err(refused(format!("export name `{name}` is reserved")));
         }
+        module_info
+            .exports
+            .retain(|name, index| matches!(index, ExportIndex::Function(_)) || name == "memory");
 
         let defined_globals = module_info
             .globals

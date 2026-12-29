@@ -28,11 +28,11 @@
 //! them, and they price `instantiation_points` into a committed fee receipt, so a node that
 //! counted differently when it wrote the file charges a different fee than one compiling fresh.
 //!
-//! The limits are publish admission rules. `max_tables`, `max_globals`, the export limits, the
-//! module and function limits on what the compile emits, and the cap on the compile work they add
-//! up to are enforced by [`validate_module_structure`] when a template is published. A stored
-//! template passed them then, so [`measure_module_structure`] reads its counts alone, and a limit
-//! tightened later refuses new templates while every published one keeps loading.
+//! The limits are publish admission rules. `max_tables`, the global and export limits, the module
+//! and function limits on what the compile emits, and the cap on the compile work they add up to
+//! are enforced by [`validate_module_structure`] when a template is published. A stored template
+//! passed them then, so [`measure_module_structure`] reads its counts alone, and a limit tightened
+//! later refuses new templates while every published one keeps loading.
 
 use std::convert::Infallible;
 
@@ -64,9 +64,9 @@ pub struct ModuleStructure {
 }
 
 /// Checks what only the module bytes show: that the module declares no start function, no more
-/// tables, globals, exports, active element segments, functions or variables than the limits, no
-/// export name longer than the limit, no function whose control flow or metering is larger than the
-/// function limits, and no more compile work than a binary at the size cap.
+/// tables, globals, mutable globals, exports, active element segments, functions or variables than
+/// the limits, no export name longer than the limit, no function whose control flow or metering is
+/// larger than the function limits, and no more compile work than a binary at the size cap.
 ///
 /// A start function runs on every instantiation, before the engine has installed this call's
 /// metering allowance and outside any invocation it could attribute effects to. Templates have no
@@ -77,9 +77,10 @@ pub struct ModuleStructure {
 /// tunables, which see one table at a time, so the number of tables is what bounds the storage all
 /// of them together claim; a global's slot is fixed, so its count is the whole bound. Each active
 /// element segment makes instantiation re-sync its target table in full, so the segment count is
-/// what bounds that work (see [`limits::WasmLimits::max_element_segments`]). Each export is an entry
-/// in a map the instance owns, keyed by a copy of its name, so the number of exports and the length
-/// of their names bound that map (see [`limits::WasmLimits::max_exports`]).
+/// what bounds that work (see [`limits::WasmLimits::max_element_segments`]). Each mutable
+/// global is an entry in the instance's map of exports (see
+/// [`limits::WasmLimits::max_mutable_globals`]). Of the exports the module itself declares, the
+/// compile keeps only the ones the engine uses.
 ///
 /// Functions, the parameters and locals they declare and the metering checks compiled into them
 /// are bounded because the compile's cost for each is far above what the bytes asking for it are
@@ -193,6 +194,13 @@ fn read_module_structure<L: LimitPolicy>(code: &[u8]) -> Result<ModuleStructure,
                     WasmValidationError::TooManyGlobals {
                         count,
                         max_globals: limits::WASM_LIMITS.max_globals,
+                    }
+                })?;
+                let count = reader.into_iter().flatten().filter(|global| global.ty.mutable).count();
+                L::check(count <= limits::WASM_LIMITS.max_mutable_globals, || {
+                    WasmValidationError::TooManyMutableGlobals {
+                        count,
+                        max_mutable_globals: limits::WASM_LIMITS.max_mutable_globals,
                     }
                 })?;
             },

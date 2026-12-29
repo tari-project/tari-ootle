@@ -224,6 +224,9 @@ peer_seeds = []
 
 Configures how the indexer determines network epochs and validator committees.
 
+Whichever oracle is used, state sync pauses when the validator set changes, until the outgoing validators' epoch
+checkpoint commits to the new set.
+
 ```toml
 [epoch_oracle]
 # "BaseLayer", "Configured", or "Hybrid" (default: "BaseLayer").

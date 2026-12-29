@@ -50,6 +50,12 @@ pub enum NetworkStateSyncError {
         local: ValidatorSetHash,
         committed: ValidatorSetHash,
     },
+    #[error(
+        "The checkpoint of {epoch} is signed by a validator set that no checkpoint this indexer verified commits to. \
+         The last set one commits to is that of {ratified_epoch}. If no committee member serves the checkpoints in \
+         between, check this indexer's epoch oracle configuration and resync it from an empty data directory."
+    )]
+    UnratifiedCheckpointSigners { epoch: Epoch, ratified_epoch: Epoch },
 }
 
 impl NetworkStateSyncError {
@@ -69,6 +75,7 @@ impl NetworkStateSyncError {
                 Self::InvalidStateUpdate { .. } |
                 Self::UnverifiedHistory { .. } |
                 Self::InvalidCheckpoint { .. } |
+                Self::UnratifiedCheckpointSigners { .. } |
                 Self::InvalidCommitProof { .. } |
                 Self::ValidatorCommitteeClientError(_)
         )
@@ -106,5 +113,12 @@ mod tests {
         assert!(NetworkStateSyncError::RequestFailed(RpcStatus::bad_request("nope")).is_peer_fault());
         assert!(NetworkStateSyncError::InvalidStateUpdate { details: String::new() }.is_peer_fault());
         assert!(NetworkStateSyncError::InvalidCheckpoint { details: String::new() }.is_peer_fault());
+        assert!(
+            NetworkStateSyncError::UnratifiedCheckpointSigners {
+                epoch: Epoch(3),
+                ratified_epoch: Epoch(2),
+            }
+            .is_peer_fault()
+        );
     }
 }

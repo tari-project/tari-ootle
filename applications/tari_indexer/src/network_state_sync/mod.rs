@@ -8,6 +8,9 @@ mod error;
 mod event_filter;
 #[cfg(feature = "metrics")]
 mod metrics;
+mod ratified_set;
+#[cfg(test)]
+mod scripted_epochs;
 mod shard_snapshot;
 mod shard_watermarks;
 mod stats;

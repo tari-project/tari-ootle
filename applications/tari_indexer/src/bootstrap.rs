@@ -342,6 +342,7 @@ pub async fn spawn_services(
         shard_watermarks.clone(),
         consensus_epoch.clone(),
         config.network,
+        consensus_constants.num_preshards,
         #[cfg(feature = "metrics")]
         network_state_metrics,
         #[cfg(feature = "metrics")]

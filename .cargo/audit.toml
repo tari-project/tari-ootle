@@ -13,4 +13,6 @@ ignore = [
     "RUSTSEC-2026-0459",
     # humantime 2.3.0 unmaintained; transitive only (log4rs, env_logger, console-subscriber, cucumber, humantime-serde).
     "RUSTSEC-2026-0542",
+    # curve25519-dalek 4.1.4 carries the AVX-512 fix, but the advisory lists only >= 5.1.0 as patched.
+    "RUSTSEC-2026-0620",
 ]

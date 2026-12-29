@@ -71,6 +71,11 @@ with `libsqlite3-sys` 0.39 allowed and the workspace moves to it.""" },
 `unmaintained = "workspace"` already keeps it out of this check. It is listed so
 `rustsec/audit-check` follows the same policy. Remove once those dependencies move off
 `humantime`.""" },
+    { id = "RUSTSEC-2026-0620", reason = """
+Scalar multiplication on an attacker-chosen point can be wrong on curve25519-dalek's AVX-512 backend.
+The 4.x copy in the tree is 4.1.4, whose changelog records the fix, but the advisory lists only
+`>= 5.1.0` as patched. `pgp`, `schnorrkel`, `monero`, `snow` 0.9 and the Ledger client require 4.x, so
+nothing here can move that copy to 5.x. Remove once the advisory lists 4.1.4 as patched.""" },
 ]
 
 [licenses]
@@ -121,6 +126,10 @@ deny = [
     # `StackSlot` implements `Send` and `Sync` regardless of its tag type. Reached through
     # `libp2p-gossipsub` via `async-channel`.
     { crate = "event-listener:>=5.1.0, <5.4.2", reason = "StackSlot is Send/Sync for any tag; fixed in 5.4.2" },
+    # The RUSTSEC-2026-0620 ignore above covers every version, so these floors hold both lines at
+    # their fixed releases.
+    { crate = "curve25519-dalek:<4.1.4", reason = "AVX-512 scalar multiplication bug; fixed in 4.1.4" },
+    { crate = "curve25519-dalek:>=5.0.0-pre.0, <5.1.0", reason = "AVX-512 scalar multiplication bug; fixed in 5.1.0" },
 ]
 skip = []
 skip-tree = []

@@ -193,6 +193,32 @@ fn module_with_empty_data_segments(count: usize) -> Vec<u8> {
     wat::parse_str(&wat).expect("hand-written module is valid wat")
 }
 
+/// A module of `count` exports beyond the ones the template ABI needs, each named with `name_len`
+/// bytes and all naming one global. `Instance::new` builds a map of them keyed by name.
+fn module_with_exports(count: usize, name_len: usize) -> Vec<u8> {
+    let exports = (0..count)
+        .map(|i| format!("(export \"{i:0>name_len$}\" (global 0))"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let wat = format!(
+        r#"
+        (module
+          (memory (export "memory") {pages})
+          (global i32 (i32.const 0))
+          (data (i32.const 16) "\05\00\00\00\80")
+          {exports}
+          (func (export "tari_alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "tari_free") (param i32))
+          (func (export "Buggy_main") (param i32 i32) (result i32) (i32.const 20))
+          (@custom "tari_tdef" "{def}")
+        )
+        "#,
+        pages = limits::WASM_LIMITS.max_memory_pages,
+        def = wat_bytes(TEMPLATE_DEF),
+    );
+    wat::parse_str(&wat).expect("hand-written module is valid wat")
+}
+
 /// The charge `code` attracts, read back from the shape its own loader derives.
 fn charged_points(code: &[u8]) -> u64 {
     let tari_engine::template::LoadedTemplate::Wasm(loaded) = WasmModule::load(code).expect("module was rejected");
@@ -219,6 +245,23 @@ fn instantiate_code_ms(code: &[u8]) -> f64 {
         best = best.min(elapsed);
     }
     best
+}
+
+/// Prints what the map of exports costs a whole instantiation, with the template ABI's four exports
+/// alone and at the count and name length limits.
+fn print_export_costs(rate: f64) {
+    const NUM_ABI_EXPORTS: usize = 4;
+    let name_len = limits::WASM_LIMITS.max_export_name_length;
+    for total in [NUM_ABI_EXPORTS, limits::WASM_LIMITS.max_exports] {
+        let code = module_with_exports(total - NUM_ABI_EXPORTS, name_len);
+        let ms = instantiate_code_ms(&code);
+        println!(
+            "{total} exports, {name_len}-byte names beyond the ABI's ({} bytes): {ms:.4} ms -> {} points, charged {}",
+            code.len(),
+            (ms * rate).ceil() as u64,
+            charged_points(&code),
+        );
+    }
 }
 
 /// The points-per-millisecond rate, derived exactly as `native_points_calibrate` derives it: two
@@ -612,6 +655,7 @@ fn main() {
         );
     }
 
+    print_export_costs(rate);
     print_compile_costs(rate);
 
     println!();

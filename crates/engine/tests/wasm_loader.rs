@@ -346,6 +346,74 @@ fn rejects_more_globals_than_the_limit() {
     assert!(err.contains("globals"), "unexpected error: {err}");
 }
 
+/// The exports every template needs: the memory [`template_module`] adds, and [`ABI_EXPORTS`].
+const NUM_ABI_EXPORTS: usize = 4;
+
+/// Every export is an entry in a map wasmer builds for each instantiation, whatever kind of item it
+/// names and however many other exports name the same one.
+#[test]
+fn rejects_more_exports_than_the_limit() {
+    let max = limits::WASM_LIMITS.max_exports;
+    for kind in ["global", "table", "memory"] {
+        let module_with_exports = |total: usize| {
+            let exports = (NUM_ABI_EXPORTS..total)
+                .map(|i| format!("(export \"e{i}\" ({kind} 0))\n"))
+                .collect::<String>();
+            template_module(&format!(
+                r#"
+                (global i32 (i32.const 0))
+                (table 1 funcref)
+                {ABI_EXPORTS}
+                {exports}
+                "#
+            ))
+        };
+
+        WasmModule::validate_and_load(&module_with_exports(max))
+            .unwrap_or_else(|err| panic!("{max} exports of kind {kind} were refused: {err}"));
+
+        let err = WasmModule::validate(&module_with_exports(max + 1))
+            .expect_err("a module over the export limit was accepted");
+        assert!(
+            matches!(
+                err,
+                tari_engine::template::TemplateLoaderError::WasmModuleError(WasmExecutionError::WasmValidationError(
+                    WasmValidationError::TooManyExports { count, max_exports }
+                )) if count == max + 1 && max_exports == max
+            ),
+            "unexpected error for {kind}: {err}"
+        );
+    }
+}
+
+#[test]
+fn rejects_an_export_name_longer_than_the_limit() {
+    let max = limits::WASM_LIMITS.max_export_name_length;
+    let module_with_export_name = |len: usize| {
+        let name = "e".repeat(len);
+        template_module(&format!(
+            r#"
+            {ABI_EXPORTS}
+            (global (export "{name}") i32 (i32.const 0))
+            "#
+        ))
+    };
+
+    WasmModule::validate_and_load(&module_with_export_name(max)).expect("an export name at the limit was refused");
+
+    let err = WasmModule::validate(&module_with_export_name(max + 1))
+        .expect_err("an export name over the limit was accepted");
+    assert!(
+        matches!(
+            err,
+            tari_engine::template::TemplateLoaderError::WasmModuleError(WasmExecutionError::WasmValidationError(
+                WasmValidationError::ExportNameTooLong { length, max_length }
+            )) if length == max + 1 && max_length == max
+        ),
+        "unexpected error: {err}"
+    );
+}
+
 /// The engine calls `tari_alloc` and `tari_free` on every invocation, so a module that exports
 /// neither — or exports them under another signature — is refused at admission.
 #[test]

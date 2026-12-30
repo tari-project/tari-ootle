@@ -20,7 +20,7 @@ use tari_template_lib_types::crypto::PedersenCommitmentBytes;
 
 use crate::{
     key_provider,
-    key_provider::{DiffieHellmanKdfKeyProvider, LocalKeyProvider, OutputMaskProvider},
+    key_provider::{DiffieHellmanKdfKeyProvider, LocalKeyProvider},
     signer,
     signer::{StealthKeyPrehashSigner, TransactionMessageSigner},
     stealth::{BurnClaimKeyProvider, InputDecryptor, StealthProviderError, StealthResult},
@@ -186,14 +186,5 @@ impl Keypair for OotleSecretKey {
 
     fn verifying_key(&self) -> Self::VerifyingKey {
         RistrettoPublicKey::from_secret_key(&self.account_secret)
-    }
-}
-
-#[async_trait]
-impl OutputMaskProvider for OotleSecretKey {
-    async fn next_mask(&self) -> key_provider::Result<RistrettoSecretKey> {
-        // For simplicity, just generate a random mask here. Another implementation may want to derive it in some
-        // deterministic way.
-        Ok(RistrettoSecretKey::random(&mut rand::rng()))
     }
 }

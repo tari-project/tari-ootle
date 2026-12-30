@@ -52,7 +52,6 @@ use crate::{
         AccountAndViewKeys,
         AccountWithAddress,
         InputSpendData,
-        KeyBranch,
         KeyId,
         OutputStatus,
         ProvenUp,
@@ -1304,12 +1303,10 @@ impl<'a, TSpec: WalletSdkSpec> StealthOutputsApi<'a, TSpec> {
         memo: Option<&Memo>,
         pay_to: PayTo,
     ) -> Result<StealthOutputWitness, StealthOutputsApiError> {
-        let mask = self.key_manager_api.next_key(KeyBranch::StealthMask)?;
-
         let (nonce_secret, public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
-        let encrypted_data = self.crypto_api.encrypt_value_and_mask(
+        let sealed = self.crypto_api.seal_output(
+            destination.network(),
             amount,
-            &mask.key,
             destination.view_only_key(),
             &nonce_secret,
             memo,
@@ -1329,9 +1326,9 @@ impl<'a, TSpec: WalletSdkSpec> StealthOutputsApi<'a, TSpec> {
 
         let witness = OutputWitness {
             amount,
-            mask: mask.key,
+            mask: sealed.mask,
             sender_public_nonce: public_nonce,
-            encrypted_data,
+            encrypted_data: sealed.encrypted_data,
             minimum_value_promise: 0,
             resource_view_key,
         };
@@ -1412,21 +1409,6 @@ impl<'a, TSpec: WalletSdkSpec> StealthOutputsApi<'a, TSpec> {
             skip_memo,
         )?;
         Ok(decrypted)
-    }
-
-    pub fn encrypt_value_and_mask(
-        &self,
-        amount: u64,
-        public_key: &RistrettoPublicKey,
-        memo: Option<&Memo>,
-    ) -> Result<(RistrettoPublicKey, EncryptedData), StealthOutputsApiError> {
-        let nonce_secret = self.key_manager_api.create_throwaway_nonce();
-        let public_nonce = RistrettoPublicKey::from_secret_key(&nonce_secret);
-        let mask = self.key_manager_api.next_key(KeyBranch::StealthMask)?;
-        let data = self
-            .crypto_api
-            .encrypt_value_and_mask(amount, &mask.key, public_key, &nonce_secret, memo)?;
-        Ok((public_nonce, data))
     }
 }
 

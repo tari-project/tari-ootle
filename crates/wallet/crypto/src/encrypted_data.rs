@@ -15,6 +15,7 @@ use chacha20poly1305::{
 use digest::FixedOutput;
 use log::debug;
 use ootle_byte_type::ToByteType;
+use ootle_network::Network;
 use rand::Rng;
 use tari_crypto::{
     commitment::HomomorphicCommitmentFactory,
@@ -27,7 +28,13 @@ use tari_template_lib_types::{EncryptedData, crypto::PedersenCommitmentBytes};
 use tari_utilities::{ByteArray, safe_array::SafeArray};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{DecryptedData, MaskAndValue, WalletCryptoError, kdfs::EncryptedDataKey, memo::Memo};
+use crate::{
+    DecryptedData,
+    MaskAndValue,
+    WalletCryptoError,
+    kdfs::{EncryptedDataKey, derive_output_mask},
+    memo::Memo,
+};
 
 const LOG_TARGET: &str = "tari::ootle::wallet_crypto::encrypted_data";
 
@@ -46,6 +53,30 @@ pub fn unblind_output(
     }
 }
 
+/// The commitment mask of a new output, and the payload that carries it to the recipient.
+#[derive(Debug, Clone)]
+pub struct SealedOutput {
+    pub mask: RistrettoSecretKey,
+    pub encrypted_data: EncryptedData,
+}
+
+/// Derives the mask of an output (see [`derive_output_mask`]) and encrypts its value, mask and memo to the recipient.
+///
+/// The mask is a function of the arguments, so an `encryption_key` must come from a nonce that is fresh for each
+/// output: two outputs with the same key and amount have the same commitment.
+pub fn seal_output(
+    network: Network,
+    amount: u64,
+    encryption_key: &RistrettoSecretKey,
+    memo: Option<&Memo>,
+) -> Result<SealedOutput, WalletCryptoError> {
+    let mask = derive_output_mask(network, encryption_key, amount);
+    let encrypted_data = encrypt_data(amount, &mask, encryption_key, memo)?;
+    Ok(SealedOutput { mask, encrypted_data })
+}
+
+/// Encrypts an output's value, mask and memo under a mask the caller chose. Senders use [`seal_output`], which derives
+/// the mask.
 pub fn encrypt_data(
     amount: u64,
     mask: &RistrettoSecretKey,
@@ -298,6 +329,24 @@ mod tests {
     use tari_engine_types::crypto::get_commitment_factory;
 
     use super::*;
+
+    #[test]
+    fn sealed_output_opens_to_its_derived_mask() {
+        let key = RistrettoSecretKey::random(&mut rand::rng());
+        let amount = 100;
+        for memo_len in [None, Some(1), Some(50), Some(100), Some(Memo::MAX_BYTES_LENGTH)] {
+            let memo = memo_len.map(|len| Memo::new_bytes(vec![1u8; len]).unwrap());
+            let sealed = seal_output(Network::LocalNet, amount, &key, memo.as_ref()).unwrap();
+            let commitment = get_commitment_factory()
+                .commit_value(&sealed.mask, amount)
+                .to_byte_type();
+
+            let opened = unblind_output(&commitment, &sealed.encrypted_data, &key, false).unwrap();
+            assert_eq!(opened.value(), amount);
+            assert_eq!(*opened.mask(), derive_output_mask(Network::LocalNet, &key, amount));
+            assert_eq!(opened.memo(), memo.as_ref());
+        }
+    }
 
     #[test]
     fn it_encrypts_and_decrypts() {

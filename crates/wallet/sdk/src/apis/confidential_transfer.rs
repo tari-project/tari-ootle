@@ -37,7 +37,7 @@ use crate::{
         substate::{SubstateApiError, SubstatesApi},
         transaction::TransactionApiError,
     },
-    models::{ConfidentialOutputModel, KeyBranch, OutputStatus, WalletLockId},
+    models::{ConfidentialOutputModel, OutputStatus, WalletLockId},
     spec::WalletSdkSpec,
     storage::WalletStorageError,
 };
@@ -503,7 +503,6 @@ where TSpec: WalletSdkSpec
             });
         }
 
-        let mask = self.key_manager_api.next_key(KeyBranch::ConfidentialMask)?;
         let amount =
             confidential_amount
                 .to_u64_checked()
@@ -515,15 +514,15 @@ where TSpec: WalletSdkSpec
                 })?;
 
         let (nonce, public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
-        let encrypted_data =
+        let sealed =
             self.crypto_api
-                .encrypt_value_and_mask(amount, &mask.key, dest_public_key, &nonce, memo)?;
+                .seal_output(self.config_api.get_network()?, amount, dest_public_key, &nonce, memo)?;
 
         Ok(OutputWitness {
             amount,
-            mask: mask.key,
+            mask: sealed.mask,
             sender_public_nonce: public_nonce,
-            encrypted_data,
+            encrypted_data: sealed.encrypted_data,
             minimum_value_promise: MIN_CONFIDENTIAL_OUTPUT_VALUE_PROMISE,
             resource_view_key,
         })

@@ -41,6 +41,11 @@ pub fn stealth_output_tag_hasher64(network: Network) -> OotleWalletHasher64<Ootl
     wallet_hasher64(network, "output_tag")
 }
 
+/// Used to derive the commitment mask of an output (see `derive_output_mask`)
+pub fn output_mask_hasher64(network: Network) -> OotleWalletHasher64<OotleWalletHashDomain> {
+    wallet_hasher64(network, "output_mask_v1")
+}
+
 pub trait KdfHasher<T: ?Sized> {
     type HashOutput;
     fn kdf_digest(self, data: &T) -> Self::HashOutput;

@@ -44,7 +44,7 @@ use tokio::task;
 
 use crate::{
     Address,
-    key_provider::{LocalKeyProvider, OutputMaskProvider},
+    key_provider::LocalKeyProvider,
     signer,
     signer::{StealthKeyPrehashSigner, TransactionMessageSigner},
     stealth::{
@@ -88,7 +88,7 @@ where C: TransactionMessageSigner<(Sr25519SignatureBytes, RistrettoPublicKey)> +
 }
 
 #[async_trait]
-impl<C: OutputMaskProvider + Send + Sync> StealthOutputStatementFactory for LocalKeyProvider<C> {
+impl<C: Send + Sync> StealthOutputStatementFactory for LocalKeyProvider<C> {
     async fn generate_outputs_statement(
         &self,
         specs: Vec<Output>,
@@ -98,8 +98,7 @@ impl<C: OutputMaskProvider + Send + Sync> StealthOutputStatementFactory for Loca
         let mut witnesses = Vec::with_capacity(specs.len());
         let mut agg_output_mask = RistrettoSecretKey::default();
         for spec in specs {
-            let StealthOutputWitness { mut witness, auth, tag } =
-                create_output_witness(&self.credentials, spec).await?;
+            let StealthOutputWitness { mut witness, auth, tag } = create_output_witness(spec)?;
 
             let commitment = witness.to_commitment();
             agg_output_mask = &agg_output_mask + &witness.mask;
@@ -218,14 +217,7 @@ where LocalKeyProvider<C>: StealthOutputStatementFactory + InputDecryptor + Send
     }
 }
 
-async fn create_output_witness<K: OutputMaskProvider>(
-    key_provider: &K,
-    spec: Output,
-) -> Result<StealthOutputWitness, StealthProviderError> {
-    let mask = key_provider
-        .next_mask()
-        .await
-        .map_err(|e| StealthProviderError::UnexpectedError { details: e.to_string() })?;
+fn create_output_witness(spec: Output) -> Result<StealthOutputWitness, StealthProviderError> {
     let Output {
         destination,
         amount,
@@ -246,9 +238,9 @@ async fn create_output_witness<K: OutputMaskProvider>(
     let crypto_api = StealthCryptoApi::new();
 
     let (nonce_secret, public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
-    let encrypted_data = crypto_api.encrypt_value_and_mask(
+    let sealed = crypto_api.seal_output(
+        destination.network(),
         amount.get(),
-        &mask,
         destination.view_only_key(),
         &nonce_secret,
         memo.as_ref(),
@@ -269,9 +261,9 @@ async fn create_output_witness<K: OutputMaskProvider>(
 
     let witness = OutputWitness {
         amount: amount.get(),
-        mask,
+        mask: sealed.mask,
         sender_public_nonce: public_nonce,
-        encrypted_data,
+        encrypted_data: sealed.encrypted_data,
         minimum_value_promise: spec.minimum_value_promise,
         resource_view_key,
     };
@@ -335,10 +327,11 @@ mod tests {
     use std::num::NonZeroU64;
 
     use tari_ootle_common_types::engine_types::{crypto::OutputBody, stealth::validate_transfer};
+    use tari_ootle_wallet_crypto::kdfs;
     use tari_template_lib_types::{Amount, ResourceAddress, constants::TARI_TOKEN, stealth::StealthInput};
 
     use super::*;
-    use crate::{Network, key_provider::PrivateKeyProvider, stealth::ResolvedStealthInput};
+    use crate::{Network, key_provider::PrivateKeyProvider, keys::OotleSecretKey, stealth::ResolvedStealthInput};
 
     const VALUE: u64 = 1_000_000;
 
@@ -382,6 +375,30 @@ mod tests {
             resource(),
             NonZeroU64::new(value).expect("test value is non-zero"),
         )
+    }
+
+    /// The recipient re-derives the mask the output commits to from its own view key.
+    #[tokio::test]
+    async fn minted_output_has_the_derived_mask() {
+        let view_secret = RistrettoSecretKey::from(12u64);
+        let provider = PrivateKeyProvider::new(OotleSecretKey::new(
+            Network::LocalNet,
+            RistrettoSecretKey::from(11u64),
+            view_secret.clone(),
+        ));
+        let (statement, agg_mask) = provider
+            .generate_outputs_statement(vec![output_to_self(&provider, VALUE)], None)
+            .await
+            .unwrap();
+
+        let public_nonce = statement.outputs[0]
+            .output
+            .sender_public_nonce
+            .try_from_byte_type()
+            .unwrap();
+        let encryption_key = kdfs::encrypted_data_dh_kdf_aead(&view_secret, &public_nonce);
+        let derived_mask = kdfs::derive_output_mask(Network::LocalNet, &encryption_key, VALUE);
+        assert_eq!(agg_mask, derived_mask);
     }
 
     /// A stealth input spent into an output of equal value produces a statement the engine accepts.

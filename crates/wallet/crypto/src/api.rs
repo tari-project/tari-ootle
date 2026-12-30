@@ -27,7 +27,7 @@ use crate::{
     StealthProofError,
     WalletCryptoError,
     confidential,
-    encrypted_data::{encrypt_data, unblind_output},
+    encrypted_data::{SealedOutput, seal_output, unblind_output},
     kdfs,
     memo::Memo,
     stealth,
@@ -133,17 +133,19 @@ impl StealthCryptoApi {
         kdfs::burn_claim_stealth_secret(account_secret, sender_offset_public_key)
     }
 
-    pub fn encrypt_value_and_mask(
+    /// Derives the mask of a new output and encrypts its value, mask and memo to the view key `public_key`. `secret` is
+    /// the output's nonce, which must be fresh for each output.
+    pub fn seal_output(
         &self,
+        network: Network,
         amount: u64,
-        mask: &RistrettoSecretKey,
         public_key: &RistrettoPublicKey,
         secret: &RistrettoSecretKey,
         memo: Option<&Memo>,
-    ) -> Result<EncryptedData, StealthCryptoApiError> {
+    ) -> Result<SealedOutput, StealthCryptoApiError> {
         let encryption_key = kdfs::encrypted_data_dh_kdf_aead(secret, public_key);
-        let data = encrypt_data(amount, mask, &encryption_key, memo)?;
-        Ok(data)
+        let sealed = seal_output(network, amount, &encryption_key, memo)?;
+        Ok(sealed)
     }
 
     pub fn generate_output_proof<A: Into<Amount>>(

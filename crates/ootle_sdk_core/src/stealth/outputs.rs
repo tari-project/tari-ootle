@@ -145,7 +145,7 @@ pub fn build_stealth_output_witness(
     let mut aead_nonce = [0u8; EncryptedData::SIZE_NONCE];
     aead_nonce.copy_from_slice(&aead_full[..EncryptedData::SIZE_NONCE]);
 
-    // Derive the AEAD key exactly as `StealthCryptoApi::encrypt_value_and_mask`, but route through the
+    // Derive the AEAD key exactly as `StealthCryptoApi::seal_output`, but route through the
     // seeded `encrypt_data_with_nonce` so the injected nonce is honored.
     let encryption_key = kdfs::encrypted_data_dh_kdf_aead(&nonce_secret, &view_key);
     let encrypted_data = encrypt_data_with_nonce(

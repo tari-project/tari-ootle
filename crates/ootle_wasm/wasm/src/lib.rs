@@ -332,8 +332,8 @@ pub fn generate_stealth_outputs_statement(
 /// Build a single stealth output witness entirely client-side (sender side), mirroring the wallet
 /// daemon's `create_output_witness`.
 ///
-/// A fresh commitment mask and ephemeral nonce are generated internally; the recipient recovers the
-/// value and mask by decrypting `encrypted_data`. Returns one witness as a JSON string with the shape:
+/// A fresh ephemeral nonce is generated internally and the commitment mask is derived from it; the recipient
+/// recovers the value and mask by decrypting `encrypted_data`. Returns one witness as a JSON string with the shape:
 /// ```text
 /// {
 ///   "witness": {

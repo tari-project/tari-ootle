@@ -23,9 +23,11 @@ pub enum KeyType {
     /// The Elgamal encryption view key branch, used to derive a view key for resources with "viewable balance"
     /// enabled.
     ElgamalEncryptionViewKey = 0x02,
-    /// The stealth mask branch, used to derive masks for stealth addresses.
+    /// The stealth mask branch, which holds masks of stealth outputs. New outputs take their mask from
+    /// `derive_output_mask`.
     StealthMask = 0x03,
-    /// The confidential mask branch, used to derive masks for confidential transactions.
+    /// The confidential mask branch, which holds masks of confidential outputs. New outputs take their mask from
+    /// `derive_output_mask`.
     ConfidentialMask = 0x04,
     /// Used to generate nonces that need to be recreated later, e.g. to derive the DH secret for claim burn
     Nonce = 0x05,

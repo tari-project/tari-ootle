@@ -38,7 +38,7 @@ use tari_template_lib::types::{
     crypto::PedersenCommitmentBytes,
 };
 
-use crate::support::{ProvingNetwork, Test, TestSdkSpec, TestWithNetwork, random_key, random_keypair};
+use crate::support::{ProvingNetwork, Test, TestSdkSpec, TestWithNetwork, random_keypair};
 
 const VERSION: SubstateVersion = SubstateVersion::new(3);
 
@@ -226,18 +226,19 @@ fn confidential_output(
     view_key: &RistrettoPublicKey,
     amount: u64,
 ) -> (PedersenCommitmentBytes, SubstateValue) {
-    let mask = random_key();
     let (nonce, public_nonce) = random_keypair();
-    let commitment = get_commitment_factory().commit_value(&mask, amount).to_byte_type();
-    let encrypted_data = test
+    let sealed = test
         .sdk()
         .confidential_crypto_api()
-        .encrypt_value_and_mask(amount, &mask, view_key, &nonce, None)
+        .seal_output(test.sdk().network(), amount, view_key, &nonce, None)
         .unwrap();
+    let commitment = get_commitment_factory()
+        .commit_value(&sealed.mask, amount)
+        .to_byte_type();
     let output = ConfidentialOutput {
         output: OutputBody {
             public_nonce: public_nonce.to_byte_type(),
-            encrypted_data,
+            encrypted_data: sealed.encrypted_data,
             minimum_value_promise: 0,
             viewable_balance: None,
         },

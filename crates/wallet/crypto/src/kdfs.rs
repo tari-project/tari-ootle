@@ -1,6 +1,7 @@
 //   Copyright 2024 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
+use borsh::BorshSerialize;
 use chacha20poly1305::Key;
 use ootle_network::Network;
 use tari_crypto::{
@@ -14,7 +15,13 @@ use tari_utilities::{Hidden, hidden_type, safe_array::SafeArray};
 use zeroize::Zeroize;
 
 use crate::{
-    hashers::{KdfHasher, stealth_output_tag_hasher64, stealth_owner_hasher64, stealth_spend_auth_hasher64},
+    hashers::{
+        KdfHasher,
+        output_mask_hasher64,
+        stealth_output_tag_hasher64,
+        stealth_owner_hasher64,
+        stealth_spend_auth_hasher64,
+    },
     safe_key::SafeAeadKey,
 };
 
@@ -39,6 +46,34 @@ pub fn encrypted_data_dh_kdf_aead(
     // Must match base layer burn
     let hasher = encrypted_data_hasher();
     dh_kdf_aead(hasher, private_key, public_key)
+}
+
+/// The Borsh encoding of this struct is the preimage of an output's mask, so its fields and their order are fixed.
+#[derive(BorshSerialize)]
+struct OutputMaskPreimage<'a> {
+    encryption_key: &'a RistrettoSecretKey,
+    amount: u64,
+}
+
+/// Derives the commitment mask of an output from its `encryption_key` (see [`encrypted_data_dh_kdf_aead`]) and
+/// `amount`. The mask is the Blake2b-512 hash of these bytes, reduced to a scalar:
+///
+/// ```text
+/// domain tag    u64 LE length || "com.tari.ootle.wallet.v1.output_mask_v1.n<network byte>"
+/// key           u32 LE 32 || 32 bytes
+/// amount        u64 LE
+/// ```
+///
+/// The hash ties the commitment to one amount, so the output can still be proven to hold that amount if discrete
+/// logarithms become computable. Every input is known before the output's resource exists, so the initial supply of a
+/// new resource takes its masks from here too.
+///
+/// Every sender must derive the same bytes. A wrong mask still yields a spendable output, so nothing but the fixed
+/// vectors in this module's tests reveals a mistake here.
+pub fn derive_output_mask(network: Network, encryption_key: &RistrettoSecretKey, amount: u64) -> RistrettoSecretKey {
+    let hash = output_mask_hasher64(network).kdf_digest(&OutputMaskPreimage { encryption_key, amount });
+    RistrettoSecretKey::from_uniform_bytes(hash.as_ref())
+        .expect("Blake2b<U64> produces 64 bytes which is valid uniform input")
 }
 
 /// Generate a Diffie-Hellman secret key `H(DH(s1, s2*G))`
@@ -203,6 +238,7 @@ pub fn utxo_tag_stealth_dh(
 #[cfg(test)]
 mod tests {
     use tari_ootle_common_types::crypto::create_key_pair;
+    use tari_utilities::ByteArray;
 
     use super::*;
 
@@ -285,5 +321,55 @@ mod tests {
         let owner = owner_stealth_dh_secret(network, &account_secret, &account_secret, &public_nonce);
         let spend_auth = spend_auth_dh_secret(network, &account_secret, &public_nonce, 0);
         assert_ne!(owner, spend_auth);
+    }
+
+    /// The masks in this test are computed by an independent implementation of the documented hash.
+    #[test]
+    fn output_mask_matches_fixed_vectors() {
+        let key = RistrettoSecretKey::from_uniform_bytes(&[7u8; 64]).unwrap();
+        assert_eq!(
+            hex(&key),
+            "4f88a4e6ee89448a694f7179f940d53667327ad213e971c918e18c27679f6e05"
+        );
+        for (network, amount, expected) in [
+            (
+                Network::MainNet,
+                0,
+                "07ab79c88187f3a5f2da9b38589253ffc356b0a3a4240cb10bf5bf7252985908",
+            ),
+            (
+                Network::MainNet,
+                1_000_000,
+                "99c32e3bb524a41ee5f0dbb880fe8d5c90fa49d0f1f91d36189eeb7b68ff0604",
+            ),
+            (
+                Network::Esmeralda,
+                1_000_000,
+                "009ca83f5006cf7f44e703ea67a0128f0cd293b6169f68d94cd7ac4807b76c0c",
+            ),
+            (
+                Network::LocalNet,
+                u64::MAX,
+                "4a9c920ce19c0969ebf6bcfce30e105c4e9e45f4688bf0ece8ab33439d6aa308",
+            ),
+        ] {
+            assert_eq!(hex(&derive_output_mask(network, &key, amount)), expected);
+        }
+    }
+
+    fn hex(secret: &RistrettoSecretKey) -> String {
+        secret.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn output_mask_binds_every_input() {
+        let key = RistrettoSecretKey::from_uniform_bytes(&[7u8; 64]).unwrap();
+        let mask = derive_output_mask(Network::LocalNet, &key, 100);
+        let (other_key, _) = create_key_pair();
+
+        assert_eq!(mask, derive_output_mask(Network::LocalNet, &key, 100));
+        assert_ne!(mask, derive_output_mask(Network::Esmeralda, &key, 100));
+        assert_ne!(mask, derive_output_mask(Network::LocalNet, &other_key, 100));
+        assert_ne!(mask, derive_output_mask(Network::LocalNet, &key, 101));
     }
 }

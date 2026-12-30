@@ -4,9 +4,9 @@
 //! Tests for the rule that a proposal's justify accepts a lower block of the proposal's own epoch and shard group
 //! (`check_justify_precedes_block` in `crates/consensus/src/validations/common.rs`).
 //!
-//! Both the epoch and the shard group a certificate names lie outside its id, and a zero-block certificate carries no
-//! vote signatures (while a signed certificate from another epoch verifies against its own epoch when quorum members
-//! carry over), so the proposal is what binds them.
+//! Both the epoch and the shard group a certificate names lie outside its id, so the proposal is what binds them. The
+//! signed vote message does not cover the shard group. It covers the epoch, but a certificate from another epoch
+//! verifies against its own epoch when quorum members carry over, and a zero-block certificate carries no signatures.
 
 use tari_consensus::{check_justify_precedes_block, hotstuff::ProposalValidationError};
 use tari_consensus_types::{BlockId, ProposalCertificate, ShardGroupAccumulatedData};

@@ -323,10 +323,10 @@ pub(super) fn check_proposal_certificate<TConsensusSpec: ConsensusSpec>(
     Ok(())
 }
 
-/// Checks that the justify of `candidate_block` accepts a lower block of the same epoch and shard group. Both the
-/// epoch and the shard group lie outside the certificate id, and a zero-block certificate carries no vote signatures
-/// (while a signed certificate from another epoch verifies against its own epoch when quorum members carry over), so
-/// the candidate block is what binds them.
+/// Checks that the justify of `candidate_block` accepts a lower block of the same epoch and shard group. Both lie
+/// outside the certificate id, so the candidate block is what binds them. The signed vote message does not cover the
+/// shard group. It covers the epoch, but a certificate from another epoch verifies against its own epoch when the
+/// quorum members carry over, and a zero-block certificate carries no signatures.
 pub fn check_justify_precedes_block(candidate_block: &Block) -> Result<(), ProposalValidationError> {
     let qc = candidate_block.justify();
     if qc.epoch() != candidate_block.epoch() {

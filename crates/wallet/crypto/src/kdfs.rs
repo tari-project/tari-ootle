@@ -1,25 +1,23 @@
 //   Copyright 2024 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use blake2::Blake2b;
-use chacha20poly1305::{Key, aead::generic_array::GenericArray};
-use digest::{Digest, consts::U64};
+use borsh::BorshSerialize;
+use chacha20poly1305::Key;
 use ootle_network::Network;
 use tari_crypto::{
     dhke::DiffieHellmanSharedSecret,
-    hashing::DomainSeparation,
     keys::{PublicKey, SecretKey},
     ristretto::{RistrettoPublicKey, RistrettoSecretKey},
 };
 use tari_ootle_common_types::base_layer_hashing::encrypted_data_hasher;
 use tari_template_lib_types::{ResourceAddress, crypto::UtxoTag};
-use tari_utilities::{ByteArray, Hidden, hidden_type, safe_array::SafeArray};
+use tari_utilities::{Hidden, hidden_type, safe_array::SafeArray};
 use zeroize::Zeroize;
 
 use crate::{
     hashers::{
         KdfHasher,
-        OotleWalletHashDomain,
+        output_mask_hasher64,
         stealth_output_tag_hasher64,
         stealth_owner_hasher64,
         stealth_spend_auth_hasher64,
@@ -50,16 +48,26 @@ pub fn encrypted_data_dh_kdf_aead(
     dh_kdf_aead(hasher, private_key, public_key)
 }
 
+/// The Borsh encoding of this struct is the preimage of an output's mask, so its fields and their order are fixed.
+#[derive(BorshSerialize)]
+struct OutputMaskPreimage<'a> {
+    encryption_key: &'a RistrettoSecretKey,
+    amount: u64,
+    resource_address: &'a ResourceAddress,
+}
+
 /// Derives the commitment mask of an output from its `encryption_key` (see [`encrypted_data_dh_kdf_aead`]), `amount`
-/// and `resource_address`:
+/// and `resource_address`. The mask is the Blake2b-512 hash of these bytes, reduced to a scalar:
 ///
 /// ```text
-/// mask = Blake2b-512( lp("com.tari.ootle.wallet.v1.output_mask_v1.n<network byte>")
-///                   || lp(encryption_key) || lp(amount as u64 LE) || lp(resource_address) ) mod l
+/// domain tag    u64 LE length || "com.tari.ootle.wallet.v1.output_mask_v1.n<network byte>"
+/// key           u32 LE 32 || 32 bytes
+/// amount        u64 LE
+/// resource      u64 LE CBOR tag of a resource address (131) || 32 bytes
 /// ```
 ///
-/// where `lp(x)` is `x` prefixed with its length as a little-endian u64. The hash ties the commitment to one amount, so
-/// the output can still be proven to hold that amount if discrete logarithms become computable.
+/// The hash ties the commitment to one amount, so the output can still be proven to hold that amount if discrete
+/// logarithms become computable.
 ///
 /// Every sender must derive the same bytes. A wrong mask still yields a spendable output, so nothing but the fixed
 /// vectors in this module's tests reveals a mistake here.
@@ -69,18 +77,11 @@ pub fn derive_output_mask(
     amount: u64,
     resource_address: &ResourceAddress,
 ) -> RistrettoSecretKey {
-    let mut hasher = Blake2b::<U64>::default();
-    OotleWalletHashDomain::add_domain_separation_tag(&mut hasher, format!("output_mask_v1.n{}", network.as_byte()));
-    for input in [
-        encryption_key.as_bytes(),
-        amount.to_le_bytes().as_slice(),
-        resource_address.as_bytes(),
-    ] {
-        Digest::update(&mut hasher, (input.len() as u64).to_le_bytes());
-        Digest::update(&mut hasher, input);
-    }
-    let mut hash = SafeKey64::default();
-    Digest::finalize_into(hasher, GenericArray::from_mut_slice(hash.as_mut()));
+    let hash = output_mask_hasher64(network).kdf_digest(&OutputMaskPreimage {
+        encryption_key,
+        amount,
+        resource_address,
+    });
     RistrettoSecretKey::from_uniform_bytes(hash.as_ref())
         .expect("Blake2b<U64> produces 64 bytes which is valid uniform input")
 }
@@ -247,6 +248,7 @@ pub fn utxo_tag_stealth_dh(
 #[cfg(test)]
 mod tests {
     use tari_ootle_common_types::crypto::create_key_pair;
+    use tari_utilities::ByteArray;
 
     use super::*;
 
@@ -348,22 +350,22 @@ mod tests {
             (
                 Network::MainNet,
                 0,
-                "818934be6a1538d199eeb127b07d654279b65c204d72c42c93b173756d04a80f",
+                "c6f691d8f65b9896e7cbff97471b5339c36420f5fe89a87dff0f3019887d9701",
             ),
             (
                 Network::MainNet,
                 1_000_000,
-                "8765288ba79391e7b302caf44828e9ca90344419ac9755c613eab7beefb44705",
+                "8f486dc41d931b2d75ee119fac3d38f537468590fc1686994be46d89259e4e0e",
             ),
             (
                 Network::Esmeralda,
                 1_000_000,
-                "4dc504f408b8df6143619c42a8d2fee16ba93bce4e250853984943913bbfcb0a",
+                "848602c6209a9fe31b777ebb55ea11093f8bed235e91bc907814f0f46b582401",
             ),
             (
                 Network::LocalNet,
                 u64::MAX,
-                "b1355fe2a16aac97ab5951819aa90d7eed9adf6f5a99e9887a386013fff38604",
+                "184bbd183aa283912473f7b5b55e7559f63bdde1f5844534ec0491527bb15a0c",
             ),
         ] {
             assert_eq!(hex(&derive_output_mask(network, &key, amount, &resource)), expected);

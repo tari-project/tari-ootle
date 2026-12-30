@@ -7,7 +7,7 @@ use ootle_byte_type::FromByteType;
 use ootle_network::Network;
 use tari_common_types::seeds::cipher_seed;
 use tari_crypto::{
-    keys::{PublicKey as _, SecretKey},
+    keys::PublicKey as _,
     ristretto::{RistrettoPublicKey, RistrettoSecretKey},
     tari_utilities::{ByteArray, hex::Hex},
 };
@@ -378,10 +378,6 @@ impl<'a, TSpec: WalletSdkSpec> KeyManagerApi<'a, TSpec> {
             branch,
             index: next_index,
         })
-    }
-
-    pub fn create_throwaway_nonce(&self) -> RistrettoSecretKey {
-        RistrettoSecretKey::random(&mut rand::rng())
     }
 
     pub fn get_cipher_seed_birthday_epoch(&self) -> Result<Epoch, KeyManagerApiError> {

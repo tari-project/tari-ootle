@@ -3,7 +3,7 @@
 
 mod support;
 
-use ootle_byte_type::ToByteType;
+use ootle_byte_type::{FromByteType, ToByteType};
 use tari_crypto::commitment::HomomorphicCommitmentFactory;
 use tari_engine_types::{
     confidential_output::ConfidentialOutput,
@@ -12,6 +12,8 @@ use tari_engine_types::{
     substate::{Substate, SubstateDiff, SubstateId},
 };
 use tari_ootle_common_types::{Epoch, SubstateVersion, VersionedSubstateIdRef};
+use tari_ootle_transaction::Instruction;
+use tari_ootle_wallet_crypto::kdfs::{derive_output_mask, encrypted_data_dh_kdf_aead};
 use tari_ootle_wallet_sdk::{
     apis::confidential_transfer::{ConfidentialTransferApiError, ConfidentialTransferParams, UtxoInputSelection},
     models::{BalanceChangeSource, ConfidentialOutputModel, KeyBranch, KeyId, OutputStatus},
@@ -25,6 +27,7 @@ use tari_template_lib::types::{
     SubstateOwnerRule,
     VaultId,
     access_rules::ResourceAccessRules,
+    confidential::ConfidentialWithdrawProof,
     constants::STEALTH_TARI_RESOURCE_ADDRESS,
 };
 
@@ -279,6 +282,64 @@ async fn confidential_transfer_releases_lock_on_dry_run_and_keeps_timed_unlinked
         .unwrap();
     assert!(held.timeout_at.is_some(), "expected a timed lock");
     assert_eq!(held.transaction_id, None, "lock must not be linked before submission");
+}
+
+#[tokio::test]
+async fn confidential_transfer_output_has_the_derived_mask() {
+    let test = Test::new();
+    let sdk = test.sdk();
+    let destination_keys = sdk.key_manager_api().derive_account_address(1).unwrap();
+    let destination = sdk
+        .accounts_api()
+        .create_account(Some("destination"), false, destination_keys)
+        .unwrap();
+    let resource_address = add_revealed_confidential_vault(&test);
+
+    let amount = 250u64;
+    let transfer = sdk
+        .confidential_transfer_api()
+        .transfer(ConfidentialTransferParams {
+            from_account: Test::test_account_address(),
+            input_selection: UtxoInputSelection::RevealedOnly,
+            amount: amount.into(),
+            destination_address: destination.address().clone(),
+            resource_address,
+            max_fee: 100,
+            output_to_revealed: false,
+            proof_from_resource: None,
+            memo: None,
+            max_epoch: Epoch(10),
+            is_dry_run: false,
+        })
+        .await
+        .unwrap();
+    let proof: ConfidentialWithdrawProof = transfer
+        .transaction
+        .instructions()
+        .iter()
+        .find_map(|instruction| match instruction {
+            Instruction::CallMethod { method, args, .. } if &**method == "withdraw_confidential" => {
+                args[1].as_literal_bytes()
+            },
+            _ => None,
+        })
+        .map(|bytes| tari_bor::decode(bytes).unwrap())
+        .expect("a confidential transfer withdraws with a proof");
+    let output = proof
+        .output_proof
+        .output
+        .expect("the transfer pays a confidential output");
+
+    let view_key = sdk.key_manager_api().get_key(destination.view_only_key_id()).unwrap();
+    let encryption_key = encrypted_data_dh_kdf_aead(
+        &view_key.secret,
+        &output.sender_public_nonce.try_from_byte_type().unwrap(),
+    );
+    let mask = derive_output_mask(sdk.network(), &encryption_key, amount, &resource_address);
+    assert_eq!(
+        output.commitment,
+        get_commitment_factory().commit_value(&mask, amount).to_byte_type()
+    );
 }
 
 #[tokio::test]

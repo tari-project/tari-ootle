@@ -12,6 +12,7 @@ use tari_crypto::{
 use tari_engine_types::{Utxo, UtxoOutput, crypto::OutputBody};
 use tari_ootle_address::RistrettoOotleAddress;
 use tari_ootle_common_types::{Epoch, optional::Optional};
+use tari_ootle_wallet_crypto::kdfs::{derive_output_mask, encrypted_data_dh_kdf_aead};
 use tari_ootle_wallet_sdk::{
     apis::accounts::AccountsApiError,
     crypto::{memo::Memo, pay_to::PayTo},
@@ -27,7 +28,7 @@ use tari_template_lib::types::{
     stealth::SpendAuthorization,
 };
 
-use crate::support::{PanicNetworkInterface, Test};
+use crate::support::{PanicNetworkInterface, Test, resource_address_from_seed};
 
 /// A sender wallet and a watch wallet holding the cold wallet's account 0 as a view-only account.
 struct ViewOnlyTest {
@@ -147,6 +148,36 @@ fn view_only_account_decrypts_incoming_stealth_output() {
     assert_eq!(sender_account_key, sender_address.account_key.to_byte_type().as_bytes());
     assert_eq!(sender_view_key, sender_address.view_only_key.to_byte_type().as_bytes());
     assert_eq!(destination_tag, b"bridge-uuid");
+}
+
+#[test]
+fn created_stealth_output_has_the_derived_mask() {
+    let test = setup();
+    let sender = test.sender.sdk();
+    let resource_address = resource_address_from_seed(9);
+    let output = sender
+        .stealth_outputs_api()
+        .create_output_witness(
+            &test.cold_address,
+            1234,
+            &resource_address,
+            None,
+            None,
+            PayTo::StealthPublicKey,
+        )
+        .unwrap();
+
+    let view_key = test
+        .watch
+        .sdk()
+        .key_manager_api()
+        .get_key(test.account.view_only_key_id())
+        .unwrap();
+    let encryption_key = encrypted_data_dh_kdf_aead(&view_key.secret, &output.witness.sender_public_nonce);
+    assert_eq!(
+        output.witness.mask,
+        derive_output_mask(sender.network(), &encryption_key, 1234, &resource_address)
+    );
 }
 
 #[test]

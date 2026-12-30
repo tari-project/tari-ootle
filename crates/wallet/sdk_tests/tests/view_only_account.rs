@@ -28,7 +28,7 @@ use tari_template_lib::types::{
     stealth::SpendAuthorization,
 };
 
-use crate::support::{PanicNetworkInterface, Test, resource_address_from_seed};
+use crate::support::{PanicNetworkInterface, Test};
 
 /// A sender wallet and a watch wallet holding the cold wallet's account 0 as a view-only account.
 struct ViewOnlyTest {
@@ -154,13 +154,12 @@ fn view_only_account_decrypts_incoming_stealth_output() {
 fn created_stealth_output_has_the_derived_mask() {
     let test = setup();
     let sender = test.sender.sdk();
-    let resource_address = resource_address_from_seed(9);
     let output = sender
         .stealth_outputs_api()
         .create_output_witness(
             &test.cold_address,
             1234,
-            &resource_address,
+            &STEALTH_TARI_RESOURCE_ADDRESS,
             None,
             None,
             PayTo::StealthPublicKey,
@@ -176,7 +175,7 @@ fn created_stealth_output_has_the_derived_mask() {
     let encryption_key = encrypted_data_dh_kdf_aead(&view_key.secret, &output.witness.sender_public_nonce);
     assert_eq!(
         output.witness.mask,
-        derive_output_mask(sender.network(), &encryption_key, 1234, &resource_address)
+        derive_output_mask(sender.network(), &encryption_key, 1234)
     );
 }
 

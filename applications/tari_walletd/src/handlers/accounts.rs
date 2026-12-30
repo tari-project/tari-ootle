@@ -852,14 +852,9 @@ fn build_claim_burn_transaction(
             return Err(invalid_params("max_fee", Some("fee equals or exceeds claimed amount")));
         }
 
-        let sealed = sdk.stealth_crypto_api().seal_output(
-            network,
-            &STEALTH_TARI_RESOURCE_ADDRESS,
-            final_amount,
-            view_only.public_key(),
-            &nonce,
-            Some(&memo),
-        )?;
+        let sealed =
+            sdk.stealth_crypto_api()
+                .seal_output(network, final_amount, view_only.public_key(), &nonce, Some(&memo))?;
 
         let output_witness = StealthOutputWitness {
             witness: OutputWitness {
@@ -4337,7 +4332,6 @@ mod claim_burn_fee_tests {
                 Network::LocalNet,
                 &encrypted_data_dh_kdf_aead(view_key.secret(), &public_nonce),
                 CLAIMED_VALUE - fee,
-                &STEALTH_TARI_RESOURCE_ADDRESS,
             );
             assert_eq!(*decrypted.mask(), derived_mask);
         }

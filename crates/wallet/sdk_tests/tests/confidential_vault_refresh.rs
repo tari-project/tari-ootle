@@ -156,14 +156,7 @@ fn confidential_output(
     let sealed = test
         .sdk()
         .confidential_crypto_api()
-        .seal_output(
-            test.sdk().network(),
-            &confidential_resource_address(),
-            amount,
-            view_key,
-            &nonce,
-            None,
-        )
+        .seal_output(test.sdk().network(), amount, view_key, &nonce, None)
         .unwrap();
     let commitment = get_commitment_factory()
         .commit_value(&sealed.mask, amount)

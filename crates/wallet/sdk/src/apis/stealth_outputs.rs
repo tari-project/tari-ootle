@@ -1306,7 +1306,6 @@ impl<'a, TSpec: WalletSdkSpec> StealthOutputsApi<'a, TSpec> {
         let (nonce_secret, public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
         let sealed = self.crypto_api.seal_output(
             destination.network(),
-            resource_address,
             amount,
             destination.view_only_key(),
             &nonce_secret,

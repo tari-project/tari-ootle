@@ -282,14 +282,7 @@ impl<TNetwork: WalletNetworkInterface> TestWithNetwork<TNetwork> {
         );
         let sealed = sdk
             .stealth_crypto_api()
-            .seal_output(
-                sdk.network(),
-                resource_address,
-                amount,
-                &view_public_key,
-                nonce_secret,
-                None,
-            )
+            .seal_output(sdk.network(), amount, &view_public_key, nonce_secret, None)
             .unwrap();
         let commitment = commit_range_provable_amount(&sealed.mask, amount.into())
             .unwrap()

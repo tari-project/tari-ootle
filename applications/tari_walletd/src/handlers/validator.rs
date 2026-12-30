@@ -382,14 +382,9 @@ async fn build_self_stealth_statement(
     let memo = Memo::new_message("Validator fees claimed to stealth").expect("valid memo");
     let (nonce, output_public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
 
-    let sealed = sdk.stealth_crypto_api().seal_output(
-        network,
-        &STEALTH_TARI_RESOURCE_ADDRESS,
-        stealth_amount,
-        view_only.public_key(),
-        &nonce,
-        Some(&memo),
-    )?;
+    let sealed =
+        sdk.stealth_crypto_api()
+            .seal_output(network, stealth_amount, view_only.public_key(), &nonce, Some(&memo))?;
 
     let tag = sdk.stealth_crypto_api().derive_stealth_output_tag(
         network,

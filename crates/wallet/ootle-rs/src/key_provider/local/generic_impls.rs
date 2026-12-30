@@ -240,7 +240,6 @@ fn create_output_witness(spec: Output) -> Result<StealthOutputWitness, StealthPr
     let (nonce_secret, public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
     let sealed = crypto_api.seal_output(
         destination.network(),
-        &resource_address,
         amount.get(),
         destination.view_only_key(),
         &nonce_secret,
@@ -398,7 +397,7 @@ mod tests {
             .try_from_byte_type()
             .unwrap();
         let encryption_key = kdfs::encrypted_data_dh_kdf_aead(&view_secret, &public_nonce);
-        let derived_mask = kdfs::derive_output_mask(Network::LocalNet, &encryption_key, VALUE, &resource());
+        let derived_mask = kdfs::derive_output_mask(Network::LocalNet, &encryption_key, VALUE);
         assert_eq!(agg_mask, derived_mask);
     }
 

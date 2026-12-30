@@ -53,35 +53,25 @@ pub fn encrypted_data_dh_kdf_aead(
 struct OutputMaskPreimage<'a> {
     encryption_key: &'a RistrettoSecretKey,
     amount: u64,
-    resource_address: &'a ResourceAddress,
 }
 
-/// Derives the commitment mask of an output from its `encryption_key` (see [`encrypted_data_dh_kdf_aead`]), `amount`
-/// and `resource_address`. The mask is the Blake2b-512 hash of these bytes, reduced to a scalar:
+/// Derives the commitment mask of an output from its `encryption_key` (see [`encrypted_data_dh_kdf_aead`]) and
+/// `amount`. The mask is the Blake2b-512 hash of these bytes, reduced to a scalar:
 ///
 /// ```text
 /// domain tag    u64 LE length || "com.tari.ootle.wallet.v1.output_mask_v1.n<network byte>"
 /// key           u32 LE 32 || 32 bytes
 /// amount        u64 LE
-/// resource      u64 LE CBOR tag of a resource address (131) || 32 bytes
 /// ```
 ///
 /// The hash ties the commitment to one amount, so the output can still be proven to hold that amount if discrete
-/// logarithms become computable.
+/// logarithms become computable. Every input is known before the output's resource exists, so the initial supply of a
+/// new resource takes its masks from here too.
 ///
 /// Every sender must derive the same bytes. A wrong mask still yields a spendable output, so nothing but the fixed
 /// vectors in this module's tests reveals a mistake here.
-pub fn derive_output_mask(
-    network: Network,
-    encryption_key: &RistrettoSecretKey,
-    amount: u64,
-    resource_address: &ResourceAddress,
-) -> RistrettoSecretKey {
-    let hash = output_mask_hasher64(network).kdf_digest(&OutputMaskPreimage {
-        encryption_key,
-        amount,
-        resource_address,
-    });
+pub fn derive_output_mask(network: Network, encryption_key: &RistrettoSecretKey, amount: u64) -> RistrettoSecretKey {
+    let hash = output_mask_hasher64(network).kdf_digest(&OutputMaskPreimage { encryption_key, amount });
     RistrettoSecretKey::from_uniform_bytes(hash.as_ref())
         .expect("Blake2b<U64> produces 64 bytes which is valid uniform input")
 }
@@ -333,15 +323,10 @@ mod tests {
         assert_ne!(owner, spend_auth);
     }
 
-    fn mask_inputs() -> (RistrettoSecretKey, ResourceAddress) {
-        let encryption_key = RistrettoSecretKey::from_uniform_bytes(&[7u8; 64]).unwrap();
-        (encryption_key, ResourceAddress::from_array([0xab; 32]))
-    }
-
     /// The masks in this test are computed by an independent implementation of the documented hash.
     #[test]
     fn output_mask_matches_fixed_vectors() {
-        let (key, resource) = mask_inputs();
+        let key = RistrettoSecretKey::from_uniform_bytes(&[7u8; 64]).unwrap();
         assert_eq!(
             hex(&key),
             "4f88a4e6ee89448a694f7179f940d53667327ad213e971c918e18c27679f6e05"
@@ -350,25 +335,25 @@ mod tests {
             (
                 Network::MainNet,
                 0,
-                "c6f691d8f65b9896e7cbff97471b5339c36420f5fe89a87dff0f3019887d9701",
+                "07ab79c88187f3a5f2da9b38589253ffc356b0a3a4240cb10bf5bf7252985908",
             ),
             (
                 Network::MainNet,
                 1_000_000,
-                "8f486dc41d931b2d75ee119fac3d38f537468590fc1686994be46d89259e4e0e",
+                "99c32e3bb524a41ee5f0dbb880fe8d5c90fa49d0f1f91d36189eeb7b68ff0604",
             ),
             (
                 Network::Esmeralda,
                 1_000_000,
-                "848602c6209a9fe31b777ebb55ea11093f8bed235e91bc907814f0f46b582401",
+                "009ca83f5006cf7f44e703ea67a0128f0cd293b6169f68d94cd7ac4807b76c0c",
             ),
             (
                 Network::LocalNet,
                 u64::MAX,
-                "184bbd183aa283912473f7b5b55e7559f63bdde1f5844534ec0491527bb15a0c",
+                "4a9c920ce19c0969ebf6bcfce30e105c4e9e45f4688bf0ece8ab33439d6aa308",
             ),
         ] {
-            assert_eq!(hex(&derive_output_mask(network, &key, amount, &resource)), expected);
+            assert_eq!(hex(&derive_output_mask(network, &key, amount)), expected);
         }
     }
 
@@ -378,15 +363,13 @@ mod tests {
 
     #[test]
     fn output_mask_binds_every_input() {
-        let (key, resource) = mask_inputs();
-        let mask = derive_output_mask(Network::LocalNet, &key, 100, &resource);
+        let key = RistrettoSecretKey::from_uniform_bytes(&[7u8; 64]).unwrap();
+        let mask = derive_output_mask(Network::LocalNet, &key, 100);
         let (other_key, _) = create_key_pair();
-        let other_resource = ResourceAddress::from_array([0xac; 32]);
 
-        assert_eq!(mask, derive_output_mask(Network::LocalNet, &key, 100, &resource));
-        assert_ne!(mask, derive_output_mask(Network::Esmeralda, &key, 100, &resource));
-        assert_ne!(mask, derive_output_mask(Network::LocalNet, &other_key, 100, &resource));
-        assert_ne!(mask, derive_output_mask(Network::LocalNet, &key, 101, &resource));
-        assert_ne!(mask, derive_output_mask(Network::LocalNet, &key, 100, &other_resource));
+        assert_eq!(mask, derive_output_mask(Network::LocalNet, &key, 100));
+        assert_ne!(mask, derive_output_mask(Network::Esmeralda, &key, 100));
+        assert_ne!(mask, derive_output_mask(Network::LocalNet, &other_key, 100));
+        assert_ne!(mask, derive_output_mask(Network::LocalNet, &key, 101));
     }
 }

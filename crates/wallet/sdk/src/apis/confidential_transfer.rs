@@ -373,7 +373,6 @@ where TSpec: WalletSdkSpec
             None
         } else {
             Some(self.create_confidential_proof_statement(
-                &params.resource_address,
                 &destination_pk,
                 params.confidential_amount(),
                 resource_view_key.clone(),
@@ -394,7 +393,6 @@ where TSpec: WalletSdkSpec
 
         let maybe_change_statement = if change_confidential_amount.is_positive() {
             let statement = self.create_confidential_proof_statement(
-                &params.resource_address,
                 &account_view_public_key,
                 change_confidential_amount,
                 resource_view_key,
@@ -493,7 +491,6 @@ where TSpec: WalletSdkSpec
 
     fn create_confidential_proof_statement(
         &self,
-        resource_address: &ResourceAddress,
         dest_public_key: &RistrettoPublicKey,
         confidential_amount: Amount,
         resource_view_key: Option<RistrettoPublicKey>,
@@ -517,14 +514,9 @@ where TSpec: WalletSdkSpec
                 })?;
 
         let (nonce, public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
-        let sealed = self.crypto_api.seal_output(
-            self.config_api.get_network()?,
-            resource_address,
-            amount,
-            dest_public_key,
-            &nonce,
-            memo,
-        )?;
+        let sealed =
+            self.crypto_api
+                .seal_output(self.config_api.get_network()?, amount, dest_public_key, &nonce, memo)?;
 
         Ok(OutputWitness {
             amount,

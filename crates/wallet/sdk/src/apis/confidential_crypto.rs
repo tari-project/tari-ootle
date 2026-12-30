@@ -18,7 +18,6 @@ use tari_ootle_wallet_crypto::{
 use tari_template_lib::types::{
     Amount,
     EncryptedData,
-    ResourceAddress,
     confidential::{ConfidentialOutputStatement, ConfidentialWithdrawProof},
     crypto::PedersenCommitmentBytes,
 };
@@ -63,14 +62,13 @@ impl ConfidentialCryptoApi {
     pub fn seal_output(
         &self,
         network: Network,
-        resource_address: &ResourceAddress,
         amount: u64,
         public_key: &RistrettoPublicKey,
         secret: &PrivateKey,
         memo: Option<&Memo>,
     ) -> Result<SealedOutput, ConfidentialCryptoApiError> {
         let key = kdfs::encrypted_data_dh_kdf_aead(secret, public_key);
-        let sealed = seal_output(network, resource_address, amount, &key, memo)?;
+        let sealed = seal_output(network, amount, &key, memo)?;
         Ok(sealed)
     }
 

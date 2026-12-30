@@ -93,12 +93,11 @@ mod encrypted_data {
     fn it_encrypts_then_decrypts() {
         let api = StealthCryptoApi;
         let amount = 123456u64;
-        let resource_address = resource_address_from_seed(123);
         let (k1, p1) = random_keypair();
         let (k2, p2) = random_keypair();
         let memo = Memo::new_message("Hello, world!").unwrap();
         let sealed = api
-            .seal_output(Network::Esmeralda, &resource_address, amount, &p2, &k1, Some(&memo))
+            .seal_output(Network::Esmeralda, amount, &p2, &k1, Some(&memo))
             .unwrap();
         let commitment = get_commitment_factory()
             .commit_value(&sealed.mask, amount)
@@ -111,12 +110,7 @@ mod encrypted_data {
         assert_eq!(decrypted.value(), amount);
         assert_eq!(decrypted.mask().as_bytes(), sealed.mask.as_bytes());
         assert_eq!(decrypted.memo(), Some(&memo));
-        let derived_mask = derive_output_mask(
-            Network::Esmeralda,
-            &api.derive_encrypted_data_key(&p1, &k2),
-            amount,
-            &resource_address,
-        );
+        let derived_mask = derive_output_mask(Network::Esmeralda, &api.derive_encrypted_data_key(&p1, &k2), amount);
         assert_eq!(*decrypted.mask(), derived_mask);
     }
 }

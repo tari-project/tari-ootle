@@ -335,7 +335,7 @@ async fn confidential_transfer_output_has_the_derived_mask() {
         &view_key.secret,
         &output.sender_public_nonce.try_from_byte_type().unwrap(),
     );
-    let mask = derive_output_mask(sdk.network(), &encryption_key, amount, &resource_address);
+    let mask = derive_output_mask(sdk.network(), &encryption_key, amount);
     assert_eq!(
         output.commitment,
         get_commitment_factory().commit_value(&mask, amount).to_byte_type()

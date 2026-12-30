@@ -147,14 +147,7 @@ pub fn create_stealth_output_witness(params: CreateStealthOutputWitnessParams<'_
 
     let crypto = StealthCryptoApi::new();
     let sealed = crypto
-        .seal_output(
-            network,
-            &resource_address,
-            params.amount,
-            &view_key,
-            &nonce_secret,
-            memo.as_ref(),
-        )
+        .seal_output(network, params.amount, &view_key, &nonce_secret, memo.as_ref())
         .map_err(|e| OotleWasmError::Stealth(e.to_string()))?;
 
     let auth = pay_to_output_authorization(&pay_to, || {
@@ -327,7 +320,6 @@ mod tests {
         use tari_crypto::commitment::HomomorphicCommitmentFactory;
         use tari_engine_types::crypto::get_commitment_factory;
         use tari_ootle_wallet_crypto::kdfs::derive_output_mask;
-        use tari_template_lib_types::constants::STEALTH_TARI_RESOURCE_ADDRESS;
 
         let network = Network::LocalNet;
         let (account_sk, account_pk) = RistrettoPublicKey::random_keypair(&mut rand::rng());
@@ -376,7 +368,6 @@ mod tests {
             network,
             &RistrettoSecretKey::from_canonical_bytes(&encryption_key).unwrap(),
             amount,
-            &STEALTH_TARI_RESOURCE_ADDRESS,
         );
         assert_eq!(witness.witness.mask, derived_mask);
 

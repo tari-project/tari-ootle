@@ -138,14 +138,13 @@ impl StealthCryptoApi {
     pub fn seal_output(
         &self,
         network: Network,
-        resource_address: &ResourceAddress,
         amount: u64,
         public_key: &RistrettoPublicKey,
         secret: &RistrettoSecretKey,
         memo: Option<&Memo>,
     ) -> Result<SealedOutput, StealthCryptoApiError> {
         let encryption_key = kdfs::encrypted_data_dh_kdf_aead(secret, public_key);
-        let sealed = seal_output(network, resource_address, amount, &encryption_key, memo)?;
+        let sealed = seal_output(network, amount, &encryption_key, memo)?;
         Ok(sealed)
     }
 

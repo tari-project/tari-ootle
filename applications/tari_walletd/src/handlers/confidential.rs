@@ -126,7 +126,6 @@ pub async fn handle_create_transfer_proof(
         .map_err(|e| invalid_params("destination_address", Some(format!("Invalid view key: {e}"))))?;
     let sealed_output = sdk.confidential_crypto_api().seal_output(
         sdk.config_api().get_network()?,
-        &req.resource_address,
         confidential_amount,
         &destination_view_key,
         &nonce_secret,
@@ -172,7 +171,6 @@ pub async fn handle_create_transfer_proof(
         let account_view_key = sdk.key_manager_api().get_key(account.view_only_key_id())?;
         let sealed_change = sdk.confidential_crypto_api().seal_output(
             sdk.config_api().get_network()?,
-            &req.resource_address,
             change_amount_u64,
             &account_view_key.to_public_key(),
             &nonce_secret,
@@ -314,7 +312,6 @@ pub async fn handle_create_output_proof(
     let (nonce_secret, public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
     let sealed_output = sdk.confidential_crypto_api().seal_output(
         sdk.config_api().get_network()?,
-        &req.resource_address,
         req.amount,
         &destination_view_key,
         &nonce_secret,

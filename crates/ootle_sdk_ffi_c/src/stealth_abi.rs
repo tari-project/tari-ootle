@@ -717,8 +717,8 @@ pub unsafe extern "C" fn ootle_validate_stealth_transfer(
 // --- Build outputs statement ----------------------------------------------------------------------
 
 /// Builds the aggregated stealth **outputs statement** for an intent's outputs seed-reproducibly (every
-/// nonce/mask expanded from the supplied build seed), returning the statement JSON + the aggregated
-/// output mask. **Stateless — returns no handle.**
+/// nonce is expanded from the supplied build seed, and each mask is derived from the output's shared key and
+/// amount), returning the statement JSON + the aggregated output mask. **Stateless — returns no handle.**
 ///
 /// - `network` — the L1 network discriminant byte.
 /// - `intent_json` — a [`StealthTransferIntent`] carrying the `outputs` (and `revealed_output_amount`).

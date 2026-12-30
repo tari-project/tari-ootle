@@ -2,8 +2,8 @@
   "name": "stealth_transfer/revealed_output_multi",
   "schema_version": 1,
   "provenance": {
-    "core_version": "0.53.5",
-    "git_rev": "f987c537728b97c86b80eaef15a7d13a1dc094b6",
+    "core_version": "0.58.0",
+    "git_rev": "e48cb233d0bf887ee969c8c90fb14dfa92a0dfba",
     "generated_by": "ootle_sdk_core golden-vector generator"
   },
   "operation": "build_and_encode_stealth_transfer",
@@ -141,8 +141,8 @@
                             "Key": "b8c009bd4ba05ab076152b396d89a3d23653baad7b87d65bf531809b35c10d7d"
                           },
                           "output": {
-                            "commitment": "d0fd63d267f702be56b7e963941c00efb41e996b73c6ec359585ff724fee1716",
-                            "encrypted_data": "01d58d7015ffa768e8969b1ff6162f2f5f2ba07d41a4d9f20edd9834bf3ea28453e9d75b791ece45c5fee6f41070d9a917649b7a84bc36cc5232b10ebf6baa95aac1ff0c405aaf311dfe596bcde325ce",
+                            "commitment": "3ce9eaeaf07d1ca6642b8b116def224cd9d7956c6c8aeeca5d13ba5186e5471b",
+                            "encrypted_data": "2be87df9a03ad8715fbba7d48c97fbbc5f2ba07d41a4d9f20edd9834bf3ea28453e9d75b791ece452eda1e24b6f6caa389f440429b3a5da69f1a945d00b64c48b45327a4290eef45a99c03569d4b88ea",
                             "minimum_value_promise": 0,
                             "sender_public_nonce": "766314e9a2330876723fcfd4b5734552b8ef4eff821e5c6733a9ad8aab5de770",
                             "viewable_balance_proof": null
@@ -154,8 +154,8 @@
                             "Key": "0a9b07a6a7eaa9622d3fba2d6fb0557e24943568de2d27e0c826b37c0d11534f"
                           },
                           "output": {
-                            "commitment": "74f50163e8037eda676a6d704fc123b2d986679661b7df201dd570de22131637",
-                            "encrypted_data": "12adcce1606d63fc563898a69fde3e72ae473aa24b0c156476bb4e49ef84b7f5a1b7ffaa9860968cc2440eef268eb802d6e4f029344da32ad9d6cba81399de59c0105c19c974e2a793590646afc322a6",
+                            "commitment": "7aa09da9ed31b5ad8bd959bc2c40624005363387973b319177598e59387c0b2e",
+                            "encrypted_data": "97e6a566b8b7e06001c766b9dd0d2aebae473aa24b0c156476bb4e49ef84b7f5a1b7ffaa9860968c89d89af2d935a51f7d3710f718ca95c03b29f91516b29c018db60872a06ab3c649fad4de6314b02c",
                             "minimum_value_promise": 0,
                             "sender_public_nonce": "56dbfd92f5dc4537f8d6e907a8583221e523a1dbeb9483338ce621465658bf5a",
                             "viewable_balance_proof": null

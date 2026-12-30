@@ -2,8 +2,8 @@
   "name": "stealth_outputs_statement/single_output_with_view_key",
   "schema_version": 1,
   "provenance": {
-    "core_version": "0.47.0",
-    "git_rev": "4096f43913407b2ffe5ef8e44d821683bcf8b58b",
+    "core_version": "0.58.0",
+    "git_rev": "e48cb233d0bf887ee969c8c90fb14dfa92a0dfba",
     "generated_by": "ootle_sdk_core golden-vector generator"
   },
   "operation": "build_stealth_outputs_statement",
@@ -56,8 +56,8 @@
             "Key": "9cb3c5485d60a2ba6726e339839f26acd9a7ff8046b973197f52a566f1d2060c"
           },
           "output": {
-            "commitment": "5870524c140fed48f8366a778bf15c08e8ac5d206c458d13c69d663a9fdd8f34",
-            "encrypted_data": "450c38428f19a2296117166ec2cafa53bad0666b7218d1f9951d6c5db09600c160fb6247a1b22d35308856b1527ef9f6292c1ede5644f96c7bd1d6eb4034a9d65ffc45ca1e5f3f4d80b173046352d623",
+            "commitment": "a8df1b7965c1438cc4c9c66e38035db0948419e31718a53a44f030d0416e970d",
+            "encrypted_data": "1ec1a3c3207759e0d43bd745126fd51cbad0666b7218d1f9951d6c5db09600c160fb6247a1b22d357644f6ec5e37e0c72a1d6e847df195c3b7de9bb26ae1d9625bcbb445aec82110629f04681f357f1d",
             "minimum_value_promise": 0,
             "sender_public_nonce": "c809525257ae273a5d94e07198d531dd18cd75584d7508052be8762fcbec8e32",
             "viewable_balance_proof": {
@@ -66,9 +66,9 @@
               "elgamal_encrypted": "e4b216a5b1cc15530886d55bf82757f32edb79b62c89e2cdba96f68254a84b46",
               "elgamal_public_nonce": "020e6bc34af0f810995186188540324f3f75c2e1f28945781a35326db3258b4c",
               "r_prime": "44253e756155382532e5630bf00de6a577f936dfb06359adf433ee55d416c215",
-              "s_m": "f5c84f92d120f288aadccf74e91db715566a744e6877fa6e5e827b4e14b86f0c",
-              "s_r": "9cbeb6f78219beddfe05bdd151db4096918f24d501a0cc326753ed104f874f0e",
-              "s_v": "a7656fcafe8f5f97c49899eeaf97ad6c7e5129f61f098a31b5930d7a2a95d402"
+              "s_m": "9bcdfeacc32905518c532944ba2e5965b6ef6378dded8c97f5691ae236ccde01",
+              "s_r": "2ba5d6446ee66cad64c6f4b4297bb2655c5336d5f7f06903fd2c1fca18ad020b",
+              "s_v": "71e51064a36653d23ebb87b78840e8dea89ce255fdc1d913e84a47e9acd6aa09"
             }
           },
           "tag": 372632453
@@ -76,6 +76,6 @@
       ],
       "revealed_output": null
     },
-    "aggregated_output_mask": "1ac8fb104c30df1801da6093e08c1bef6f3eb8ef98e5479e3e674a1f1fea420b"
+    "aggregated_output_mask": "7f7f2dbf1562c4f0b1b14a9ac3f7a052f3955a1f2b0d13feac89500f7eb53d02"
   }
 }

@@ -26,9 +26,9 @@
 //! comparison: the statement validates cryptographically via `validate_stealth_outputs_statement`, and
 //! the deterministic fields are compared structurally.
 //!
-//! Everything that **can** be made deterministic is: the commitment mask and sender nonce are
-//! injected directly, and the AEAD nonce + the four ElGamal/ZK nonces are threaded through the
-//! additive seeded seams added to `tari_ootle_wallet_crypto`
+//! Everything that **can** be made deterministic is: the sender nonce is injected directly, the
+//! commitment mask is derived from it and the amount, and the AEAD nonce + the four ElGamal/ZK nonces are threaded
+//! through the additive seeded seams added to `tari_ootle_wallet_crypto`
 //! ([`encrypt_data_with_nonce`](tari_ootle_wallet_crypto::encrypted_data::encrypt_data_with_nonce),
 //! [`generate_elgamal_viewable_balance_proof_seeded`](tari_ootle_wallet_crypto::viewable_balance_proof::generate_elgamal_viewable_balance_proof_seeded)).
 //! So `commitment`, `sender_public_nonce`, `encrypted_data`, `auth`, `tag`, and
@@ -82,7 +82,7 @@ fn parse_public_key(bytes: &[u8]) -> Result<RistrettoPublicKey, OotleSdkError> {
     RistrettoPublicKey::from_canonical_bytes(bytes).map_err(|e| OotleSdkError::Key(format!("invalid public key: {e}")))
 }
 
-/// Parses a boundary secret scalar (mask/nonce) into the internal [`RistrettoSecretKey`].
+/// Parses a boundary secret scalar into the internal [`RistrettoSecretKey`].
 fn parse_secret(bytes: &[u8]) -> Result<RistrettoSecretKey, OotleSdkError> {
     RistrettoSecretKey::from_canonical_bytes(bytes)
         .map_err(|e| OotleSdkError::Key(format!("invalid secret scalar: {e}")))
@@ -102,8 +102,8 @@ fn to_internal_memo(memo: &StealthMemo) -> Result<Memo, OotleSdkError> {
 
 /// Builds a single stealth output witness from its spec and one pinned [`PerOutputEntropy`] slice.
 ///
-/// The mask, sender nonce, and AEAD nonce are **injected** from the entropy slice rather than drawn
-/// from an RNG, so this calls **no** RNG.
+/// The sender nonce and AEAD nonce are **injected** from the entropy slice rather than drawn from an RNG,
+/// and the mask is derived from the sender nonce and the amount, so this calls **no** RNG.
 ///
 /// `per_entropy.elgamal_nonce` / `zk_nonces` are not consumed here — the ElGamal viewable-balance
 /// proof is built by the statement builder (which threads them) so that the `resource_view_key`
@@ -133,7 +133,6 @@ pub fn build_stealth_output_witness(
         .map(|k| parse_public_key(k.as_bytes()))
         .transpose()?;
 
-    let mask = parse_secret(per_entropy.mask.as_bytes())?;
     let nonce_secret = parse_secret(per_entropy.sender_nonce.as_bytes())?;
     let public_nonce = RistrettoPublicKey::from_secret_key(&nonce_secret);
 
@@ -145,9 +144,10 @@ pub fn build_stealth_output_witness(
     let mut aead_nonce = [0u8; EncryptedData::SIZE_NONCE];
     aead_nonce.copy_from_slice(&aead_full[..EncryptedData::SIZE_NONCE]);
 
-    // Derive the AEAD key exactly as `StealthCryptoApi::seal_output`, but route through the
+    // Derive the AEAD key and mask exactly as `StealthCryptoApi::seal_output`, but route through the
     // seeded `encrypt_data_with_nonce` so the injected nonce is honored.
     let encryption_key = kdfs::encrypted_data_dh_kdf_aead(&nonce_secret, &view_key);
+    let mask = kdfs::derive_output_mask(internal_network, &encryption_key, output_spec.amount);
     let encrypted_data = encrypt_data_with_nonce(
         output_spec.amount,
         &mask,
@@ -387,7 +387,6 @@ mod tests {
 
     fn per_entropy(base: u8, with_view: bool) -> PerOutputEntropy {
         PerOutputEntropy {
-            mask: secret(base),
             sender_nonce: secret(base + 1),
             aead_nonce: secret(base + 2),
             elgamal_nonce: with_view.then(|| secret(base + 3)),
@@ -564,14 +563,18 @@ mod tests {
         .unwrap();
         assert_eq!(decrypted.value(), amount);
         assert_eq!(decrypted.mask().as_bytes(), witness.witness.mask.as_bytes());
+        assert_eq!(
+            witness.witness.mask,
+            kdfs::derive_output_mask(InternalNetwork::LocalNet, &encryption_key, amount)
+        );
     }
 
     // --- Seed entry-point: anti-leak + reproducibility + rails -----------------------------------
 
     /// A multi-output view-key build derives a **distinct per-output `x_m`** for each output (the
     /// commitment-mask ZK nonce). Cross-output reuse — the leak path `mask = (s_m − s_m')/(e − e')` —
-    /// is therefore structurally impossible: the two outputs' masks are independent seed derivations
-    /// bound to the output index.
+    /// is therefore structurally impossible: each output's mask derives from its own
+    /// sender nonce, which is bound to the output index.
     #[test]
     fn two_view_key_outputs_use_distinct_per_output_zk_nonces() {
         let seed = BuildSeed::from_array([0x5e; 32]);

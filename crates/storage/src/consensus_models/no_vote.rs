@@ -5,6 +5,7 @@ use tari_consensus_types::{BlockId, Decision};
 use tari_ootle_common_types::{Epoch, ShardGroup, ValidatorSetHash, displayable::Displayable};
 use tari_ootle_transaction::TransactionId;
 use tari_sidechain::FixedHash;
+use tari_template_lib_types::Hash32;
 
 use crate::consensus_models::{LockedEpoch, TransactionPoolStage};
 
@@ -65,6 +66,27 @@ pub enum NoVoteReason {
         transaction_id: TransactionId,
         fee_intent_only: bool,
         execution_fee_intent_only: bool,
+    },
+    #[error(
+        "The leader proposed that transaction {transaction_id} executes to outcome {}, but this node executes it to {}",
+        proposed.display(),
+        local.display()
+    )]
+    OutcomeDisagreement {
+        transaction_id: TransactionId,
+        local: Option<Hash32>,
+        proposed: Option<Hash32>,
+    },
+    #[error(
+        "The shard groups involved in transaction {transaction_id} agree on outcome {}, but the execution this node \
+         holds for it has outcome {}",
+        agreed.display(),
+        executed.display()
+    )]
+    OutcomeExecutionMismatch {
+        transaction_id: TransactionId,
+        agreed: Option<Hash32>,
+        executed: Option<Hash32>,
     },
     #[error("Leader fee disagreement")]
     LeaderFeeDisagreement,
@@ -226,6 +248,8 @@ impl NoVoteReason {
             Self::FeeDisagreement => "FeeDisagreement",
             Self::FeeIntentOnlyDisagreement { .. } => "FeeIntentOnlyDisagreement",
             Self::FeeIntentExecutionMismatch { .. } => "FeeIntentExecutionMismatch",
+            Self::OutcomeDisagreement { .. } => "OutcomeDisagreement",
+            Self::OutcomeExecutionMismatch { .. } => "OutcomeExecutionMismatch",
             Self::LeaderFeeDisagreement => "LeaderFeeDisagreement",
             Self::TotalExhaustBurnDisagreement => "TotalExhaustBurnDisagreement",
             Self::NoLeaderFee => "NoLeaderFee",

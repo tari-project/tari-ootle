@@ -32,6 +32,7 @@ use tari_ootle_storage::consensus_models::{
     TransactionPoolStage,
 };
 use tari_ootle_transaction::TransactionId;
+use tari_template_lib_types::Hash32;
 
 use crate::{
     codecs::{BlockIdCodec, BytesCodec, DefaultCodec, EpochCodec, KeyPrefix, NumberCodec, TransactionIdCodec},
@@ -68,6 +69,8 @@ pub struct TransactionPoolStateUpdateData {
     pub exhaust_burn: u64,
     #[n(12)]
     pub fee_intent_only: bool,
+    #[n(13)]
+    pub outcome_hash: Option<Hash32>,
 }
 
 impl TransactionPoolStateUpdateData {
@@ -76,6 +79,7 @@ impl TransactionPoolStateUpdateData {
         other.set_transaction_fee(self.transaction_fee);
         other.set_exhaust_burn(self.exhaust_burn);
         other.set_fee_intent_only(self.fee_intent_only);
+        other.set_outcome_hash(self.outcome_hash);
         if let Some(leader_fee) = self.leader_fee {
             other.set_leader_fee(leader_fee);
         } else {

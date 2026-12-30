@@ -13,4 +13,5 @@ export type AbortReason =
   | "ValidityWindowTooLong"
   | "InputPledgeTooLarge"
   | "GovernanceCallAfterPinnedEpoch"
-  | "InputLoadTooLarge";
+  | "InputLoadTooLarge"
+  | "ExecutionOutcomeMismatch";

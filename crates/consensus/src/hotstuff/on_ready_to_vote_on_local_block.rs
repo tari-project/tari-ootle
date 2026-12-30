@@ -1225,6 +1225,7 @@ mod tests {
                 0,
                 0,
                 false,
+                None,
             )
         }
 
@@ -1643,7 +1644,7 @@ mod tests {
             SignerBitmap,
         };
         use tari_state_store_rocksdb::{DatabaseOptions, RocksDbStateStore};
-        use tari_template_lib_types::{ComponentAddress, crypto::SchnorrSignatureBytes};
+        use tari_template_lib_types::{ComponentAddress, Hash32, crypto::SchnorrSignatureBytes};
         use tempfile::TempDir;
 
         use super::*;
@@ -1730,7 +1731,7 @@ mod tests {
                     catch_up_page_bytes: crate::hotstuff::DEFAULT_CATCH_UP_PAGE_BYTES,
                 };
                 let (tx_events, _rx_events) = broadcast::channel(16);
-                let manager = ConsensusTransactionManager::new(NoopExecutor, 2160, usize::MAX, usize::MAX);
+                let manager = ConsensusTransactionManager::new(NoopExecutor, NETWORK, 2160, usize::MAX, usize::MAX);
                 let voter = OnReadyToVoteOnLocalBlock::new(
                     RistrettoPublicKey::default(),
                     config,
@@ -1843,6 +1844,7 @@ mod tests {
                 leader_fee: None,
                 fee_intent_only: false,
                 locked_epoch: fixture.genesis.to_locked_epoch(),
+                outcome_hash: None,
             };
             let block_1 = fixture.make_block(
                 &fixture.genesis,
@@ -2169,6 +2171,7 @@ mod tests {
                 .insert_output(substate_id_in(foreign_sg), SubstateVersion::ZERO)
                 .set_prepare_qc(PcId::zero());
 
+            let outcome_hash = Hash32::from_array([9; 32]);
             let foreign_accept_atom = MultiShardAtom {
                 id: tx_id,
                 decision: Decision::Commit,
@@ -2177,6 +2180,7 @@ mod tests {
                 leader_fee: None,
                 fee_intent_only: true,
                 locked_epoch: fixture.genesis.to_locked_epoch(),
+                outcome_hash: Some(outcome_hash),
             };
             let foreign_proposal = foreign_proposal_record_with_commands(foreign_sg, vec![CommandOrHash::Command(
                 Command::LocalAccept(foreign_accept_atom),
@@ -2205,6 +2209,7 @@ mod tests {
                     let mut rec = tx.transaction_pool_get_all(1)?.pop().unwrap();
                     rec.update_locked_epoch(fixture.genesis.to_locked_epoch());
                     rec.set_leader_fee(LeaderFee::default());
+                    rec.set_outcome_hash(Some(outcome_hash));
                     rec.set_pending_stage(Some(TransactionPoolStage::LocalAccepted));
                     rec.set_ready(false);
                     tx.transaction_pool_add_pending_update(
@@ -2231,10 +2236,10 @@ mod tests {
                         logs: vec![],
                         fee_receipt: FeeReceipt::default(),
                     };
-                    TransactionExecution::new(result, vec![], vec![])
-                        .with_fee_intent_fallback(Some(fallback))
-                        .for_block(block_1.as_leaf(), tx_id)
-                        .insert_if_required(tx)?;
+                    let mut execution =
+                        TransactionExecution::new(result, vec![], vec![]).with_fee_intent_fallback(Some(fallback));
+                    execution.outcome_hash = Some(outcome_hash);
+                    execution.for_block(block_1.as_leaf(), tx_id).insert_if_required(tx)?;
                     foreign_proposal.save(tx)?;
                     Ok::<_, HotStuffError>(())
                 })
@@ -2252,6 +2257,7 @@ mod tests {
                 leader_fee: Some(LeaderFee::default()),
                 fee_intent_only: true,
                 locked_epoch: fixture.genesis.to_locked_epoch(),
+                outcome_hash: Some(outcome_hash),
             };
             let block_2 = fixture.make_block(
                 &block_1,
@@ -2306,6 +2312,7 @@ mod tests {
                 leader_fee: None,
                 fee_intent_only: false,
                 locked_epoch: fixture.genesis.to_locked_epoch(),
+                outcome_hash: None,
             };
             let foreign_proposal = foreign_proposal_record_with_commands(foreign_sg, vec![CommandOrHash::Command(
                 Command::LocalAccept(foreign_abort_atom),
@@ -2356,6 +2363,7 @@ mod tests {
                 leader_fee: None,
                 fee_intent_only: false,
                 locked_epoch: fixture.genesis.to_locked_epoch(),
+                outcome_hash: None,
             };
             let block_2 = fixture.make_block(
                 &block_1,

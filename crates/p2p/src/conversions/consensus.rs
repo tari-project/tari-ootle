@@ -863,6 +863,7 @@ impl From<&MultiShardAtom> for proto::consensus::MultiShardAtom {
             leader_fee: value.leader_fee.as_ref().map(|a| a.into()),
             fee_intent_only: value.fee_intent_only,
             locked_epoch: Some((&value.locked_epoch).into()),
+            outcome_hash: value.outcome_hash.map(|hash| hash.as_slice().to_vec()),
         }
     }
 }
@@ -912,6 +913,11 @@ impl TryFrom<proto::consensus::MultiShardAtom> for MultiShardAtom {
                 .locked_epoch
                 .ok_or_else(|| anyhow!("locked epoch not provided"))?
                 .try_into()?,
+            outcome_hash: value
+                .outcome_hash
+                .map(Hash32::try_from)
+                .transpose()
+                .context("MultiShardAtom::outcome_hash")?,
         })
     }
 }
@@ -1048,6 +1054,7 @@ impl From<AbortReason> for proto::consensus::AbortReason {
             AbortReason::InputPledgeTooLarge => Self::InputPledgeTooLarge,
             AbortReason::GovernanceCallAfterPinnedEpoch => Self::GovernanceCallAfterPinnedEpoch,
             AbortReason::InputLoadTooLarge => Self::InputLoadTooLarge,
+            AbortReason::ExecutionOutcomeMismatch => Self::ExecutionOutcomeMismatch,
         }
     }
 }
@@ -1071,6 +1078,7 @@ impl TryFrom<proto::consensus::AbortReason> for AbortReason {
             proto::consensus::AbortReason::InputPledgeTooLarge => Ok(Self::InputPledgeTooLarge),
             proto::consensus::AbortReason::GovernanceCallAfterPinnedEpoch => Ok(Self::GovernanceCallAfterPinnedEpoch),
             proto::consensus::AbortReason::InputLoadTooLarge => Ok(Self::InputLoadTooLarge),
+            proto::consensus::AbortReason::ExecutionOutcomeMismatch => Ok(Self::ExecutionOutcomeMismatch),
         }
     }
 }
@@ -1678,6 +1686,7 @@ mod tests {
                     Hash32::from_array([seed; 32]),
                     ExhaustBurnRate::try_new(500).unwrap(),
                 ),
+                outcome_hash: Some(Hash32::from_array([seed; 32])),
             })
         }
 

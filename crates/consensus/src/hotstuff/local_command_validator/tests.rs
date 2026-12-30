@@ -39,6 +39,7 @@ use tari_ootle_common_types::{
     VotePower,
     committee::CommitteeInfo,
     derive_fee_pool_address,
+    hashing::hash_execution_outcome,
 };
 use tari_ootle_storage::{
     EpochCleanupStep,
@@ -79,6 +80,7 @@ use tari_state_store_rocksdb::{DatabaseOptions, RocksDbStateStore};
 use tari_template_lib_types::{
     ComponentAddress,
     EntityId,
+    Hash32,
     ObjectKey,
     SubstateOwnerRule,
     TransactionReceiptAddress,
@@ -220,15 +222,7 @@ impl BlockTransactionExecutor<TestStore> for ScriptedExecutor {
             diff.up(id.clone(), component(SubstateVersion::ZERO));
             outputs.push(VersionedSubstateId::new(id, SubstateVersion::ZERO));
         }
-        let receipt_substate = Substate::new(SubstateVersion::ZERO, TransactionReceipt {
-            outcome: FinalizeOutcome::Commit,
-            diff_summary: Default::default(),
-            fee_withdrawals: Default::default(),
-            events: Default::default(),
-            fee_receipt: fee_receipt(),
-            epoch: Epoch::zero(),
-            intent_commitment: transaction.calculate_intent_commitment(),
-        });
+        let receipt_substate = receipt_substate(transaction);
         diff.up(receipt.clone(), receipt_substate.clone());
         outputs.push(VersionedSubstateId::new(receipt.clone(), SubstateVersion::ZERO));
         let fee_intent = script.fee_intent.then(|| {
@@ -246,6 +240,19 @@ impl BlockTransactionExecutor<TestStore> for ScriptedExecutor {
         let result = execute_result(transaction, TransactionResult::Accept(diff));
         Ok(TransactionExecution::new(result, inputs, outputs).with_fee_intent_fallback(fee_intent))
     }
+}
+
+/// The receipt the scripted engine creates when it commits `transaction`.
+fn receipt_substate(transaction: &Transaction) -> Substate {
+    Substate::new(SubstateVersion::ZERO, TransactionReceipt {
+        outcome: FinalizeOutcome::Commit,
+        diff_summary: Default::default(),
+        fee_withdrawals: Default::default(),
+        events: Default::default(),
+        fee_receipt: fee_receipt(),
+        epoch: Epoch::zero(),
+        intent_commitment: transaction.calculate_intent_commitment(),
+    })
 }
 
 /// A fully-paid fee receipt in which [FEE] is the leader's share, with a 5% burn on top.
@@ -359,7 +366,7 @@ impl Replica {
         let executor = ScriptedExecutor::default();
         let replica = Self {
             store,
-            manager: ConsensusTransactionManager::new(executor.clone(), 2160, usize::MAX, usize::MAX),
+            manager: ConsensusTransactionManager::new(executor.clone(), NETWORK, 2160, usize::MAX, usize::MAX),
             executor,
             committee: CommitteeInfo::new(
                 NUM_PRESHARDS,
@@ -530,6 +537,20 @@ impl Replica {
     /// Pins a pooled transaction to `locked_epoch` in a pending update at the parent block, as processing a foreign
     /// proposal does.
     fn pin_in_parent(&self, id: &TransactionId, locked_epoch: LockedEpoch) {
+        self.update_in_parent(id, |rec| {
+            rec.update_locked_epoch(locked_epoch);
+        });
+    }
+
+    /// Records in a pending update at the parent block that another shard group accepted a pooled transaction with
+    /// `outcome_hash`, as processing a foreign proposal does.
+    fn record_outcome_in_parent(&self, id: &TransactionId, outcome_hash: Hash32) {
+        self.update_in_parent(id, |rec| {
+            assert!(rec.record_outcome_hash(outcome_hash));
+        });
+    }
+
+    fn update_in_parent(&self, id: &TransactionId, update: impl FnOnce(&mut TransactionPoolRecord)) {
         let parent = self.parent.as_leaf();
         self.store
             .with_write_tx(|tx| {
@@ -538,7 +559,7 @@ impl Replica {
                     .into_iter()
                     .find(|rec| rec.id() == id)
                     .unwrap();
-                rec.update_locked_epoch(locked_epoch);
+                update(&mut rec);
                 tx.transaction_pool_add_pending_update(&parent, &TransactionPoolStatusUpdate::new(rec, false))
             })
             .unwrap();
@@ -1621,6 +1642,7 @@ mod local_prepare {
             leader_fee: None,
             fee_intent_only: false,
             locked_epoch: replica.candidate.to_locked_epoch(),
+            outcome_hash: None,
         })]);
 
         assert!(
@@ -1669,6 +1691,31 @@ mod local_prepare {
             "{:?}",
             evaluation.no_vote
         );
+    }
+
+    #[test]
+    fn a_different_outcome_is_refused() {
+        let (replica, id) = executing_cross_shard();
+        let honest = multishard_atom(&replica.honest_new_multishard_command(&id));
+        assert!(honest.outcome_hash.is_some());
+
+        for outcome_hash in [None, Some(Hash32::from_array([9; 32]))] {
+            let atom = MultiShardAtom {
+                outcome_hash,
+                ..honest.clone()
+            };
+            let evaluation = replica.evaluate(&[Command::LocalPrepare(atom)]);
+
+            assert!(
+                matches!(
+                    evaluation.no_vote,
+                    Some(NoVoteReason::OutcomeDisagreement { local, proposed, .. })
+                        if local == honest.outcome_hash && proposed == outcome_hash
+                ),
+                "{:?}",
+                evaluation.no_vote
+            );
+        }
     }
 
     #[test]
@@ -1747,6 +1794,27 @@ mod local_accept_from_new {
         let evaluation = replica.evaluate(&[command]);
 
         assert_voted(&evaluation, TransactionPoolStage::LocalAccepted, true);
+    }
+
+    /// An output-only shard group executes after the input shard groups have accepted the transaction. If it reaches
+    /// another outcome than they did, it accepts the transaction as an abort, which aborts it everywhere.
+    #[test]
+    fn an_output_only_execution_that_reaches_another_outcome_than_the_input_group_aborts() {
+        let (replica, id) = output_only();
+        replica.record_outcome_in_parent(&id, Hash32::from_array([9; 32]));
+
+        let command = replica.honest_new_multishard_command(&id);
+        assert!(matches!(command, Command::LocalAccept(_)), "{command}");
+        let atom = multishard_atom(&command);
+        assert_eq!(atom.decision, Decision::Abort(AbortReason::ExecutionOutcomeMismatch));
+        assert_eq!(atom.outcome_hash, None);
+
+        let evaluation = replica.evaluate(&[command]);
+
+        assert_voted(&evaluation, TransactionPoolStage::LocalAccepted, true);
+        assert_eq!(evaluation.reject_reasons, [Some(RejectReason::Abort {
+            reason: AbortReason::ExecutionOutcomeMismatch
+        })]);
     }
 
     #[test]
@@ -2168,6 +2236,34 @@ mod all_accept {
         );
     }
 
+    /// The AllAccept applies this shard group's own execution, so it is refused if the shard groups agreed on another
+    /// outcome than that execution reached.
+    #[test]
+    fn an_accept_of_another_outcome_than_the_execution_reached_is_refused() {
+        let (replica, id) = accepted_cross_shard_with_fee_intent();
+        let (mut rec, execution) = adopt_foreign_fee_intent_accept(&replica, &id);
+        let agreed = Hash32::from_array([9; 32]);
+        rec.set_outcome_hash(Some(agreed));
+
+        let evaluation = replica.evaluate_after(&[Command::AllAccept(all_accept_atom(&rec))], |change_set| {
+            change_set.set_next_transaction_update(rec).unwrap();
+            change_set.add_transaction_execution(id, execution).unwrap();
+        });
+
+        assert!(
+            matches!(
+                evaluation.no_vote,
+                Some(NoVoteReason::OutcomeExecutionMismatch {
+                    transaction_id,
+                    agreed: Some(hash),
+                    executed: Some(_),
+                }) if transaction_id == id && hash == agreed
+            ),
+            "{:?}",
+            evaluation.no_vote
+        );
+    }
+
     #[test]
     fn an_accept_whose_foreign_pledges_were_received_in_the_block_is_voted_for() {
         let (_, foreign) = local_and_foreign_halves();
@@ -2479,7 +2575,15 @@ mod local_accept_from_local_prepared {
                 .evidence_mut()
                 .insert_from_lock_intent(NUM_PRESHARDS, replica.committee.num_committees(), lock);
         }
-        expected.set_transaction_fee(FEE).set_exhaust_burn(exhaust_burn());
+        let transaction = replica
+            .store
+            .with_read_tx(|tx| TransactionRecord::get(tx, &id))
+            .unwrap();
+        let receipt_hash = receipt_substate(transaction.transaction()).to_value_hash(NETWORK, Epoch::zero());
+        expected
+            .set_transaction_fee(FEE)
+            .set_exhaust_burn(exhaust_burn())
+            .set_outcome_hash(Some(hash_execution_outcome(&receipt_hash, None)));
         let involved = NonZeroU64::new(expected.evidence().num_shard_groups() as u64).unwrap();
         expected.set_leader_fee(expected.calculate_leader_fee(involved));
         let accept = expected.get_current_multi_shard_atom().unwrap();
@@ -2490,6 +2594,36 @@ mod local_accept_from_local_prepared {
         });
 
         assert_voted(&evaluation, TransactionPoolStage::LocalAccepted, true);
+    }
+
+    /// A foreign LocalAccept may arrive before this shard group executes the transaction. If the execution then reaches
+    /// another outcome, this shard group accepts the transaction as an abort, which aborts it everywhere.
+    #[test]
+    fn an_execution_that_reaches_another_outcome_than_a_foreign_accept_aborts() {
+        let (_, foreign) = local_and_foreign_halves();
+        let (replica, id) = pledging_cross_shard();
+        let prepare = multishard_atom(&replica.honest_new_multishard_command(&id));
+        replica.prepare_in_parent(&prepare);
+        replica.receive_input_pledges(&id, foreign, &[&component_id_in(foreign)]);
+        let mut rec = replica.pending_record(&id);
+        rec.evidence_mut().add_shard_group(foreign).set_prepare_qc(PcId::zero());
+        rec.set_outcome_hash(Some(Hash32::from_array([9; 32])));
+        rec.set_ready(true);
+
+        let proposed = propose_local_accept(&replica, rec.clone(), usize::MAX);
+        assert!(proposed.new_locks.is_empty(), "{:?}", proposed.new_locks);
+        let command = proposed.command.expect("the abort is proposed");
+        assert!(matches!(command, Command::LocalAccept(_)), "{command}");
+        let atom = multishard_atom(&command);
+        assert_eq!(atom.decision, Decision::Abort(AbortReason::ExecutionOutcomeMismatch));
+        assert_eq!(atom.outcome_hash, None);
+
+        let evaluation = evaluate_accept(&replica, rec, atom);
+
+        assert_voted(&evaluation, TransactionPoolStage::LocalAccepted, true);
+        assert_eq!(evaluation.reject_reasons, [Some(RejectReason::Abort {
+            reason: AbortReason::ExecutionOutcomeMismatch
+        })]);
     }
 
     #[test]
@@ -3381,6 +3515,7 @@ mod some_accept {
             leader_fee: Some(calculate_leader_fee(FEE, exhaust_burn(), involved)),
             fee_intent_only: false,
             locked_epoch: abort.locked_epoch.clone(),
+            outcome_hash: Some(Hash32::from_array([9; 32])),
         });
 
         let block = &replica.candidate;

@@ -264,6 +264,9 @@ pub(super) fn new_multishard_disagreement(
             remote: proposed_kind.as_str(),
         });
     }
+    if let Some(reason) = outcome_disagreement(derived, proposed) {
+        return Some(reason);
+    }
     if derived.transaction_fee != proposed.transaction_fee {
         return Some(NoVoteReason::FeeDisagreement);
     }
@@ -303,6 +306,9 @@ pub(super) fn multishard_disagreement(
         });
     }
     if let Some(reason) = fee_intent_only_disagreement(derived.fee_intent_only, proposed) {
+        return Some(reason);
+    }
+    if let Some(reason) = outcome_disagreement(derived, proposed) {
         return Some(reason);
     }
     if derived.transaction_fee != proposed.transaction_fee {
@@ -410,6 +416,16 @@ pub(super) fn fee_intent_only_disagreement(
         transaction_id: proposed.id,
         local_fee_intent_only,
         proposed_fee_intent_only: proposed.fee_intent_only,
+    })
+}
+
+/// The reason a replica refuses `proposed` when it names another outcome than the replica derived. The other shard
+/// groups compare the committed outcome with theirs, so a wrong one would abort the transaction everywhere.
+fn outcome_disagreement(derived: &MultiShardAtom, proposed: &MultiShardAtom) -> Option<NoVoteReason> {
+    (derived.outcome_hash != proposed.outcome_hash).then_some(NoVoteReason::OutcomeDisagreement {
+        transaction_id: proposed.id,
+        local: derived.outcome_hash,
+        proposed: proposed.outcome_hash,
     })
 }
 

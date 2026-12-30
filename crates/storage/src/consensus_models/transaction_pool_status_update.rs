@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use tari_consensus_types::{Decision, LeafBlock};
 use tari_ootle_transaction::TransactionId;
+use tari_template_lib_types::Hash32;
 
 use crate::{
     StateStoreWriteTransaction,
@@ -69,6 +70,10 @@ impl TransactionPoolStatusUpdate {
         self.transaction.is_fee_intent_only()
     }
 
+    pub fn outcome_hash(&self) -> Option<&Hash32> {
+        self.transaction.outcome_hash()
+    }
+
     pub fn leader_fee(&self) -> Option<&LeaderFee> {
         self.transaction.leader_fee()
     }
@@ -84,6 +89,7 @@ impl TransactionPoolStatusUpdate {
         tx_rec_mut.set_transaction_fee(self.transaction_fee());
         tx_rec_mut.set_exhaust_burn(self.exhaust_burn());
         tx_rec_mut.set_fee_intent_only(self.is_fee_intent_only());
+        tx_rec_mut.set_outcome_hash(self.outcome_hash().copied());
         match self.leader_fee() {
             Some(leader_fee) => {
                 tx_rec_mut.set_leader_fee(leader_fee.clone());

@@ -46,8 +46,8 @@ pub struct ExecuteSpec {
     pub input_locks: Vec<(SubstateId, SubstateLockType)>,
     pub new_outputs: Vec<SubstateId>,
     pub validator_fee_withdrawals: Vec<ValidatorFeeWithdrawal>,
-    /// A template the transaction calls. Execution aborts unless the template resolves, from the uncommitted
-    /// ancestors of the block it executes in or from durably committed state.
+    /// A template the main intent calls. Execution commits only the fee intent unless the template resolves, from the
+    /// uncommitted ancestors of the block it executes in or from durably committed state.
     pub calls_template: Option<PublishedTemplateAddress>,
     /// When set, a commit also settles a fee-intent fallback charging this fee, which writes the transaction's
     /// write-locked inputs and its receipt but none of `new_outputs`.

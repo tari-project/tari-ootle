@@ -37,6 +37,17 @@ pub fn command_leaf_hasher() -> TariConsensusHasher {
     tari_consensus_hasher("CommandLeaf")
 }
 
+/// Commits to everything that executing a transaction may commit: `receipt_hash`, the value hash of its receipt, and
+/// `fee_intent_receipt_hash`, the value hash of the receipt it commits instead if it can commit only its fee intent.
+/// Shard groups that execute the transaction alike get the same hash, whichever of the two they go on to commit.
+pub fn hash_execution_outcome(receipt_hash: &Hash32, fee_intent_receipt_hash: Option<&Hash32>) -> Hash32 {
+    tari_consensus_hasher("ExecutionOutcome")
+        .chain(receipt_hash)
+        .chain(&fee_intent_receipt_hash)
+        .finalize_into_array()
+        .into()
+}
+
 /// Commits to a substate value that one shard group pledges to another. The receiving shard group recomputes it over
 /// the pledged value and compares it with the hash in the sending shard group's committed evidence.
 pub fn hash_pledged_substate_value(value: &SubstateValue) -> Hash32 {

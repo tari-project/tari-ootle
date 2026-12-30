@@ -708,6 +708,10 @@ pub enum AbortReason {
     /// transaction, so no block could execute it.
     #[n(12)]
     InputLoadTooLarge,
+    /// The shard groups involved executed the transaction to different outcomes, so there is no single result for
+    /// them all to commit.
+    #[n(13)]
+    ExecutionOutcomeMismatch,
 }
 
 impl Display for AbortReason {

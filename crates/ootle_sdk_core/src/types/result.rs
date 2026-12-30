@@ -16,7 +16,7 @@ use crate::types::bytes::TransactionIdBytes;
 /// The stable, SCREAMING_SNAKE code for a canonical [`AbortReason`] variant.
 ///
 /// This is the **stable code set** for `AbortReason`. The strings are part of the public contract:
-/// hosts branch on them, so **never rename a code; only add**. Covers all 12 variants in
+/// hosts branch on them, so **never rename a code; only add**. Covers every variant in
 /// `tari_engine_types::commit_result::AbortReason`.
 pub fn abort_code(reason: &AbortReason) -> &'static str {
     match reason {
@@ -33,6 +33,7 @@ pub fn abort_code(reason: &AbortReason) -> &'static str {
         AbortReason::InputPledgeTooLarge => "INPUT_PLEDGE_TOO_LARGE",
         AbortReason::GovernanceCallAfterPinnedEpoch => "GOVERNANCE_CALL_AFTER_PINNED_EPOCH",
         AbortReason::InputLoadTooLarge => "INPUT_LOAD_TOO_LARGE",
+        AbortReason::ExecutionOutcomeMismatch => "EXECUTION_OUTCOME_MISMATCH",
     }
 }
 
@@ -319,6 +320,7 @@ mod tests {
         AbortReason::InputPledgeTooLarge,
         AbortReason::GovernanceCallAfterPinnedEpoch,
         AbortReason::InputLoadTooLarge,
+        AbortReason::ExecutionOutcomeMismatch,
     ];
 
     /// Every [`ExecutionFailureCode`] variant, exhaustively listed on the same contract as
@@ -428,7 +430,7 @@ mod tests {
         }
     }
 
-    /// Each of the 13 canonical `AbortReason` variants surfaces a non-empty, unique stable code.
+    /// Each of the 14 canonical `AbortReason` variants surfaces a non-empty, unique stable code.
     #[test]
     fn abort_codes_are_non_empty_and_unique() {
         let mut seen = std::collections::HashSet::new();
@@ -437,7 +439,7 @@ mod tests {
             assert!(!code.is_empty(), "abort code for {reason:?} is empty");
             assert!(seen.insert(code), "duplicate abort code {code} for {reason:?}");
         }
-        assert_eq!(seen.len(), 13, "expected exactly 13 canonical abort codes");
+        assert_eq!(seen.len(), 14, "expected exactly 14 canonical abort codes");
         assert_eq!(abort_code(&AbortReason::EpochExpired), "EPOCH_EXPIRED");
         assert_eq!(
             abort_code(&AbortReason::ValidityWindowTooLong),

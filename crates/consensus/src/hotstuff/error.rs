@@ -371,6 +371,16 @@ pub enum ProposalValidationError {
         min_epoch: Epoch,
     },
 
+    #[error(
+        "Foreign proposal for block {block_id} from {shard_group} accepts a commit of transaction {transaction_id} \
+         without the outcome it executed the transaction to"
+    )]
+    ForeignCommitWithoutOutcome {
+        block_id: BlockId,
+        shard_group: ShardGroup,
+        transaction_id: TransactionId,
+    },
+
     #[error("Foreign proposal commit proof error: {0}")]
     ForeignProposalCommitProofError(#[from] ForeignProposalCommitProofError),
 

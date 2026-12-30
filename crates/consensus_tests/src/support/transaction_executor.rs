@@ -16,7 +16,7 @@ use tari_consensus::traits::{
 use tari_consensus_types::Decision;
 use tari_engine::state_store::{StateWriter, memory::MemoryStateStore, new_memory_store};
 use tari_engine_types::{
-    commit_result::{AbortReason, FeeIntentFallback},
+    commit_result::{ExecutionFailureCode, FeeIntentFallback, RejectReason},
     creation_check::CreationCheck,
     substate::{Substate, SubstateId},
 };
@@ -41,6 +41,7 @@ use crate::support::{
     TestAddress,
     TestStore,
     create_execution_result_for_transaction,
+    create_main_intent_failure_for_transaction,
     executions_store::TestExecutionSpecStore,
 };
 
@@ -212,32 +213,37 @@ impl<TStateStore: StateStore> BlockTransactionExecutor<TStateStore> for TestBloc
             .map(VersionedSubstateIdLockIntent::output)
             .collect::<Vec<_>>();
 
-        let decision = match spec.calls_template {
-            Some(template) if !self.resolves(templates, &template.as_template_address())? => {
-                log::info!(
-                    "[{}] Transaction {} aborts: template {} not found",
-                    self.address,
-                    id,
-                    template
-                );
-                *self.template_misses.lock().unwrap().entry(id).or_default() += 1;
-                Decision::Abort(AbortReason::ExecutionFailure)
-            },
-            _ => spec.decision,
+        let missing_template = match spec.calls_template {
+            Some(template) if !self.resolves(templates, &template.as_template_address())? => Some(template),
+            _ => None,
         };
 
-        let result = create_execution_result_for_transaction(
-            transaction,
-            decision,
-            spec.fee,
-            &resolved_inputs,
-            &resulting_outputs,
-            spec.validator_fee_withdrawals,
-        );
+        let result = if let Some(template) = missing_template {
+            log::info!(
+                "[{}] Transaction {} commits only its fee intent: template {} not found",
+                self.address,
+                id,
+                template
+            );
+            *self.template_misses.lock().unwrap().entry(id).or_default() += 1;
+            create_main_intent_failure_for_transaction(transaction, spec.fee, RejectReason::ExecutionFailure {
+                code: ExecutionFailureCode::NotFound,
+                message: format!("Template {template} not found"),
+            })
+        } else {
+            create_execution_result_for_transaction(
+                transaction,
+                spec.decision,
+                spec.fee,
+                &resolved_inputs,
+                &resulting_outputs,
+                spec.validator_fee_withdrawals,
+            )
+        };
 
         let fee_intent_fallback = spec
             .fee_intent_fallback_fee
-            .filter(|_| decision.is_commit())
+            .filter(|_| result.finalize.is_full_accept())
             .map(|fee| {
                 let fee_intent_outputs = resulting_outputs
                     .iter()

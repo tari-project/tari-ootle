@@ -196,6 +196,7 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
         );
         let transaction_manager = ConsensusTransactionManager::new(
             transaction_executor.clone(),
+            config.network,
             config.consensus_constants.max_transaction_validity_epochs,
             config.consensus_constants.max_block_pledge_bytes,
             config.consensus_constants.max_transaction_input_load_bytes,

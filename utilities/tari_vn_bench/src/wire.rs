@@ -162,6 +162,7 @@ fn command_for(transaction: &Transaction, num_committees: u32) -> Command {
             Hash32::from_array([0x33; 32]),
             ExhaustBurnRate::try_new(500).expect("500 bps is below the ceiling"),
         ),
+        outcome_hash: Some(Hash32::from_array([0x44; 32])),
     })
 }
 

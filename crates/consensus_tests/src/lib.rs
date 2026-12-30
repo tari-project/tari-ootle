@@ -23,6 +23,8 @@ mod epoch_change;
 #[cfg(test)]
 mod epoch_end_drain;
 #[cfg(test)]
+mod execution_outcome;
+#[cfg(test)]
 mod extends_justify;
 #[cfg(test)]
 mod finalized_transaction_proofs;

@@ -14,7 +14,7 @@ use log::*;
 use rand::{Rng, RngExt, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
 use tari_consensus_types::{BlockId, Decision, LeafBlock};
-use tari_engine_types::{SubstateVersion, substate::SubstateId};
+use tari_engine_types::{SubstateVersion, commit_result::AbortReason, substate::SubstateId};
 use tari_ootle_common_types::{
     Epoch,
     NumPreshards,
@@ -26,7 +26,7 @@ use tari_ootle_common_types::{
     optional::IsNotFoundError,
 };
 use tari_ootle_transaction::{Transaction, TransactionId};
-use tari_template_lib_types::TransactionReceiptAddress;
+use tari_template_lib_types::{Hash32, TransactionReceiptAddress};
 
 use crate::{
     PendingChain,
@@ -638,6 +638,10 @@ pub struct TransactionPoolRecord {
     /// Whether the transaction commits only its fee intent. See [`MultiShardAtom::fee_intent_only`].
     #[n(17)]
     fee_intent_only: bool,
+    /// The outcome that every shard group known to have executed the transaction, this one included, executed it to.
+    /// See [`MultiShardAtom::outcome_hash`].
+    #[n(18)]
+    outcome_hash: Option<Hash32>,
 }
 
 impl TransactionPoolRecord {
@@ -661,6 +665,7 @@ impl TransactionPoolRecord {
             transaction_weight: transaction.calculate_transaction_weight().as_u64(),
             exhaust_burn: 0,
             fee_intent_only: false,
+            outcome_hash: None,
         }
     }
 
@@ -684,6 +689,7 @@ impl TransactionPoolRecord {
         transaction_weight: u64,
         exhaust_burn: u64,
         fee_intent_only: bool,
+        outcome_hash: Option<Hash32>,
     ) -> Self {
         Self {
             transaction_id: id,
@@ -704,6 +710,7 @@ impl TransactionPoolRecord {
             transaction_weight,
             exhaust_burn,
             fee_intent_only,
+            outcome_hash,
         }
     }
 
@@ -869,6 +876,7 @@ impl TransactionPoolRecord {
             leader_fee: self.leader_fee().cloned(),
             fee_intent_only: self.is_fee_intent_only(),
             locked_epoch,
+            outcome_hash: self.outcome_hash().copied(),
         })
     }
 
@@ -926,6 +934,28 @@ impl TransactionPoolRecord {
 
     pub fn set_fee_intent_only(&mut self, fee_intent_only: bool) -> &mut Self {
         self.fee_intent_only = fee_intent_only;
+        self
+    }
+
+    /// The outcome the shard groups known to have executed the transaction agree on. An aborting transaction has none.
+    pub fn outcome_hash(&self) -> Option<&Hash32> {
+        if self.current_decision().is_abort() {
+            return None;
+        }
+        self.outcome_hash.as_ref()
+    }
+
+    /// Records that a shard group executed the transaction to `outcome_hash`, and returns whether that agrees with
+    /// every outcome recorded before it. A disagreeing outcome is not recorded.
+    #[must_use]
+    pub fn record_outcome_hash(&mut self, outcome_hash: Hash32) -> bool {
+        *self.outcome_hash.get_or_insert(outcome_hash) == outcome_hash
+    }
+
+    /// Sets the agreed outcome to the given value, for merging pool updates. Use [`Self::record_outcome_hash`] for
+    /// the outcome a shard group reached.
+    pub fn set_outcome_hash(&mut self, outcome_hash: Option<Hash32>) -> &mut Self {
+        self.outcome_hash = outcome_hash;
         self
     }
 
@@ -991,15 +1021,39 @@ impl TransactionPoolRecord {
         self
     }
 
+    /// Takes the decision, evidence, fees and outcome of `execution`. An execution that reached another outcome than
+    /// the one already recorded aborts the transaction, so the record never commits to an outcome it did not
+    /// execute to.
     pub fn update_from_execution(
         &mut self,
         num_preshards: NumPreshards,
         num_committees: u32,
         execution: &TransactionExecution,
     ) -> &mut Self {
+        let agrees_on_outcome = execution
+            .outcome_hash()
+            .is_none_or(|outcome_hash| self.record_outcome_hash(*outcome_hash));
+        let (decision, transaction_fee, exhaust_burn) = if agrees_on_outcome {
+            (
+                execution.decision(),
+                execution.transaction_fee(),
+                execution.exhaust_burn(),
+            )
+        } else {
+            // Callers replace such an execution with an abort before they get here
+            error!(
+                target: LOG_TARGET,
+                "BUG: Transaction {} executed to outcome {}, but outcome {} is already recorded for it. Aborting.",
+                self.transaction_id,
+                execution.outcome_hash().display(),
+                self.outcome_hash.display(),
+            );
+            (Decision::Abort(AbortReason::ExecutionOutcomeMismatch), 0, 0)
+        };
+
         // Only change the local decision if we haven't already decided to ABORT
         if self.local_decision().is_none_or(|d| d.is_commit()) {
-            self.set_local_decision(execution.decision());
+            self.set_local_decision(decision);
         }
 
         if self.current_decision().is_commit() {
@@ -1011,8 +1065,8 @@ impl TransactionPoolRecord {
             self.evidence.abort();
         }
 
-        self.set_transaction_fee(execution.transaction_fee());
-        self.set_exhaust_burn(execution.exhaust_burn());
+        self.set_transaction_fee(transaction_fee);
+        self.set_exhaust_burn(exhaust_burn);
         self
     }
 
@@ -1343,6 +1397,7 @@ mod tests {
                 transaction_weight: weight,
                 exhaust_burn: 0,
                 fee_intent_only: false,
+                outcome_hash: None,
             }
         }
 
@@ -1688,6 +1743,7 @@ mod tests {
                 transaction_weight: 0,
                 exhaust_burn: 0,
                 fee_intent_only: false,
+                outcome_hash: None,
             }
         }
 
@@ -1742,6 +1798,70 @@ mod tests {
         }
     }
 
+    mod execution_outcome {
+        use std::time::Duration;
+
+        use tari_engine_types::{
+            commit_result::{ExecuteResult, FinalizeResult, TransactionResult},
+            fees::FeeReceipt,
+            substate::SubstateDiff,
+        };
+
+        use super::{proposal_weight::record_with_weight_and_stage, *};
+
+        /// An execution that commits with `outcome_hash` and pays `fee`.
+        fn commit_to(outcome_hash: Hash32, fee: u64) -> TransactionExecution {
+            let fee_receipt = FeeReceipt::builder()
+                .with_total_fee_payment(fee)
+                .with_total_fees_paid(fee)
+                .build();
+            let result = ExecuteResult {
+                finalize: FinalizeResult::new(
+                    Hash32::default(),
+                    vec![],
+                    vec![],
+                    TransactionResult::Accept(SubstateDiff::new()),
+                    fee_receipt,
+                ),
+                execution_time: Duration::ZERO,
+                execute_epoch: None,
+                wasm_execution_points: 0,
+                native_execution_points: 0,
+            };
+            let mut execution = TransactionExecution::new(result, vec![], vec![]);
+            execution.outcome_hash = Some(outcome_hash);
+            execution
+        }
+
+        #[test]
+        fn an_execution_that_reached_the_recorded_outcome_commits() {
+            let outcome = Hash32::from_array([1; 32]);
+            let mut rec = record_with_weight_and_stage(0, TransactionPoolStage::LocalPrepared);
+            assert!(rec.record_outcome_hash(outcome));
+
+            rec.update_from_execution(NumPreshards::P256, 2, &commit_to(outcome, 100));
+
+            assert_eq!(rec.current_decision(), Decision::Commit);
+            assert_eq!(rec.outcome_hash(), Some(&outcome));
+            assert_eq!(rec.transaction_fee(), 100);
+        }
+
+        #[test]
+        fn an_execution_that_reached_another_outcome_than_the_recorded_one_aborts() {
+            let mut rec = record_with_weight_and_stage(0, TransactionPoolStage::LocalPrepared);
+            assert!(rec.record_outcome_hash(Hash32::from_array([1; 32])));
+
+            rec.update_from_execution(NumPreshards::P256, 2, &commit_to(Hash32::from_array([2; 32]), 100));
+
+            assert_eq!(
+                rec.current_decision(),
+                Decision::Abort(AbortReason::ExecutionOutcomeMismatch)
+            );
+            assert_eq!(rec.outcome_hash(), None);
+            assert_eq!(rec.transaction_fee(), 0);
+        }
+    }
+
     mod calculate_leader_fee {
 
         use super::*;
@@ -1766,6 +1886,7 @@ mod tests {
                 transaction_weight: 0,
                 exhaust_burn,
                 fee_intent_only: false,
+                outcome_hash: None,
             }
         }
 

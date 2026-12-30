@@ -13,11 +13,11 @@ use tari_engine_types::{
     fees::{FeeBreakdown, FeeReceipt, FeeSource},
     published_template::PublishedTemplate,
     substate::{Substate, SubstateDiff, SubstateId},
-    transaction_receipt::{FinalizeOutcome, TransactionReceipt},
+    transaction_receipt::{DiffSummary, FinalizeOutcome, TransactionReceipt},
 };
 use tari_ootle_common_types::{InputDeclaration, LockIntent, SubstateVersion};
 use tari_ootle_storage::consensus_models::{TransactionRecord, VersionedSubstateIdLockIntent};
-use tari_ootle_transaction::{Transaction, TransactionIntent, args};
+use tari_ootle_transaction::{Network, Transaction, TransactionIntent, args};
 use tari_template_lib_types::{SubstateOwnerRule, TransactionReceiptAddress};
 
 use crate::support::{TEST_NUM_PRESHARDS, committee_number_to_shard_group, helpers::random_substate_in_shard_group};
@@ -126,18 +126,7 @@ pub fn create_execution_result_for_transaction(
             }
         }
         // We MUST create the transaction receipt
-        diff.up(
-            SubstateId::TransactionReceipt(TransactionReceiptAddress::from(transaction.calculate_id())),
-            Substate::new(SubstateVersion::ZERO, TransactionReceipt {
-                outcome: FinalizeOutcome::Commit,
-                diff_summary: Default::default(),
-                fee_withdrawals: Default::default(),
-                events: Default::default(),
-                fee_receipt: create_test_fee_receipt(fee),
-                epoch: Epoch::zero(),
-                intent_commitment: transaction.calculate_intent_commitment(),
-            }),
-        );
+        up_transaction_receipt(&mut diff, transaction, FinalizeOutcome::Commit, fee);
 
         diff.set_once_fee_withdrawals(validator_fee_withdrawals);
 
@@ -148,6 +137,39 @@ pub fn create_execution_result_for_transaction(
         ))
     };
 
+    to_execute_result(transaction, result, fee)
+}
+
+/// The result of a transaction whose main intent fails for `reason`. It commits only its fee intent, which writes
+/// nothing but the receipt.
+pub fn create_main_intent_failure_for_transaction(
+    transaction: &Transaction,
+    fee: u64,
+    reason: RejectReason,
+) -> ExecuteResult {
+    let mut diff = SubstateDiff::new();
+    up_transaction_receipt(&mut diff, transaction, FinalizeOutcome::FeeIntentCommit, fee);
+    to_execute_result(transaction, TransactionResult::AcceptFeeRejectRest(diff, reason), fee)
+}
+
+/// Adds the receipt summarizing `diff` to it.
+fn up_transaction_receipt(diff: &mut SubstateDiff, transaction: &Transaction, outcome: FinalizeOutcome, fee: u64) {
+    let diff_summary = DiffSummary::from_diff(Network::LocalNet, diff, Epoch::zero());
+    diff.up(
+        SubstateId::TransactionReceipt(TransactionReceiptAddress::from(transaction.calculate_id())),
+        Substate::new(SubstateVersion::ZERO, TransactionReceipt {
+            outcome,
+            diff_summary,
+            fee_withdrawals: Default::default(),
+            events: Default::default(),
+            fee_receipt: create_test_fee_receipt(fee),
+            epoch: Epoch::zero(),
+            intent_commitment: transaction.calculate_intent_commitment(),
+        }),
+    );
+}
+
+fn to_execute_result(transaction: &Transaction, result: TransactionResult, fee: u64) -> ExecuteResult {
     ExecuteResult {
         finalize: FinalizeResult::new(
             transaction.calculate_id().into_array().into(),

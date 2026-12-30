@@ -13,6 +13,7 @@ use tari_ootle_common_types::{
 };
 use tari_ootle_transaction::TransactionId;
 use tari_sidechain::FixedHash;
+use tari_template_lib_types::Hash32;
 
 use super::{ForeignProposalAtom, LeaderFee, LockedEpoch, TransactionRecord};
 use crate::{StateStoreReadTransaction, StorageError, consensus_models::evidence::Evidence};
@@ -50,6 +51,15 @@ pub struct MultiShardAtom {
     /// A shard group that first learns of the transaction from this atom adopts it.
     #[n(6)]
     pub locked_epoch: LockedEpoch,
+    /// Commits to the outcome the shard group executed the transaction to: the receipt of the full execution and the
+    /// receipt of the fee-intent commit that replaces it if `fee_intent_only` is set. It covers both whichever one is
+    /// committed, so shard groups that executed the transaction alike send the same hash. Set once the shard group
+    /// has executed the transaction, which it has in every `LocalAccept` that commits. `None` if it aborts.
+    ///
+    /// Shard groups execute against their own chains, so nothing else shows that they reached one outcome. Those that
+    /// did not must abort: each would otherwise commit its own part of a different result.
+    #[n(7)]
+    pub outcome_hash: Option<Hash32>,
 }
 
 impl MultiShardAtom {
@@ -560,6 +570,7 @@ mod tests {
                 leader_fee: None,
                 fee_intent_only: false,
                 locked_epoch: LockedEpoch::zero(),
+                outcome_hash: None,
             }),
             Command::ForeignProposal(ForeignProposalAtom {
                 block_id: BlockId::zero(),
@@ -573,6 +584,7 @@ mod tests {
                 leader_fee: None,
                 fee_intent_only: false,
                 locked_epoch: LockedEpoch::zero(),
+                outcome_hash: None,
             }),
         ];
         let expected = [cmds[2].clone(), cmds[3].clone(), cmds[1].clone(), cmds[0].clone()];
@@ -606,6 +618,7 @@ mod tests {
                     Hash32::from_array([hash; 32]),
                     ExhaustBurnRate::try_new(rate_bps).unwrap(),
                 ),
+                outcome_hash: None,
             })
             .hash(ProtocolVersion::V0)
         };
@@ -613,6 +626,50 @@ mod tests {
         assert_ne!(pinned, pinned_to(6, 1, 500));
         assert_ne!(pinned, pinned_to(5, 2, 500));
         assert_ne!(pinned, pinned_to(5, 1, 700));
+    }
+
+    /// The outcome is certified with the command, so a foreign shard group compares its own with what the committee
+    /// voted on.
+    #[test]
+    fn a_multi_shard_command_hash_covers_its_outcome() {
+        let with_outcome = |outcome_hash: Option<Hash32>| {
+            Command::LocalAccept(MultiShardAtom {
+                id: TransactionId::default(),
+                decision: Decision::Commit,
+                evidence: Evidence::default(),
+                transaction_fee: 0,
+                leader_fee: None,
+                fee_intent_only: false,
+                locked_epoch: LockedEpoch::zero(),
+                outcome_hash,
+            })
+            .hash(ProtocolVersion::V0)
+        };
+        let accepted = with_outcome(Some(Hash32::from_array([1; 32])));
+        assert_ne!(accepted, with_outcome(Some(Hash32::from_array([2; 32]))));
+        assert_ne!(accepted, with_outcome(None));
+    }
+
+    /// A network of one shard group sequences every transaction with this command, so its hash is part of that
+    /// network's committed history.
+    #[test]
+    fn a_local_only_command_hash_is_pinned() {
+        let command = Command::LocalOnly(LocalOnlyAtom {
+            id: TransactionId::new([1; 32]),
+            decision: Decision::Commit,
+            transaction_fee: 1_000,
+            leader_fee: Some(LeaderFee {
+                fee: 950,
+                exhaust_burn: 50,
+            }),
+        });
+        for version in [ProtocolVersion::V0, ProtocolVersion::V1] {
+            assert_eq!(
+                command.hash(version).to_string(),
+                "9a35dd7e81ca7272c88dec073192f3eb4603ca2842d0de13caaa5754f872644c",
+                "{version:?}"
+            );
+        }
     }
 
     #[test]
@@ -625,6 +682,7 @@ mod tests {
             leader_fee: None,
             fee_intent_only: false,
             locked_epoch: LockedEpoch::zero(),
+            outcome_hash: None,
         };
         let local_only_atom = LocalOnlyAtom {
             id: TransactionId::default(),
@@ -673,6 +731,7 @@ mod borsh_discriminant_tests {
             leader_fee: None,
             fee_intent_only: false,
             locked_epoch: LockedEpoch::zero(),
+            outcome_hash: None,
         }
     }
 
@@ -781,6 +840,7 @@ mod pledged_value_hash_tests {
             leader_fee: None,
             fee_intent_only: false,
             locked_epoch: LockedEpoch::zero(),
+            outcome_hash: None,
         })
     }
 

@@ -117,7 +117,7 @@ fn transaction_the_target_aborts(test: &Test, target: &TestAddress) -> Transacti
         new_outputs: vec![],
         validator_fee_withdrawals: vec![],
         calls_template: None,
-        fee_intent_fallback_fee: None,
+        fee_intent_fallback: None,
     };
     for vn in test.validators_iter() {
         let decision = if vn.address == *target {

@@ -38,6 +38,7 @@ use tari_ootle_transaction::{Transaction, TransactionId};
 use tari_template_lib_types::{TemplateAddress, TransactionReceiptAddress, constants::TARI_TOKEN};
 
 use crate::support::{
+    FeeIntentFallbackSpec,
     TestAddress,
     TestStore,
     create_execution_result_for_transaction,
@@ -242,13 +243,17 @@ impl<TStateStore: StateStore> BlockTransactionExecutor<TStateStore> for TestBloc
         };
 
         let fee_intent_fallback = spec
-            .fee_intent_fallback_fee
+            .fee_intent_fallback
             .filter(|_| result.finalize.is_full_accept())
-            .map(|fee| {
+            .map(|FeeIntentFallbackSpec { fee, spent_outputs }| {
+                let spent_outputs = spent_outputs.into_iter().map(|id| {
+                    VersionedSubstateIdLockIntent::output(VersionedSubstateId::new(id, SubstateVersion::ZERO))
+                });
                 let fee_intent_outputs = resulting_outputs
                     .iter()
                     .filter(|output| !new_outputs.contains(output.substate_id()))
                     .cloned()
+                    .chain(spent_outputs)
                     .collect::<Vec<_>>();
                 let fee_intent_result = create_execution_result_for_transaction(
                     transaction,

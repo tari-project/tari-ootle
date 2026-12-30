@@ -105,7 +105,7 @@ async fn assert_a_call_only_one_shard_group_resolves_aborts_everywhere(foreign_i
         new_outputs: vec![SubstateId::Template(template)],
         validator_fee_withdrawals: vec![],
         calls_template: None,
-        fee_intent_fallback_fee: None,
+        fee_intent_fallback: None,
     })
     .add_execution_at_destination(TestVnDestination::All, ExecuteSpec {
         transaction: call.clone(),
@@ -118,7 +118,7 @@ async fn assert_a_call_only_one_shard_group_resolves_aborts_everywhere(foreign_i
         new_outputs: vec![],
         validator_fee_withdrawals: vec![],
         calls_template: Some(template),
-        fee_intent_fallback_fee: None,
+        fee_intent_fallback: None,
     });
     let publish = TransactionRecord::new(publish);
     let call = TransactionRecord::new(call);
@@ -190,7 +190,7 @@ async fn shard_groups_that_execute_a_transaction_to_one_outcome_commit_it() {
         new_outputs: vec![output],
         validator_fee_withdrawals: vec![],
         calls_template: None,
-        fee_intent_fallback_fee: None,
+        fee_intent_fallback: None,
     });
     let transaction = TransactionRecord::new(transaction);
 

@@ -55,7 +55,6 @@ use tari_ootle_wallet_sdk::{
     models::{
         AccountWithAddress,
         DerivedKeyIndex,
-        KeyBranch,
         NewAccountData,
         TransactionContext,
         TransactionContextKind,
@@ -822,7 +821,6 @@ fn build_claim_burn_transaction(
     // The ownership proof checked above binds the claimed value to the burn commitment
     let claimed_value = claim_proof.value;
 
-    let mask = sdk.key_manager_api().next_key(KeyBranch::StealthMask)?;
     let (nonce, output_public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
     let account_owner = sdk.key_manager_api().get_public_key(account_owner_key_id)?;
     let view_only = sdk.key_manager_api().get_public_key(account.view_only_key_id())?;
@@ -854,9 +852,10 @@ fn build_claim_burn_transaction(
             return Err(invalid_params("max_fee", Some("fee equals or exceeds claimed amount")));
         }
 
-        let encrypted_data = sdk.stealth_crypto_api().encrypt_value_and_mask(
+        let sealed = sdk.stealth_crypto_api().seal_output(
+            network,
+            &STEALTH_TARI_RESOURCE_ADDRESS,
             final_amount,
-            &mask.key,
             view_only.public_key(),
             &nonce,
             Some(&memo),
@@ -865,10 +864,10 @@ fn build_claim_burn_transaction(
         let output_witness = StealthOutputWitness {
             witness: OutputWitness {
                 amount: final_amount,
-                mask: mask.key.clone(),
+                mask: sealed.mask,
                 sender_public_nonce: output_public_nonce.clone(),
                 minimum_value_promise: 0,
-                encrypted_data,
+                encrypted_data: sealed.encrypted_data,
                 resource_view_key: None,
             },
             auth: SpendAuthorization::Key(stealth_output_owner_public_key.to_byte_type()),
@@ -2562,7 +2561,7 @@ mod create_stealth_transfer_statement_handler_tests {
         WalletSdkConfig,
         apis::confidential_transfer::UtxoInputSelection,
         cipher_seed::CipherSeedRestore,
-        models::{EpochBirthday, KeyId, OutputStatus, StealthOutputModel, WalletLockId},
+        models::{EpochBirthday, KeyBranch, KeyId, OutputStatus, StealthOutputModel, WalletLockId},
     };
     use tari_ootle_wallet_sdk_services::{
         account_monitor::AccountMonitor,
@@ -3976,11 +3975,12 @@ mod claim_burn_fee_tests {
     use tari_ootle_common_types::base_layer_hashing::ownership_proof_hasher64;
     use tari_ootle_light_client::test_fixtures::{ValidatorSetFixture, high, low};
     use tari_ootle_transaction::Instruction;
+    use tari_ootle_wallet_crypto::kdfs::{derive_output_mask, encrypted_data_dh_kdf_aead};
     use tari_ootle_wallet_sdk::{
         IndexerTrust,
         WalletSdkConfig,
         cipher_seed::CipherSeedRestore,
-        models::{EpochBirthday, KeyId},
+        models::{EpochBirthday, KeyBranch, KeyId},
     };
     use tari_ootle_wallet_sdk_services::indexer_rest_api::IndexerRestApiNetworkInterface;
     use tari_ootle_wallet_storage_sqlite::SqliteWalletStore;
@@ -4294,6 +4294,52 @@ mod claim_burn_fee_tests {
             )
             .unwrap();
             assert_eq!(revealed_fee(&transaction), Amount::from(local_price(&transaction)));
+        }
+    }
+
+    /// The mask depends on the output's amount, and so on the fee the claim reveals.
+    #[test]
+    fn a_claim_output_has_the_mask_derived_from_its_amount() {
+        let test = setup();
+        let view_key = test
+            .sdk
+            .key_manager_api()
+            .get_key(test.account.view_only_key_id())
+            .unwrap();
+        for max_fee in [100, CLAIMED_VALUE] {
+            let transaction = build_claim_burn_transaction(
+                &test.sdk,
+                &test.account,
+                burn_to_account(&test, CLAIMED_VALUE),
+                max_fee,
+                Epoch(10),
+                false,
+                &input_pricing(),
+            )
+            .unwrap();
+            let output = &claim_statement(&transaction).outputs_statement.outputs[0].output;
+            let public_nonce: RistrettoPublicKey = output.sender_public_nonce.try_from_byte_type().unwrap();
+            let decrypted = test
+                .sdk
+                .stealth_crypto_api()
+                .decrypt_utxo_data(
+                    &output.encrypted_data,
+                    &output.commitment,
+                    view_key.secret(),
+                    &public_nonce,
+                    true,
+                )
+                .unwrap();
+
+            let fee = revealed_fee(&transaction).to_u64_checked().unwrap();
+            assert_eq!(decrypted.value(), CLAIMED_VALUE - fee);
+            let derived_mask = derive_output_mask(
+                Network::LocalNet,
+                &encrypted_data_dh_kdf_aead(view_key.secret(), &public_nonce),
+                CLAIMED_VALUE - fee,
+                &STEALTH_TARI_RESOURCE_ADDRESS,
+            );
+            assert_eq!(*decrypted.mask(), derived_mask);
         }
     }
 

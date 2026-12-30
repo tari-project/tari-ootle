@@ -380,12 +380,12 @@ async fn build_self_stealth_statement(
     let stealth_amount = total - max_fee;
 
     let memo = Memo::new_message("Validator fees claimed to stealth").expect("valid memo");
-    let mask = sdk.key_manager_api().next_key(KeyBranch::StealthMask)?;
     let (nonce, output_public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
 
-    let encrypted_data = sdk.stealth_crypto_api().encrypt_value_and_mask(
+    let sealed = sdk.stealth_crypto_api().seal_output(
+        network,
+        &STEALTH_TARI_RESOURCE_ADDRESS,
         stealth_amount,
-        &mask.key,
         view_only.public_key(),
         &nonce,
         Some(&memo),
@@ -408,10 +408,10 @@ async fn build_self_stealth_statement(
     let output_witness = StealthOutputWitness {
         witness: OutputWitness {
             amount: stealth_amount,
-            mask: mask.key,
+            mask: sealed.mask,
             sender_public_nonce: output_public_nonce,
             minimum_value_promise: 0,
-            encrypted_data,
+            encrypted_data: sealed.encrypted_data,
             resource_view_key: None,
         },
         auth: SpendAuthorization::Key(stealth_owner_public_key.to_byte_type()),
@@ -690,17 +690,6 @@ mod tests {
         assert_transfer_denied(&err, account_b);
         let err = claim_fees_err(&daemon, &claimer_1, account_b, Some(1), true, false).await;
         assert_transfer_denied(&err, account_b);
-
-        // Rejecting unauthorized stealth claims must not advance `KeyBranch::StealthMask`.
-        assert!(
-            daemon
-                .context
-                .wallet_sdk()
-                .key_manager_api()
-                .get_all_derived_keys(KeyBranch::StealthMask)
-                .unwrap()
-                .is_empty()
-        );
 
         let legacy_claimer = daemon.api_key("legacy_claimer", "validators:update,transfer:create");
         for (bearer, claim_key_index) in [

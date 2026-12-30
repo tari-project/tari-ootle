@@ -10,9 +10,9 @@ use tari_crypto::{
     tari_utilities::ByteArray,
 };
 use tari_engine_types::crypto::get_commitment_factory;
-use tari_ootle_wallet_crypto::{StealthCryptoApi, memo::Memo};
+use tari_ootle_wallet_crypto::{StealthCryptoApi, kdfs::derive_output_mask, memo::Memo};
 
-use crate::support::{random_key, random_keypair, resource_address_from_seed};
+use crate::support::{random_keypair, resource_address_from_seed};
 
 mod utxo_tag {
     use tari_ootle_address::Network;
@@ -74,6 +74,7 @@ mod stealth_address {
 
 mod encrypted_data {
     use ootle_byte_type::ToByteType;
+    use tari_ootle_address::Network;
 
     use super::*;
 
@@ -92,19 +93,30 @@ mod encrypted_data {
     fn it_encrypts_then_decrypts() {
         let api = StealthCryptoApi;
         let amount = 123456u64;
-        let mask = random_key();
+        let resource_address = resource_address_from_seed(123);
         let (k1, p1) = random_keypair();
         let (k2, p2) = random_keypair();
         let memo = Memo::new_message("Hello, world!").unwrap();
-        let data = api
-            .encrypt_value_and_mask(amount, &mask, &p2, &k1, Some(&memo))
+        let sealed = api
+            .seal_output(Network::Esmeralda, &resource_address, amount, &p2, &k1, Some(&memo))
             .unwrap();
-        let commitment = get_commitment_factory().commit_value(&mask, amount).to_byte_type();
+        let commitment = get_commitment_factory()
+            .commit_value(&sealed.mask, amount)
+            .to_byte_type();
 
-        let decrypted = api.decrypt_utxo_data(&data, &commitment, &k2, &p1, false).unwrap();
+        let decrypted = api
+            .decrypt_utxo_data(&sealed.encrypted_data, &commitment, &k2, &p1, false)
+            .unwrap();
 
         assert_eq!(decrypted.value(), amount);
-        assert_eq!(decrypted.mask().as_bytes(), mask.as_bytes());
+        assert_eq!(decrypted.mask().as_bytes(), sealed.mask.as_bytes());
         assert_eq!(decrypted.memo(), Some(&memo));
+        let derived_mask = derive_output_mask(
+            Network::Esmeralda,
+            &api.derive_encrypted_data_key(&p1, &k2),
+            amount,
+            &resource_address,
+        );
+        assert_eq!(*decrypted.mask(), derived_mask);
     }
 }

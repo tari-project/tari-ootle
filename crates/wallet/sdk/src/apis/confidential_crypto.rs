@@ -1,6 +1,7 @@
 //   Copyright 2023 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
+use ootle_network::Network;
 use tari_common_types::types::PrivateKey;
 use tari_crypto::ristretto::RistrettoPublicKey;
 use tari_ootle_wallet_crypto::{
@@ -10,13 +11,14 @@ use tari_ootle_wallet_crypto::{
     StealthProofError,
     WalletCryptoError,
     confidential,
-    encrypted_data::{decrypt_data, encrypt_data, unblind_output},
+    encrypted_data::{SealedOutput, decrypt_data, seal_output, unblind_output},
     kdfs,
     memo::Memo,
 };
 use tari_template_lib::types::{
     Amount,
     EncryptedData,
+    ResourceAddress,
     confidential::{ConfidentialOutputStatement, ConfidentialWithdrawProof},
     crypto::PedersenCommitmentBytes,
 };
@@ -56,17 +58,20 @@ impl ConfidentialCryptoApi {
         Ok(proof)
     }
 
-    pub fn encrypt_value_and_mask(
+    /// Derives the mask of a new output and encrypts its value, mask and memo to the view key `public_key`. `secret` is
+    /// the output's nonce, which must be fresh for each output.
+    pub fn seal_output(
         &self,
+        network: Network,
+        resource_address: &ResourceAddress,
         amount: u64,
-        mask: &PrivateKey,
-        public_nonce: &RistrettoPublicKey,
+        public_key: &RistrettoPublicKey,
         secret: &PrivateKey,
         memo: Option<&Memo>,
-    ) -> Result<EncryptedData, ConfidentialCryptoApiError> {
-        let key = kdfs::encrypted_data_dh_kdf_aead(secret, public_nonce);
-        let data = encrypt_data(amount, mask, &key, memo)?;
-        Ok(data)
+    ) -> Result<SealedOutput, ConfidentialCryptoApiError> {
+        let key = kdfs::encrypted_data_dh_kdf_aead(secret, public_key);
+        let sealed = seal_output(network, resource_address, amount, &key, memo)?;
+        Ok(sealed)
     }
 
     pub fn decrypt_output_data(

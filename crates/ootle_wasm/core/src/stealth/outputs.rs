@@ -9,7 +9,7 @@ use std::str::FromStr;
 use ootle_byte_type::ToByteType;
 use ootle_network::Network;
 use tari_crypto::{
-    keys::{PublicKey, SecretKey},
+    keys::PublicKey,
     ristretto::{RistrettoPublicKey, RistrettoSecretKey},
     tari_utilities::ByteArray,
 };
@@ -115,13 +115,12 @@ pub struct CreateStealthOutputWitnessParams<'a> {
 /// Build a single stealth output witness entirely client-side, mirroring the wallet daemon's
 /// `StealthOutputsApi::create_output_witness`.
 ///
-/// Generates a fresh random commitment mask and ephemeral nonce, AEAD-encrypts the value+mask to the
+/// Generates a fresh ephemeral nonce, derives the commitment mask from it, AEAD-encrypts the value+mask to the
 /// recipient, derives the spend condition and the UTXO scanning tag, and returns one
 /// [`StealthOutputWitnessJson`] serialized to a JSON string. Collect one such witness per output (including
 /// change) into a JSON array and feed it to [`generate_stealth_outputs_statement`].
 ///
-/// The mask is random rather than HD-derived: recipients (including the sender, for change) always recover
-/// `value` and `mask` by decrypting `encrypted_data`, so determinism is not required.
+/// Recipients (including the sender, for change) recover `value` and `mask` by decrypting `encrypted_data`.
 pub fn create_stealth_output_witness(params: CreateStealthOutputWitnessParams<'_>) -> Result<String, OotleWasmError> {
     let network = Network::try_from(params.network).map_err(|e| OotleWasmError::InvalidNetwork(e.to_string()))?;
     let account_key = public_key_from_bytes(params.destination_account_public_key)?;
@@ -144,12 +143,18 @@ pub fn create_stealth_output_witness(params: CreateStealthOutputWitnessParams<'_
         )));
     }
 
-    let mask = RistrettoSecretKey::random(&mut rand::rng());
     let (nonce_secret, public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
 
     let crypto = StealthCryptoApi::new();
-    let encrypted_data = crypto
-        .encrypt_value_and_mask(params.amount, &mask, &view_key, &nonce_secret, memo.as_ref())
+    let sealed = crypto
+        .seal_output(
+            network,
+            &resource_address,
+            params.amount,
+            &view_key,
+            &nonce_secret,
+            memo.as_ref(),
+        )
         .map_err(|e| OotleWasmError::Stealth(e.to_string()))?;
 
     let auth = pay_to_output_authorization(&pay_to, || {
@@ -164,10 +169,10 @@ pub fn create_stealth_output_witness(params: CreateStealthOutputWitnessParams<'_
     let witness = StealthOutputWitness {
         witness: OutputWitness {
             amount: params.amount,
-            mask,
+            mask: sealed.mask,
             sender_public_nonce: public_nonce,
             minimum_value_promise: params.minimum_value_promise,
-            encrypted_data,
+            encrypted_data: sealed.encrypted_data,
             resource_view_key,
         },
         auth,
@@ -321,6 +326,8 @@ mod tests {
     fn created_witness_is_spendable_and_decryptable() {
         use tari_crypto::commitment::HomomorphicCommitmentFactory;
         use tari_engine_types::crypto::get_commitment_factory;
+        use tari_ootle_wallet_crypto::kdfs::derive_output_mask;
+        use tari_template_lib_types::constants::STEALTH_TARI_RESOURCE_ADDRESS;
 
         let network = Network::LocalNet;
         let (account_sk, account_pk) = RistrettoPublicKey::random_keypair(&mut rand::rng());
@@ -365,6 +372,13 @@ mod tests {
         .unwrap();
         assert_eq!(decrypted.value, amount);
         assert_eq!(decrypted.mask, witness.witness.mask.as_bytes().to_vec());
+        let derived_mask = derive_output_mask(
+            network,
+            &RistrettoSecretKey::from_canonical_bytes(&encryption_key).unwrap(),
+            amount,
+            &STEALTH_TARI_RESOURCE_ADDRESS,
+        );
+        assert_eq!(witness.witness.mask, derived_mask);
 
         // The recipient's one-time spend secret matches the spend condition's public key, so the output
         // is actually spendable.

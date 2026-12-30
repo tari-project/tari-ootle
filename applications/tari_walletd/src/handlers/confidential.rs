@@ -17,7 +17,7 @@ use tari_engine_types::{
 use tari_ootle_common_types::{displayable::Displayable, optional::Optional};
 use tari_ootle_wallet_crypto::OutputWitness;
 use tari_ootle_wallet_sdk::{
-    models::{ConfidentialOutputModel, KeyBranch, OutputStatus},
+    models::{ConfidentialOutputModel, OutputStatus},
     storage::{WalletStoreWriter, WriteableWalletStore},
 };
 use tari_ootle_walletd_client::{
@@ -108,7 +108,6 @@ pub async fn handle_create_transfer_proof(
     // TODO: Any errors from here need to unlock the outputs, ideally just roll back (refactor required but doable).
 
     // TODO: Wrap up key/encrypted data handling in the wallet SDK
-    let output_mask = sdk.key_manager_api().next_key(KeyBranch::ConfidentialMask)?;
     let (nonce_secret, public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
 
     let confidential_amount = req.confidential_amount.to_u64_checked().ok_or_else(|| {
@@ -125,9 +124,10 @@ pub async fn handle_create_transfer_proof(
         .view_only_key()
         .try_from_byte_type()
         .map_err(|e| invalid_params("destination_address", Some(format!("Invalid view key: {e}"))))?;
-    let encrypted_data = sdk.confidential_crypto_api().encrypt_value_and_mask(
+    let sealed_output = sdk.confidential_crypto_api().seal_output(
+        sdk.config_api().get_network()?,
+        &req.resource_address,
         confidential_amount,
-        &output_mask.key,
         &destination_view_key,
         &nonce_secret,
         req.output_memo.as_ref(),
@@ -157,23 +157,23 @@ pub async fn handle_create_transfer_proof(
 
     let output_statement = OutputWitness {
         amount: confidential_amount,
-        mask: output_mask.key,
+        mask: sealed_output.mask,
         sender_public_nonce: public_nonce,
         minimum_value_promise: MIN_CONFIDENTIAL_OUTPUT_VALUE_PROMISE,
-        encrypted_data,
+        encrypted_data: sealed_output.encrypted_data,
         resource_view_key: resource_view_key.clone(),
     };
 
     let maybe_change_statement = if change_amount_u64 > 0 {
-        let change_mask = sdk.key_manager_api().next_key(KeyBranch::ConfidentialMask)?;
         let (nonce_secret, public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
 
         // Change returns to this account, so it is encrypted to this account's own view key, which is the
         // key the output is recorded against below.
         let account_view_key = sdk.key_manager_api().get_key(account.view_only_key_id())?;
-        let encrypted_data = sdk.confidential_crypto_api().encrypt_value_and_mask(
+        let sealed_change = sdk.confidential_crypto_api().seal_output(
+            sdk.config_api().get_network()?,
+            &req.resource_address,
             change_amount_u64,
-            &change_mask.key,
             &account_view_key.to_public_key(),
             &nonce_secret,
             None,
@@ -183,13 +183,13 @@ pub async fn handle_create_transfer_proof(
             account_address: *account.component_address(),
             vault_id: vault.id,
             commitment: get_commitment_factory()
-                .commit_value(&change_mask.key, change_amount_u64)
+                .commit_value(&sealed_change.mask, change_amount_u64)
                 .to_byte_type(),
             value: change_amount,
             sender_public_nonce: Some(public_nonce.to_byte_type()),
             view_only_key_id: account.view_only_key_id(),
             owner_key_id: account.owner_key_id(),
-            encrypted_data: encrypted_data.clone(),
+            encrypted_data: sealed_change.encrypted_data.clone(),
             memo: None,
             public_asset_tag: None,
             status: OutputStatus::LockedUnconfirmed,
@@ -198,9 +198,9 @@ pub async fn handle_create_transfer_proof(
 
         Some(OutputWitness {
             amount: change_amount_u64,
-            mask: change_mask.key,
+            mask: sealed_change.mask,
             sender_public_nonce: public_nonce,
-            encrypted_data,
+            encrypted_data: sealed_change.encrypted_data,
             minimum_value_promise: MIN_CONFIDENTIAL_OUTPUT_VALUE_PROMISE,
             resource_view_key,
         })
@@ -311,11 +311,11 @@ pub async fn handle_create_output_proof(
         .to_view_key_public_key()
         .map_err(|e| invalid_params("resource_address", Some(format!("Invalid resource view key: {e}"))))?;
 
-    let output_mask = sdk.key_manager_api().next_key(KeyBranch::ConfidentialMask)?;
     let (nonce_secret, public_nonce) = RistrettoPublicKey::random_keypair(&mut rand::rng());
-    let encrypted_data = sdk.confidential_crypto_api().encrypt_value_and_mask(
+    let sealed_output = sdk.confidential_crypto_api().seal_output(
+        sdk.config_api().get_network()?,
+        &req.resource_address,
         req.amount,
-        &output_mask.key,
         &destination_view_key,
         &nonce_secret,
         req.output_memo.as_ref(),
@@ -323,10 +323,10 @@ pub async fn handle_create_output_proof(
 
     let statement = OutputWitness {
         amount: req.amount,
-        mask: output_mask.key,
+        mask: sealed_output.mask,
         sender_public_nonce: public_nonce,
         minimum_value_promise: MIN_CONFIDENTIAL_OUTPUT_VALUE_PROMISE,
-        encrypted_data,
+        encrypted_data: sealed_output.encrypted_data,
         resource_view_key,
     };
     let proof = sdk
@@ -465,7 +465,7 @@ mod tests {
     use tari_ootle_transaction::UnsignedTransaction;
     use tari_ootle_wallet_sdk::{
         crypto::memo::Memo,
-        models::{KeyId, LockOwner, WalletLockId},
+        models::{KeyBranch, KeyId, LockOwner, WalletLockId},
         storage::{ReadableWalletStore, WalletStoreReader},
     };
     use tari_ootle_walletd_client::types::TransactionRequestCreateRequest;

@@ -1,20 +1,29 @@
 //   Copyright 2024 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use chacha20poly1305::Key;
+use blake2::Blake2b;
+use chacha20poly1305::{Key, aead::generic_array::GenericArray};
+use digest::{Digest, consts::U64};
 use ootle_network::Network;
 use tari_crypto::{
     dhke::DiffieHellmanSharedSecret,
+    hashing::DomainSeparation,
     keys::{PublicKey, SecretKey},
     ristretto::{RistrettoPublicKey, RistrettoSecretKey},
 };
 use tari_ootle_common_types::base_layer_hashing::encrypted_data_hasher;
 use tari_template_lib_types::{ResourceAddress, crypto::UtxoTag};
-use tari_utilities::{Hidden, hidden_type, safe_array::SafeArray};
+use tari_utilities::{ByteArray, Hidden, hidden_type, safe_array::SafeArray};
 use zeroize::Zeroize;
 
 use crate::{
-    hashers::{KdfHasher, stealth_output_tag_hasher64, stealth_owner_hasher64, stealth_spend_auth_hasher64},
+    hashers::{
+        KdfHasher,
+        OotleWalletHashDomain,
+        stealth_output_tag_hasher64,
+        stealth_owner_hasher64,
+        stealth_spend_auth_hasher64,
+    },
     safe_key::SafeAeadKey,
 };
 
@@ -39,6 +48,41 @@ pub fn encrypted_data_dh_kdf_aead(
     // Must match base layer burn
     let hasher = encrypted_data_hasher();
     dh_kdf_aead(hasher, private_key, public_key)
+}
+
+/// Derives the commitment mask of an output from its `encryption_key` (see [`encrypted_data_dh_kdf_aead`]), `amount`
+/// and `resource_address`:
+///
+/// ```text
+/// mask = Blake2b-512( lp("com.tari.ootle.wallet.v1.output_mask_v1.n<network byte>")
+///                   || lp(encryption_key) || lp(amount as u64 LE) || lp(resource_address) ) mod l
+/// ```
+///
+/// where `lp(x)` is `x` prefixed with its length as a little-endian u64. The hash ties the commitment to one amount, so
+/// the output can still be proven to hold that amount if discrete logarithms become computable.
+///
+/// Every sender must derive the same bytes. A wrong mask still yields a spendable output, so nothing but the fixed
+/// vectors in this module's tests reveals a mistake here.
+pub fn derive_output_mask(
+    network: Network,
+    encryption_key: &RistrettoSecretKey,
+    amount: u64,
+    resource_address: &ResourceAddress,
+) -> RistrettoSecretKey {
+    let mut hasher = Blake2b::<U64>::default();
+    OotleWalletHashDomain::add_domain_separation_tag(&mut hasher, format!("output_mask_v1.n{}", network.as_byte()));
+    for input in [
+        encryption_key.as_bytes(),
+        amount.to_le_bytes().as_slice(),
+        resource_address.as_bytes(),
+    ] {
+        Digest::update(&mut hasher, (input.len() as u64).to_le_bytes());
+        Digest::update(&mut hasher, input);
+    }
+    let mut hash = SafeKey64::default();
+    Digest::finalize_into(hasher, GenericArray::from_mut_slice(hash.as_mut()));
+    RistrettoSecretKey::from_uniform_bytes(hash.as_ref())
+        .expect("Blake2b<U64> produces 64 bytes which is valid uniform input")
 }
 
 /// Generate a Diffie-Hellman secret key `H(DH(s1, s2*G))`
@@ -285,5 +329,62 @@ mod tests {
         let owner = owner_stealth_dh_secret(network, &account_secret, &account_secret, &public_nonce);
         let spend_auth = spend_auth_dh_secret(network, &account_secret, &public_nonce, 0);
         assert_ne!(owner, spend_auth);
+    }
+
+    fn mask_inputs() -> (RistrettoSecretKey, ResourceAddress) {
+        let encryption_key = RistrettoSecretKey::from_uniform_bytes(&[7u8; 64]).unwrap();
+        (encryption_key, ResourceAddress::from_array([0xab; 32]))
+    }
+
+    /// The masks in this test are computed by an independent implementation of the documented hash.
+    #[test]
+    fn output_mask_matches_fixed_vectors() {
+        let (key, resource) = mask_inputs();
+        assert_eq!(
+            hex(&key),
+            "4f88a4e6ee89448a694f7179f940d53667327ad213e971c918e18c27679f6e05"
+        );
+        for (network, amount, expected) in [
+            (
+                Network::MainNet,
+                0,
+                "818934be6a1538d199eeb127b07d654279b65c204d72c42c93b173756d04a80f",
+            ),
+            (
+                Network::MainNet,
+                1_000_000,
+                "8765288ba79391e7b302caf44828e9ca90344419ac9755c613eab7beefb44705",
+            ),
+            (
+                Network::Esmeralda,
+                1_000_000,
+                "4dc504f408b8df6143619c42a8d2fee16ba93bce4e250853984943913bbfcb0a",
+            ),
+            (
+                Network::LocalNet,
+                u64::MAX,
+                "b1355fe2a16aac97ab5951819aa90d7eed9adf6f5a99e9887a386013fff38604",
+            ),
+        ] {
+            assert_eq!(hex(&derive_output_mask(network, &key, amount, &resource)), expected);
+        }
+    }
+
+    fn hex(secret: &RistrettoSecretKey) -> String {
+        secret.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn output_mask_binds_every_input() {
+        let (key, resource) = mask_inputs();
+        let mask = derive_output_mask(Network::LocalNet, &key, 100, &resource);
+        let (other_key, _) = create_key_pair();
+        let other_resource = ResourceAddress::from_array([0xac; 32]);
+
+        assert_eq!(mask, derive_output_mask(Network::LocalNet, &key, 100, &resource));
+        assert_ne!(mask, derive_output_mask(Network::Esmeralda, &key, 100, &resource));
+        assert_ne!(mask, derive_output_mask(Network::LocalNet, &other_key, 100, &resource));
+        assert_ne!(mask, derive_output_mask(Network::LocalNet, &key, 101, &resource));
+        assert_ne!(mask, derive_output_mask(Network::LocalNet, &key, 100, &other_resource));
     }
 }

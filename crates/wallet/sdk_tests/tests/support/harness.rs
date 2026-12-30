@@ -280,14 +280,20 @@ impl<TNetwork: WalletNetworkInterface> TestWithNetwork<TNetwork> {
             &public_nonce,
             resource_address,
         );
-        let mask = random_key();
-        let commitment = commit_range_provable_amount(&mask, amount.into())
+        let sealed = sdk
+            .stealth_crypto_api()
+            .seal_output(
+                sdk.network(),
+                resource_address,
+                amount,
+                &view_public_key,
+                nonce_secret,
+                None,
+            )
+            .unwrap();
+        let commitment = commit_range_provable_amount(&sealed.mask, amount.into())
             .unwrap()
             .to_byte_type();
-        let encrypted_data = sdk
-            .stealth_crypto_api()
-            .encrypt_value_and_mask(amount, &mask, &view_public_key, nonce_secret, None)
-            .unwrap();
         let stealth_owner_public_key = sdk
             .stealth_crypto_api()
             .derive_stealth_owner_public_key(sdk.network(), &owner_public_key, &view_public_key, nonce_secret)
@@ -296,7 +302,7 @@ impl<TNetwork: WalletNetworkInterface> TestWithNetwork<TNetwork> {
         let utxo = Utxo::new(UtxoOutput {
             output: OutputBody {
                 public_nonce: public_nonce.to_byte_type(),
-                encrypted_data,
+                encrypted_data: sealed.encrypted_data,
                 minimum_value_promise: 0,
                 viewable_balance: None,
             },

@@ -24,10 +24,10 @@ pub enum KeyType {
     /// enabled.
     ElgamalEncryptionViewKey = 0x02,
     /// The stealth mask branch, which holds masks of stealth outputs. New outputs take their mask from
-    /// `derive_output_mask`, not from this branch.
+    /// `derive_output_mask`.
     StealthMask = 0x03,
     /// The confidential mask branch, which holds masks of confidential outputs. New outputs take their mask from
-    /// `derive_output_mask`, not from this branch.
+    /// `derive_output_mask`.
     ConfidentialMask = 0x04,
     /// Used to generate nonces that need to be recreated later, e.g. to derive the DH secret for claim burn
     Nonce = 0x05,

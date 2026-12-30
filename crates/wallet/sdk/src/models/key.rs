@@ -26,10 +26,10 @@ pub enum KeyBranch {
     /// enabled.
     ElgamalEncryptionViewKey,
     /// The stealth mask branch, which holds masks of stealth outputs. New outputs take their mask from
-    /// `derive_output_mask`, not from this branch.
+    /// `derive_output_mask`.
     StealthMask,
     /// The confidential mask branch, which holds masks of confidential outputs. New outputs take their mask from
-    /// `derive_output_mask`, not from this branch.
+    /// `derive_output_mask`.
     ConfidentialMask,
     /// Used to generate nonces that need to be recreated later, e.g. to derive the DH secret for claim burn
     Nonce,

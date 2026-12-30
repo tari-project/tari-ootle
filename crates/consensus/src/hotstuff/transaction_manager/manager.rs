@@ -2902,6 +2902,7 @@ mod tests {
                 *transaction.id(),
                 execution,
                 false,
+                None,
             )?;
 
             let PreparedTransaction::MultiShard(multishard) = prepared else {

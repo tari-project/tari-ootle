@@ -128,14 +128,7 @@ pub async fn fetch_utxos(
     Extension(context): Extension<HandlerContext>,
     Json(req): Json<GetUtxosRequest>,
 ) -> HandlerResult<Json<GetUtxosResponse>> {
-    if req.tag_and_nonce_pairs.len() > 1000 {
-        return Err(ErrorResponse::bad_request("cannot query more than 1000 UTXOs"));
-    }
-    if !req.unspent_at.is_empty() && req.unspent_at.len() != req.tag_and_nonce_pairs.len() {
-        return Err(ErrorResponse::bad_request(
-            "unspent_at must be empty or hold one entry for each tag and nonce pair",
-        ));
-    }
+    validate_fetch_utxos_request(&req)?;
     let fetched = context
         .substate_manager()
         .fetch_utxos(
@@ -153,4 +146,60 @@ pub async fn fetch_utxos(
         spent: fetched.spent,
         next_cursor: fetched.next_cursor,
     }))
+}
+
+fn validate_fetch_utxos_request(req: &GetUtxosRequest) -> Result<(), ErrorResponse> {
+    if req.tag_and_nonce_pairs.len() > 1000 {
+        return Err(ErrorResponse::bad_request("cannot query more than 1000 UTXOs"));
+    }
+    if !req.unspent_at.is_empty() && req.unspent_at.len() != req.tag_and_nonce_pairs.len() {
+        return Err(ErrorResponse::bad_request(
+            "unspent_at must be empty or hold one entry for each tag and nonce pair",
+        ));
+    }
+    if req
+        .unspent_at
+        .iter()
+        .flatten()
+        .any(|(shard, _)| shard.is_global() || *shard > NumPreshards::MAX_SHARD)
+    {
+        return Err(ErrorResponse::bad_request(format!(
+            "unspent_at contains invalid shard. Cannot query UTXOs in global shard or greater than max shard {} \
+             exceeded",
+            NumPreshards::MAX_SHARD.as_u32()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_ootle_common_types::{StateVersion, shard::Shard};
+    use tari_template_lib_types::{
+        ObjectKey,
+        ResourceAddress,
+        crypto::{RistrettoPublicKeyBytes, UtxoTag},
+    };
+
+    use super::*;
+
+    #[test]
+    fn fetch_utxos_rejects_global_or_out_of_range_shards_in_unspent_at() {
+        let pair = (UtxoTag::new(1), RistrettoPublicKeyBytes::zero());
+        let resource_address = ResourceAddress::new(ObjectKey::from_array([1; ObjectKey::LENGTH]));
+        for invalid_shard in [Shard::global(), Shard::from(NumPreshards::MAX_SHARD.as_u32() + 1)] {
+            let req = GetUtxosRequest {
+                tag_and_nonce_pairs: vec![pair],
+                resource_address,
+                unspent_at: vec![Some((invalid_shard, StateVersion::new(1)))],
+                cursor: None,
+            };
+            let err = validate_fetch_utxos_request(&req).unwrap_err();
+            assert_eq!(
+                err.status,
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid shard {invalid_shard} must be rejected"
+            );
+        }
+    }
 }

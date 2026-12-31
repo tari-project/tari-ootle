@@ -100,13 +100,29 @@ fn read_utxos<TTx: IndexerStoreReadTransaction>(
     cursor: Option<UtxoId>,
     limit: u32,
 ) -> Result<FetchedUtxos, StorageError> {
-    let mut utxos =
-        tx.utxos_get_unspent_by_public_nonce_and_tag(resource_address, public_nonce_and_tag, cursor, limit + 1)?;
-    let next_cursor = if utxos.len() > limit as usize {
-        utxos.truncate(limit as usize);
-        utxos.last().map(|(id, _)| *id)
+    if public_nonce_and_tag.is_empty() {
+        return Ok(FetchedUtxos {
+            utxos: Vec::new(),
+            spent: Vec::new(),
+            next_cursor: None,
+        });
+    }
+    let (utxos, next_cursor) = if limit == 0 {
+        (Vec::new(), None)
     } else {
-        None
+        let mut utxos = tx.utxos_get_unspent_by_public_nonce_and_tag(
+            resource_address,
+            public_nonce_and_tag,
+            cursor,
+            limit.saturating_add(1),
+        )?;
+        let next_cursor = if utxos.len() > limit as usize {
+            utxos.truncate(limit as usize);
+            utxos.last().map(|(id, _)| *id)
+        } else {
+            None
+        };
+        (utxos, next_cursor)
     };
     let mut spent = tx.utxos_get_spent_public_nonce_and_tag(resource_address, public_nonce_and_tag)?;
     if unspent_at.iter().all(Option::is_none) {
@@ -121,19 +137,18 @@ fn read_utxos<TTx: IndexerStoreReadTransaction>(
         .key_value_get_value::<_, SyncProgress>(Key::SyncProgress)
         .optional()?
         .unwrap_or_default();
-    let reported = spent.iter().copied().collect::<HashSet<_>>();
+    let mut seen = spent.iter().copied().collect::<HashSet<_>>();
     let promoted = public_nonce_and_tag
         .iter()
         .zip(unspent_at)
         .filter(|(pair, unspent_at)| {
-            !reported.contains(*pair) &&
-                unspent_at.is_some_and(|(shard, state_version)| {
-                    // A shard nothing is promoted of has no entry
-                    progress
-                        .verified
-                        .get(&shard)
-                        .is_some_and(|verified| verified.state_version >= state_version)
-                })
+            unspent_at.is_some_and(|(shard, state_version)| {
+                // A shard nothing is promoted of has no entry
+                progress
+                    .verified
+                    .get(&shard)
+                    .is_some_and(|verified| verified.state_version >= state_version)
+            }) && seen.insert(**pair)
         })
         .map(|(pair, _)| *pair)
         .collect::<Vec<_>>();
@@ -818,5 +833,73 @@ mod tests {
             matches!(err, SubstateManagerError::InputSubstateIsDown { version, .. } if version == SubstateVersion::new(3)),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn duplicate_placed_pairs_report_spent_once_and_u32_max_limit_does_not_overflow() {
+        use tari_state_tree::TransitionAccumulator;
+
+        use crate::network_state_sync::VerifiedShardVersion;
+
+        let (_dir, store) = crate::storage_sqlite::temp_store().await;
+        let mut progress = SyncProgress::default();
+        progress.record_verified(Shard::from(1u32), VerifiedShardVersion {
+            state_version: StateVersion::new(10),
+            epoch: Epoch(1),
+            transition_acc: TransitionAccumulator::zero(),
+        });
+        store
+            .with_write_tx(move |tx| {
+                tx.batch_insert_utxo_updates(Epoch(1), [crate::storage_sqlite::unspent_at(2, 5)])?;
+                tx.key_value_set(Key::SyncProgress, progress)
+            })
+            .await
+            .unwrap();
+
+        let pairs = [pair(1), pair(1), pair(1)];
+        let unspent_at = [
+            Some((Shard::from(1u32), StateVersion::new(50))),
+            Some((Shard::from(1u32), StateVersion::new(5))),
+            Some((Shard::from(1u32), StateVersion::new(8))),
+        ];
+        for limit in [10, u32::MAX] {
+            let store = store.clone();
+            let fetched = store
+                .with_read_tx(move |tx| {
+                    read_utxos(
+                        tx,
+                        &crate::storage_sqlite::utxo_resource(),
+                        &pairs,
+                        &unspent_at,
+                        None,
+                        limit,
+                    )
+                })
+                .await
+                .unwrap();
+
+            assert!(fetched.utxos.is_empty());
+            assert_eq!(
+                fetched.spent,
+                [pair(1)],
+                "duplicate placed pairs sharing a tag and nonce must be reported in spent only once"
+            );
+        }
+
+        let zero_limit = store
+            .clone()
+            .with_read_tx(move |tx| read_utxos(tx, &crate::storage_sqlite::utxo_resource(), &[pair(2)], &[], None, 0))
+            .await
+            .unwrap();
+        assert!(zero_limit.utxos.is_empty());
+        assert_eq!(zero_limit.next_cursor, None);
+
+        let empty_pairs = store
+            .with_read_tx(move |tx| read_utxos(tx, &crate::storage_sqlite::utxo_resource(), &[], &[], None, 10))
+            .await
+            .unwrap();
+        assert!(empty_pairs.utxos.is_empty());
+        assert!(empty_pairs.spent.is_empty());
+        assert_eq!(empty_pairs.next_cursor, None);
     }
 }

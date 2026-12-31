@@ -200,6 +200,7 @@ impl<TConsensusSpec: ConsensusSpec> HotstuffWorker<TConsensusSpec> {
             config.consensus_constants.max_transaction_validity_epochs,
             config.consensus_constants.max_block_pledge_bytes,
             config.consensus_constants.max_transaction_input_load_bytes,
+            config.consensus_constants.max_cross_shard_lock_wait_blocks,
         );
         let uncommitted_templates = transaction_manager.uncommitted_templates().clone();
 

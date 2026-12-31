@@ -69,6 +69,7 @@ use crate::{
         ForeignProposal,
         ForeignProposalRecord,
         ForeignProposalStatus,
+        GrantedSubstateLock,
         LivenessCounters,
         LockConflict,
         LockedSubstateValue,
@@ -450,6 +451,13 @@ pub trait StateStoreReadTransaction: Sized {
         chain: &PendingChain,
         substate_id: &SubstateId,
     ) -> Result<SubstateLock, StorageError>;
+
+    /// Every lock held on the substate by the chain ending at the chain's leaf, in no particular order.
+    fn substate_locks_get_all_for_substate_in_chain(
+        &self,
+        chain: &PendingChain,
+        substate_id: &SubstateId,
+    ) -> Result<Vec<GrantedSubstateLock>, StorageError>;
 
     fn pending_state_tree_diffs_get_all_up_to_commit_block(
         &self,

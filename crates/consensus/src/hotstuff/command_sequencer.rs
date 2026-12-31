@@ -251,7 +251,7 @@ where
             .transaction_execution(&transaction_id)
             .filter(|execution| execution.decision().is_abort())
             .map(|execution| execution.transaction_execution().clone());
-        let prepared = match foreign_abort {
+        let mut prepared = match foreign_abort {
             Some(execution) => {
                 info!(
                     target: LOG_TARGET,
@@ -279,6 +279,23 @@ where
             ),
         }
         .map_err(|e| HotStuffError::TransactionExecutorError(e.to_string()))?;
+
+        if prepared.lock_status().is_deferrable_conflict() {
+            let transaction = pool_record.get_transaction(substate_store.read_transaction())?;
+            let expired = self
+                .transaction_manager
+                .abort_if_lock_wait_expired(
+                    substate_store,
+                    self.local_committee_info,
+                    transaction.transaction(),
+                    &transaction_id,
+                    &self.chain_tip,
+                )
+                .map_err(|e| HotStuffError::TransactionExecutorError(e.to_string()))?;
+            if let Some(execution) = expired {
+                prepared = PreparedTransaction::new_multishard_executed(execution, LockStatus::new());
+            }
+        }
 
         if prepared.lock_status().is_deferrable_conflict() {
             let details = prepared

@@ -27,6 +27,7 @@ use tari_engine_types::{
 use tari_ootle_common_types::{
     Epoch,
     ExtraData,
+    InputDeclaration,
     LockIntent,
     NodeHeight,
     NumPreshards,
@@ -61,6 +62,7 @@ use tari_ootle_storage::{
         MultiShardAtom,
         NoVoteReason,
         SubstateChange,
+        SubstateLock,
         SubstatePledge,
         SubstateRecord,
         SubstateTransition,
@@ -328,6 +330,8 @@ fn component_id_in(shard_group: ShardGroup) -> SubstateId {
         .expect("some seed falls in the shard group")
 }
 
+const MAX_LOCK_WAIT_BLOCKS: u64 = 3;
+
 /// A chain of the zero block, an uncommitted child of it, and the block a replica evaluates extending that child.
 struct Replica {
     store: TestStore,
@@ -366,7 +370,14 @@ impl Replica {
         let executor = ScriptedExecutor::default();
         let replica = Self {
             store,
-            manager: ConsensusTransactionManager::new(executor.clone(), NETWORK, 2160, usize::MAX, usize::MAX),
+            manager: ConsensusTransactionManager::new(
+                executor.clone(),
+                NETWORK,
+                2160,
+                usize::MAX,
+                usize::MAX,
+                MAX_LOCK_WAIT_BLOCKS,
+            ),
             executor,
             committee: CommitteeInfo::new(
                 NUM_PRESHARDS,
@@ -1761,6 +1772,182 @@ mod local_prepare {
             ),
             "{:?}",
             evaluation.no_vote
+        );
+    }
+}
+
+mod cross_shard_lock_wait {
+    use super::*;
+
+    /// How the waiting transaction's id compares to the id of the transaction holding the lock.
+    enum Waiter {
+        LowerId,
+        HigherId,
+    }
+
+    /// A transaction that declares each of `inputs`, writing those paired with `true`.
+    fn declaring(seed: u64, inputs: &[(&SubstateId, bool)]) -> Transaction {
+        inputs
+            .iter()
+            .fold(Transaction::builder_localnet(Epoch(100)), |builder, (id, is_write)| {
+                builder.add_input(if *is_write {
+                    InputDeclaration::write((*id).clone())
+                } else {
+                    InputDeclaration::read((*id).clone())
+                })
+            })
+            .build_and_seal(&PrivateKey::from(seed))
+    }
+
+    fn pool(replica: &Replica, transaction: Transaction) -> TransactionId {
+        let id = transaction.calculate_id();
+        replica.executor.script(id, commits());
+        replica
+            .store
+            .with_write_tx(|tx| {
+                TransactionRecord::new(transaction).insert(tx)?;
+                tx.transaction_pool_insert_new(id, Decision::Commit, &Evidence::empty(), true, false, Epoch(100), 0)
+            })
+            .unwrap();
+        id
+    }
+
+    /// A replica on which a cross-shard transaction prepared in the parent block holds a lock on a local component,
+    /// and another that conflicts with it waits. Returns the waiting transaction.
+    fn waiting(
+        waiter: Waiter,
+        holder_writes: bool,
+        waiter_writes: bool,
+        waiter_is_cross_shard: bool,
+    ) -> (Replica, TransactionId) {
+        let (local, foreign) = local_and_foreign_halves();
+        let replica = Replica::in_committee(local, 2);
+        let shared = component_id_in(local);
+        let remote = component_id_in(foreign);
+        replica.add_substate(&shared);
+        let holder = pool(&replica, declaring(1, &[(&shared, holder_writes), (&remote, true)]));
+        let mut waiter_inputs = vec![(&shared, waiter_writes)];
+        if waiter_is_cross_shard {
+            waiter_inputs.push((&remote, true));
+        }
+        let transaction = (2..)
+            .map(|seed| declaring(seed, &waiter_inputs))
+            .find(|transaction| match waiter {
+                Waiter::LowerId => transaction.calculate_id() < holder,
+                Waiter::HigherId => transaction.calculate_id() > holder,
+            })
+            .unwrap();
+        let waiting = pool(&replica, transaction);
+        replica.prepare_in_parent(&multishard_atom(&replica.honest_new_multishard_command(&holder)));
+        (replica, waiting)
+    }
+
+    /// The command the proposer of a block extending the candidate sequences for the New transaction `id`, or `None`
+    /// if it leaves the transaction out.
+    fn propose(replica: &Replica, id: &TransactionId) -> Option<Command> {
+        let tip = replica.candidate.as_leaf();
+        replica
+            .store
+            .with_read_tx(|tx| {
+                let mut substate_store = PendingSubstateStore::init(tx, tip, NUM_PRESHARDS)?;
+                let mut change_set = ProposedBlockChangeSet::new(tip);
+                let sequencer = CommandSequencer::for_proposal(
+                    &replica.manager,
+                    &replica.committee,
+                    tip,
+                    replica.candidate.epoch(),
+                    replica.candidate.to_locked_epoch(),
+                    usize::MAX,
+                );
+                let command = sequencer
+                    .sequence(replica.pending_record(id), false, &mut substate_store, &change_set)
+                    .unwrap()
+                    .ok()
+                    .map(|derived| {
+                        sequencer
+                            .commit(derived, &mut change_set, &mut BlockTotals::default())
+                            .unwrap()
+                    });
+                Ok::<_, StorageError>(command)
+            })
+            .unwrap()
+    }
+
+    /// Extends the chain until the proposer measures the lock held in the parent block as `blocks` blocks old.
+    fn extend_until_held_for(replica: &mut Replica, blocks: u64) {
+        // The candidate is one block above the parent that granted the lock
+        for _ in 1..blocks {
+            replica.extend();
+        }
+    }
+
+    #[test]
+    fn a_transaction_waiting_too_long_on_a_higher_id_is_aborted_by_proposer_and_replica() {
+        for (holder_writes, waiter_writes) in [(true, true), (true, false), (false, true)] {
+            let (mut replica, id) = waiting(Waiter::LowerId, holder_writes, waiter_writes, true);
+            extend_until_held_for(&mut replica, MAX_LOCK_WAIT_BLOCKS);
+            assert!(propose(&replica, &id).is_none(), "aborted before the limit");
+
+            replica.extend();
+            let command = propose(&replica, &id).expect("the wait is over the limit");
+            assert!(
+                matches!(&command, Command::LocalAccept(atom) if atom.decision.is_abort()),
+                "{command}"
+            );
+
+            replica.extend();
+            let evaluation = replica.evaluate(&[command]);
+            assert_voted(&evaluation, TransactionPoolStage::LocalAccepted, true);
+            assert!(
+                matches!(&evaluation.reject_reasons[..], [Some(
+                    RejectReason::FailedToLockInputs(_)
+                )]),
+                "{:?}",
+                evaluation.reject_reasons
+            );
+        }
+    }
+
+    #[test]
+    fn a_transaction_waiting_on_a_lower_id_keeps_waiting() {
+        let (mut replica, id) = waiting(Waiter::HigherId, false, true, true);
+        extend_until_held_for(&mut replica, MAX_LOCK_WAIT_BLOCKS * 3);
+        assert!(propose(&replica, &id).is_none());
+    }
+
+    #[test]
+    fn a_transaction_with_only_local_inputs_keeps_waiting() {
+        let (mut replica, id) = waiting(Waiter::LowerId, true, true, false);
+        extend_until_held_for(&mut replica, MAX_LOCK_WAIT_BLOCKS * 3);
+        assert!(propose(&replica, &id).is_none());
+    }
+
+    /// A substate can have many readers, and only the latest is reported as the conflict.
+    #[test]
+    fn a_newer_reader_does_not_hide_an_overdue_one() {
+        let (mut replica, id) = waiting(Waiter::LowerId, false, true, true);
+        extend_until_held_for(&mut replica, MAX_LOCK_WAIT_BLOCKS + 1);
+        let shared = component_id_in(replica.committee.shard_group());
+        let newer = SubstateLock::new(
+            TransactionId::new([0; 32]),
+            SubstateVersion::ZERO,
+            SubstateLockType::Read,
+            false,
+        );
+        replica
+            .store
+            .with_write_tx(|tx| {
+                tx.substate_locks_insert_all(
+                    &replica.candidate.as_leaf(),
+                    &indexmap::IndexMap::from([(shared, vec![newer])]),
+                )
+            })
+            .unwrap();
+
+        let command = propose(&replica, &id).expect("the older reader is over the limit");
+        assert!(
+            matches!(&command, Command::LocalAccept(atom) if atom.decision.is_abort()),
+            "{command}"
         );
     }
 }

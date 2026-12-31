@@ -446,6 +446,8 @@ pub enum RuntimeError {
     UnreturnedBuckets { bucket_ids: Vec<BucketId> },
     #[error("Proof(s) {} were neither dropped nor returned by the call", .proof_ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))]
     UnreturnedProofs { proof_ids: Vec<ProofId> },
+    #[error("Address allocation(s) {} were neither used nor returned by the call", .allocation_ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))]
+    UnreturnedAddressAllocations { allocation_ids: Vec<AddressAllocationId> },
     #[error("No active call frame")]
     NoActiveCallFrame,
     #[error("Max call depth {max_depth} exceeded")]
@@ -664,6 +666,7 @@ impl RuntimeError {
             Self::OrphanedSubstates { .. } |
             Self::UnreturnedBuckets { .. } |
             Self::UnreturnedProofs { .. } |
+            Self::UnreturnedAddressAllocations { .. } |
             Self::AddressAllocationNotUsed { .. } => C::DanglingResources,
 
             Self::TooManyEntities(_) | Self::MaxCallDepthExceeded { .. } => C::LimitExceeded,

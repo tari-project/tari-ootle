@@ -74,7 +74,9 @@ fn it_fails_if_address_allocation_is_not_used() {
         vec![],
     );
 
-    assert_reject_reason(reason, TransactionCommitError::DanglingAddressAllocations { count: 1 });
+    assert_reject_reason(reason, RuntimeError::UnreturnedAddressAllocations {
+        allocation_ids: vec![0],
+    });
     let reason = test.execute_expect_failure(
         Transaction::builder_localnet(Epoch(1))
             .call_function(template_addr, "drop_resource_allocation", args![])
@@ -82,7 +84,9 @@ fn it_fails_if_address_allocation_is_not_used() {
         vec![],
     );
 
-    assert_reject_reason(reason, TransactionCommitError::DanglingAddressAllocations { count: 1 });
+    assert_reject_reason(reason, RuntimeError::UnreturnedAddressAllocations {
+        allocation_ids: vec![0],
+    });
 }
 
 #[test]
@@ -208,7 +212,8 @@ fn it_scopes_address_allocations() {
     let reason = test.execute_expect_failure(
         Transaction::builder_localnet(Epoch(1))
             .allocate_component_address("my_addr") // Allocates 0
-            // We pass in the allocation ids as numbers to prevent them explicitly coming into scope. e.g. like a malicious contract attempting to guess the id
+            // We pass in the allocation ids as numbers to prevent them explicitly coming into scope. e.g. like a
+            // malicious contract attempting to guess the id
             .call_function(template_addr, "attempt_access_to_component_alloc_addr", args![0])
             .build_and_seal(test.secret_key()),
         vec![],

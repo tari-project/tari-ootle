@@ -54,8 +54,8 @@ where
     TValidator: Validator<Transaction, Context = Epoch, Error = TransactionValidationError> + Send + Sync + 'static,
     TStateStore: StateStore<Addr = PeerAddress> + Send + Sync + 'static,
 {
-    // This channel only needs to be size 1, because each mempool request must wait for a reply and the mempool is
-    // running on a single task and so there is no benefit to buffering multiple requests.
+    // This channel only needs to be size 1, because each mempool request must wait for a reply and the mempool takes
+    // requests on a single task and so there is no benefit to buffering multiple requests.
     let (tx_mempool_request, rx_mempool_request) = mpsc::channel(1);
 
     #[cfg(feature = "metrics")]

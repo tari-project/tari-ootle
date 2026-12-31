@@ -44,6 +44,22 @@ impl ConsensusHandle {
         )
     }
 
+    /// A handle to a running consensus in epoch 0, with the queue of transactions handed to it.
+    #[cfg(test)]
+    pub(crate) fn for_test_running(
+        events: &broadcast::Sender<HotstuffEvent>,
+    ) -> (Self, mpsc::Receiver<(Transaction, usize)>) {
+        let (_, rx_current_state) = watch::channel(ConsensusCurrentState::Running);
+        let (tx_new_transaction, rx_new_transaction) = mpsc::channel(10);
+        let handle = Self::new(
+            rx_current_state,
+            EventSubscription::new(events.downgrade()),
+            CurrentView::detached(),
+            tx_new_transaction,
+        );
+        (handle, rx_new_transaction)
+    }
+
     pub fn current_epoch(&self) -> Epoch {
         self.current_view.get_epoch()
     }

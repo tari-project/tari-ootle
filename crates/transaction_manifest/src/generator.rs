@@ -1,9 +1,10 @@
 //   Copyright 2022 The Tari Project
 //   SPDX-License-Identifier: BSD-3-clause
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use proc_macro2::Ident;
+use syn::ext::IdentExt;
 use tari_engine_types::substate::SubstateId;
 use tari_ootle_transaction::{
     Blob,
@@ -14,6 +15,7 @@ use tari_ootle_transaction::{
     args::{InstructionArg, WorkspaceId, WorkspaceOffsetId},
     call_arg,
 };
+use tari_template_builtin::ACCOUNT_TEMPLATE_ADDRESS;
 use tari_template_lib_types::{ComponentAddress, TemplateAddress, crypto::RistrettoPublicKeyBytes};
 
 use crate::{
@@ -57,8 +59,13 @@ enum Resolved<'a> {
     Blob,
 }
 
+/// The logical name `ident` refers to, without any leading `r#` raw-identifier prefix.
+fn ident_name(ident: &Ident) -> String {
+    ident.unraw().to_string()
+}
+
 pub struct ManifestInstructionGenerator {
-    imported_templates: HashMap<Ident, TemplateAddress>,
+    imported_templates: HashMap<String, TemplateAddress>,
     /// Names bound by the manifest. A later `let` replaces an earlier binding of the same name.
     bindings: HashMap<String, Binding>,
     /// Caller-supplied inputs. A bare identifier resolves to one only when the manifest does not bind that name.
@@ -97,32 +104,49 @@ impl ManifestInstructionGenerator {
         }
     }
 
+    fn reset_state(&mut self) {
+        self.imported_templates.clear();
+        self.bindings.clear();
+        self.current_workspace_id = WorkspaceId::default();
+        self.generated_instructions = 0;
+        self.blob_indices.clear();
+        self.output_blobs = Blobs::empty();
+        self.functions.clear();
+        self.call_depth = 0;
+    }
+
     pub fn generate_instructions(&mut self, ast: ManifestAst) -> Result<ManifestInstructions, ManifestError> {
+        self.reset_state();
+
         for import in ast.parsed.defines {
+            let alias = ident_name(&import.alias);
             let address = match import.template_address {
                 Some(addr) => addr,
-                None => {
-                    let alias = import.alias.to_string();
-                    self.templates
-                        .get(&alias)
-                        .copied()
-                        .ok_or(ManifestError::TemplateAliasNotDefined { alias })?
-                },
+                None => self
+                    .templates
+                    .get(&alias)
+                    .copied()
+                    .ok_or_else(|| ManifestError::TemplateAliasNotDefined { alias: alias.clone() })?,
             };
-            match self.imported_templates.get(&import.alias) {
+            match self.imported_templates.get(&alias) {
                 Some(existing) if *existing != address => {
-                    return Err(ManifestError::TemplateAliasRedefined {
-                        alias: import.alias.to_string(),
-                    });
+                    return Err(ManifestError::TemplateAliasRedefined { alias });
                 },
                 Some(_) => {},
                 None => {
-                    self.imported_templates.insert(import.alias, address);
+                    self.imported_templates.insert(alias, address);
                 },
             }
         }
 
-        self.functions = ast.parsed.functions;
+        for (raw_name, body) in ast.parsed.functions {
+            let name = raw_name.strip_prefix("r#").unwrap_or(&raw_name).to_string();
+            if self.functions.insert(name.clone(), body).is_some() {
+                return Err(ManifestError::InvalidInstruction {
+                    reason: format!("duplicate function `{name}`"),
+                });
+            }
+        }
 
         let mut instructions = Vec::with_capacity(ast.parsed.instruction_intents.len());
         for intent in ast.parsed.instruction_intents {
@@ -175,20 +199,27 @@ impl ManifestInstructionGenerator {
                 let template_ident = template_variable
                     .as_ref()
                     .expect("AST parse should have failed: no template ident for TemplateInvoke statement");
+                let address = self.get_imported_template(template_ident)?;
+                let function_str = ident_name(&function_name);
+                // `TransactionProcessor::call_function` forbids invoking `Account::create` as a `CallFunction`;
+                // `CreateAccount` is the sole entry point that enforces signer rules on derived account addresses.
+                if address == ACCOUNT_TEMPLATE_ADDRESS && function_str == "create" {
+                    return Err(ManifestError::InvalidInstruction {
+                        reason: "`Account::create` cannot be called directly; use `create_account!(..)` instead"
+                            .to_string(),
+                    });
+                }
                 let mut instructions = vec![Instruction::CallFunction {
-                    address: self.get_imported_template(template_ident)?,
-                    function: function_name
-                        .to_string()
-                        .try_into()
-                        .map_err(|e| ManifestError::InvalidInstruction {
-                            reason: format!("Function name is too long: {}", e),
-                        })?,
+                    address,
+                    function: function_str.try_into().map_err(|e| ManifestError::InvalidInstruction {
+                        reason: format!("Function name is too long: {}", e),
+                    })?,
                     args: self.process_args(arguments)?,
                 }];
                 if let Some(binding) = output_variable {
                     let key = self.next_workspace_id_raw()?;
                     instructions.push(Instruction::PutLastInstructionOutputOnWorkspace { key });
-                    self.register_output_binding(binding, key);
+                    self.register_output_binding(binding, key)?;
                 }
                 Ok(instructions)
             },
@@ -199,15 +230,15 @@ impl ManifestInstructionGenerator {
                 arguments,
                 ..
             }) => {
-                let component_ident = component_variable
-                    .as_ref()
-                    .expect("AST parse should have failed: no component ident for ComponentInvoke statement")
-                    .to_string();
+                let component_ident = ident_name(
+                    component_variable
+                        .as_ref()
+                        .expect("AST parse should have failed: no component ident for ComponentInvoke statement"),
+                );
                 let call = self.resolve_component(&component_ident)?;
                 let mut instructions = vec![Instruction::CallMethod {
                     call,
-                    method: function_name
-                        .to_string()
+                    method: ident_name(&function_name)
                         .try_into()
                         .map_err(|e| ManifestError::InvalidInstruction {
                             reason: format!("Method name is too long: {}", e),
@@ -217,33 +248,33 @@ impl ManifestInstructionGenerator {
                 if let Some(binding) = output_variable {
                     let key = self.next_workspace_id_raw()?;
                     instructions.push(Instruction::PutLastInstructionOutputOnWorkspace { key });
-                    self.register_output_binding(binding, key);
+                    self.register_output_binding(binding, key)?;
                 }
                 Ok(instructions)
             },
             ManifestIntent::AllocateAddress(alloc) => {
-                let workspace_id = self.next_workspace_id(alloc.output_variable.to_string())?;
+                let workspace_id = self.next_workspace_id(ident_name(&alloc.output_variable))?;
                 Ok(vec![Instruction::AllocateAddress {
                     allocatable_type: alloc.allocatable_type,
                     workspace_id,
                 }])
             },
             ManifestIntent::CreateAccount(create_account) => {
-                let owner_public_key = self.extract_public_key(&create_account.owner_public_key.to_string())?;
+                let owner_public_key = self.extract_public_key(&ident_name(&create_account.owner_public_key))?;
 
                 let owner_rule = create_account
                     .owner_rule
-                    .map(|ident| self.extract_from_global(&ident.to_string()))
+                    .map(|ident| self.extract_from_global(&ident_name(&ident)))
                     .transpose()?;
 
                 let access_rules = create_account
                     .access_rules
-                    .map(|ident| self.extract_from_global(&ident.to_string()))
+                    .map(|ident| self.extract_from_global(&ident_name(&ident)))
                     .transpose()?;
 
                 let bucket_workspace_id = create_account
                     .bucket
-                    .map(|ident| self.get_workspace_id(&ident.to_string()))
+                    .map(|ident| self.get_workspace_id(&ident_name(&ident)))
                     .transpose()?;
 
                 let mut instructions = vec![Instruction::CreateAccount {
@@ -253,7 +284,7 @@ impl ManifestInstructionGenerator {
                     bucket_workspace_id,
                 }];
                 if let Some(var_name) = create_account.output_variable {
-                    let key = self.next_workspace_id(var_name.to_string())?;
+                    let key = self.next_workspace_id(ident_name(&var_name))?;
                     instructions.push(Instruction::PutLastInstructionOutputOnWorkspace { key });
                 }
                 Ok(instructions)
@@ -261,30 +292,30 @@ impl ManifestInstructionGenerator {
             ManifestIntent::AssignInput(assign) => {
                 let value = self.get_global(&assign.global_variable_name.value())?.clone();
                 self.bindings
-                    .insert(assign.variable_name.to_string(), Binding::Input(value));
+                    .insert(ident_name(&assign.variable_name), Binding::Input(value));
                 Ok(vec![])
             },
             ManifestIntent::AssignBlob(assign) => {
-                let blob_name = assign.blob_name.to_string();
+                let blob_name = ident_name(&assign.blob_name);
                 if !self.blob_inputs.contains_key(&blob_name) {
                     return Err(ManifestError::BlobNotProvided { name: blob_name });
                 }
                 self.bindings
-                    .insert(assign.variable_name.to_string(), Binding::Blob(blob_name));
+                    .insert(ident_name(&assign.variable_name), Binding::Blob(blob_name));
                 Ok(vec![])
             },
             ManifestIntent::DropAllProofs => Ok(vec![Instruction::DropAllProofsInWorkspace]),
             ManifestIntent::AuthorizeProof(proof) => {
-                let proof = self.get_workspace_id(&proof.to_string())?;
+                let proof = self.get_workspace_id(&ident_name(&proof))?;
                 Ok(vec![Instruction::AuthorizeProof { proof }])
             },
             ManifestIntent::DropProofAuthorization(proof) => {
-                let proof = self.get_workspace_id(&proof.to_string())?;
+                let proof = self.get_workspace_id(&ident_name(&proof))?;
                 Ok(vec![Instruction::DropProofAuthorization { proof }])
             },
             ManifestIntent::PutIntoBucket(p) => {
-                let src = self.get_workspace_id(&p.src.to_string())?;
-                let dest = self.get_workspace_id(&p.dest.to_string())?;
+                let src = self.get_workspace_id(&ident_name(&p.src))?;
+                let dest = self.get_workspace_id(&ident_name(&p.dest))?;
                 Ok(vec![Instruction::PutIntoBucket { src, dest }])
             },
             ManifestIntent::PublishTemplate(pt) => {
@@ -292,10 +323,16 @@ impl ManifestInstructionGenerator {
                 // blob name directly; resolve a variable to its blob name, then reuse the same
                 // blob-resolution path as `blob!(name)` — the binary is registered in the output
                 // Blobs on first reference and assigned the next BlobIndex.
-                let ident = pt.blob_name.to_string();
+                let ident = ident_name(&pt.blob_name);
                 let blob_name = match self.bindings.get(&ident) {
                     Some(Binding::Blob(blob_name)) => blob_name.clone(),
                     Some(_) => {
+                        return Err(ManifestError::InvalidVariableType(format!(
+                            "publish_template!({ident}) requires a blob, but '{ident}' is bound to a value that is \
+                             not a blob"
+                        )));
+                    },
+                    None if self.globals.contains_key(&ident) => {
                         return Err(ManifestError::InvalidVariableType(format!(
                             "publish_template!({ident}) requires a blob, but '{ident}' is bound to a value that is \
                              not a blob"
@@ -309,7 +346,13 @@ impl ManifestInstructionGenerator {
                 })?;
                 let metadata_hash = pt
                     .metadata_hash_hex
-                    .map(|hex| tari_ootle_template_metadata::MetadataHash::from_hex(&hex).map(Into::into))
+                    .map(|hex| {
+                        let hex = hex
+                            .strip_prefix("0x")
+                            .or_else(|| hex.strip_prefix("0X"))
+                            .unwrap_or(&hex);
+                        tari_ootle_template_metadata::MetadataHash::from_hex(hex).map(Into::into)
+                    })
                     .transpose()
                     .map_err(|e| ManifestError::InvalidInstruction {
                         reason: format!("Invalid metadata hash hex: {}", e),
@@ -317,7 +360,7 @@ impl ManifestInstructionGenerator {
                 Ok(vec![Instruction::PublishTemplate { binary, metadata_hash }])
             },
             ManifestIntent::SetComponentRules(SetComponentRulesIntent { component, change }) => {
-                let component = self.resolve_component(&component.to_string())?;
+                let component = self.resolve_component(&ident_name(&component))?;
                 Ok(vec![match change {
                     ComponentRulesChangeExpr::AccessRules(rules) => Instruction::SetComponentAccessRules {
                         component,
@@ -333,19 +376,21 @@ impl ManifestInstructionGenerator {
                 if self.call_depth >= MAX_CALL_DEPTH {
                     return Err(ManifestError::MaxCallDepthExceeded { max: MAX_CALL_DEPTH });
                 }
-                let name = ident.to_string();
+                let name = ident_name(&ident);
                 let body = self
                     .functions
                     .get(&name)
                     .ok_or_else(|| ManifestError::UndefinedFunction { name: name.clone() })?
                     .clone();
                 self.call_depth += 1;
-                let mut instructions = Vec::with_capacity(body.len());
-                for intent in body {
-                    instructions.extend(self.translate_intent(intent)?);
-                }
+                let result = body
+                    .into_iter()
+                    .try_fold(Vec::with_capacity(1), |mut instructions, intent| {
+                        instructions.extend(self.translate_intent(intent)?);
+                        Ok(instructions)
+                    });
                 self.call_depth -= 1;
-                Ok(instructions)
+                result
             },
         }
     }
@@ -365,23 +410,35 @@ impl ManifestInstructionGenerator {
         Ok(id)
     }
 
-    fn register_output_binding(&mut self, binding: OutputBinding, workspace_id: WorkspaceId) {
+    fn register_output_binding(
+        &mut self,
+        binding: OutputBinding,
+        workspace_id: WorkspaceId,
+    ) -> Result<(), ManifestError> {
         match binding {
             OutputBinding::Single(ident) => {
                 self.bindings.insert(
-                    ident.to_string(),
+                    ident_name(&ident),
                     Binding::Workspace(WorkspaceOffsetId::new(workspace_id)),
                 );
             },
             OutputBinding::Tuple(idents) => {
+                let mut seen = HashSet::with_capacity(idents.len());
                 for (i, ident) in idents.into_iter().enumerate() {
+                    let name = ident_name(&ident);
+                    if !seen.insert(name.clone()) {
+                        return Err(ManifestError::InvalidInstruction {
+                            reason: format!("identifier `{name}` is bound more than once in the same pattern"),
+                        });
+                    }
                     self.bindings.insert(
-                        ident.to_string(),
+                        name,
                         Binding::Workspace(WorkspaceOffsetId::new(workspace_id).with_offset(i)),
                     );
                 }
             },
         }
+        Ok(())
     }
 
     fn process_args(&mut self, args: Vec<ManifestLiteral>) -> Result<Vec<InstructionArg>, ManifestError> {
@@ -391,8 +448,8 @@ impl ManifestInstructionGenerator {
     fn process_arg(&mut self, arg: ManifestLiteral) -> Result<InstructionArg, ManifestError> {
         match arg {
             ManifestLiteral::Lit(lit) => lit_to_arg(&lit),
-            ManifestLiteral::Workspace(ident) => self.get_ident(&ident.to_string()),
-            ManifestLiteral::Blob(ident) => self.resolve_blob_arg(&ident.to_string()),
+            ManifestLiteral::Workspace(ident) => self.get_ident(&ident_name(&ident)),
+            ManifestLiteral::Blob(ident) => self.resolve_blob_arg(&ident_name(&ident)),
             ManifestLiteral::Global(name) => self.get_global(&name.value())?.to_arg(),
             ManifestLiteral::Array(items) => {
                 let items = items
@@ -434,7 +491,7 @@ impl ManifestInstructionGenerator {
             ManifestLiteral::Special(
                 SpecialLiteral::SubstateId(OrVar::Var(ident)) | SpecialLiteral::Address(OrVar::Var(ident)),
             ) => {
-                let name = ident.to_string();
+                let name = ident_name(ident);
                 if let Ok(Resolved::Workspace(_)) = self.resolve(&name) {
                     return Err(ManifestError::InvalidInstruction {
                         reason: format!(
@@ -445,8 +502,9 @@ impl ManifestInstructionGenerator {
                 }
             },
             ManifestLiteral::Blob(ident) => {
+                let name = ident_name(ident);
                 return Err(ManifestError::InvalidInstruction {
-                    reason: format!("blob!({ident}) refers to a transaction blob and cannot be an element of a list"),
+                    reason: format!("blob!({name}) refers to a transaction blob and cannot be an element of a list"),
                 });
             },
             _ => {},
@@ -476,10 +534,11 @@ impl ManifestInstructionGenerator {
     }
 
     fn get_imported_template(&self, name: &Ident) -> Result<TemplateAddress, ManifestError> {
+        let name = ident_name(name);
         self.imported_templates
-            .get(name)
+            .get(&name)
             .copied()
-            .ok_or_else(|| ManifestError::TemplateNotImported { name: name.to_string() })
+            .ok_or(ManifestError::TemplateNotImported { name })
     }
 
     fn get_global(&self, name: &str) -> Result<&ManifestValue, ManifestError> {
@@ -589,7 +648,7 @@ impl ManifestInstructionGenerator {
         match id_or_var {
             OrVar::Value(id) => encode(&id),
             OrVar::Var(ident) => {
-                let name = ident.to_string();
+                let name = ident_name(&ident);
                 match self.resolve(&name)? {
                     Resolved::Value(ManifestValue::SubstateId(id)) => encode(id),
                     Resolved::Value(other) => Err(ManifestError::InvalidVariableType(format!(
@@ -620,6 +679,92 @@ impl ManifestInstructionGenerator {
 
 impl RuleVariables for ManifestInstructionGenerator {
     fn rule_variable(&self, name: &str) -> Result<&ManifestValue, ManifestError> {
-        self.resolve_value(name)
+        self.resolve_value(name.strip_prefix("r#").unwrap_or(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use proc_macro2::TokenStream;
+    use syn::parse2;
+    use tari_ootle_transaction::AllocatableAddressType;
+    use tari_template_lib_types::ObjectKey;
+
+    use super::*;
+
+    fn parse_ast(src: &str) -> ManifestAst {
+        parse2(TokenStream::from_str(src).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn generator_resets_blobs_bindings_and_call_depth_across_invocations() {
+        let tpl = TemplateAddress::from_array([0x77; ObjectKey::LENGTH]);
+        let templates = HashMap::from([("MyTemplate".to_string(), tpl)]);
+        let blobs = HashMap::from([("wasm".to_string(), Blob::from(vec![1u8, 2, 3, 4]))]);
+        let mut generator = ManifestInstructionGenerator::new(HashMap::new(), templates, blobs);
+
+        // 1. An error inside a nested local helper must not leave `call_depth` elevated on subsequent runs.
+        let failing = parse_ast(
+            r#"
+            fn f1() { authorize!(missing_var); }
+            fn f0() { f1(); }
+            fn main() { f0(); }
+        "#,
+        );
+        for _ in 0..20 {
+            assert!(generator.generate_instructions(failing.clone()).is_err());
+        }
+
+        // 2. First valid invocation emits a blob and binds a variable inside `fee_main()`.
+        let first_ast = parse_ast(
+            r#"
+            use MyTemplate;
+            fn fee_main() {
+                let fee_only = new_component_addr!();
+                MyTemplate::pay(fee_only);
+            }
+            fn main() {
+                publish_template!(wasm);
+            }
+        "#,
+        );
+        let first = generator.generate_instructions(first_ast).unwrap();
+        assert_eq!(first.blobs.len(), 1);
+        assert_eq!(first.blobs.get(0).unwrap().as_bytes(), &[1u8, 2, 3, 4]);
+
+        // 3. Reusing the same generator must re-populate `blobs` (matching `binary: 0`), start workspace IDs at 0, and
+        //    not leak `fee_main()` bindings into the next `main()`.
+        let leaked_ast = parse_ast("fn main() { authorize!(fee_only); }");
+        assert!(
+            matches!(
+                generator.generate_instructions(leaked_ast),
+                Err(ManifestError::UndefinedVariable { ref name }) if name == "fee_only"
+            ),
+            "fee_main binding leaked into subsequent generate_instructions call"
+        );
+
+        let second_ast = parse_ast(
+            r#"
+            fn main() {
+                let fresh = new_component_addr!();
+                publish_template!(wasm);
+            }
+        "#,
+        );
+        let second = generator.generate_instructions(second_ast).unwrap();
+        assert_eq!(second.blobs.len(), 1);
+        assert_eq!(second.blobs.get(0).unwrap().as_bytes(), &[1u8, 2, 3, 4]);
+        assert_eq!(second.instructions, vec![
+            Instruction::AllocateAddress {
+                allocatable_type: AllocatableAddressType::Component,
+                workspace_id: 0,
+            },
+            Instruction::PublishTemplate {
+                binary: 0,
+                metadata_hash: None,
+            },
+        ]);
     }
 }

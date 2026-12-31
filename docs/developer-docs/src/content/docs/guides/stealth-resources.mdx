@@ -347,9 +347,14 @@ A **partition** is every input and output of the transfer sharing the invoking i
 keyed by root equality, so distinct UTXOs committing the same tree form one partition with one shared allowance. Bind a
 per-UTXO identity (e.g. a vault nonce) into the leaf's arguments when they must be separate covenants.
 
-`OutputTo` is a minimum-payment obligation: value beyond `min_value` is unconstrained. N inputs under the same
-`OutputTo(R, m)` in one transfer share a single qualifying output, so together they pay `m` once, not `N × m`. Bind a
-per-UTXO identity into the leaf, as for partitions, when each must pay separately.
+`OutputTo` is a minimum-payment obligation: value beyond `min_value` is unconstrained. Payments are never shared. Every
+`OutputTo(R, m)` revealed in a transfer is a separate debt of `m` to `R`, even when the inputs commit the same tree, so
+N inputs under `OutputTo(R, m)` owe `N × m`. The `minimum_value_promise`s of the outputs locked under `R` must add up to
+at least the total owed, in one output or several, and at least one output must promise each individual `m`.
+
+A transfer that owes `R` cannot also spend an input that commits `R` via the script path. Input values are hidden, so
+the engine could not tell a payment from the destination's own value coming back to it. Pay `R` in one transfer and
+spend from it in another.
 
 `BalancePreserved` is proven by a `CovenantBalanceClaim` &mdash; a sub-balance proof carried in the statement's
 `covenant_claims`, one per covenant-gated partition. The confidential balance is never revealed.
@@ -509,6 +514,12 @@ what the balance proof already operates on:
 
 Plus assertion helpers that mirror the native covenants: `require_timelock`, `require_output_preserves_condition`,
 `require_output_to`, `require_balance_preserved`, `require_balance_preserved_with_allowance`.
+
+<Aside type="caution">
+`require_output_to` only checks that a matching output exists. Unlike the native `OutputTo`, it does not add up what
+several inputs owe, so one output can satisfy all of them. When each input must make its own payment, put a native
+`OutputTo` in the same leaf, or have the script assert that `inputs()` holds a single input.
+</Aside>
 
 <Aside type="caution">
 Spend scripts run in a read-only sandbox on a metered budget: no state writes, no events, no cross-template calls.

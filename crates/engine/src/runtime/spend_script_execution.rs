@@ -1,7 +1,11 @@
 //   Copyright 2026 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
 
 use tari_engine_types::crypto::{covenant_balance_proof_native_points, validate_covenant_balance_proof};
 use tari_template_lib::types::{
@@ -9,7 +13,10 @@ use tari_template_lib::types::{
     Hash32,
     crypto::PedersenCommitmentBytes,
     stealth::{
+        AtomicCondition,
+        Covenant,
         CovenantBalanceClaim,
+        SpendCondition,
         StealthInputView,
         StealthOutputView,
         StealthTransferStatement,
@@ -82,9 +89,74 @@ impl StatementSpendView {
     }
 
     /// At least one stealth output is authorised by exactly `Script(condition_root)` (no key-path escape) and promises
-    /// at least `min_value`.
+    /// at least `min_value`. Several inputs may point at the same output here; [`Self::check_output_to_payments`]
+    /// accounts for the transfer as a whole.
     pub fn has_output_to(&self, condition_root: &Hash32, min_value: u64) -> bool {
         has_output_to(&self.outputs, condition_root, min_value)
+    }
+
+    /// Checks that the transfer pays every [`Covenant::OutputTo`] in `revealed_leaves`, which must hold the leaf
+    /// revealed by each script-path input of the statement.
+    ///
+    /// Every atom is a separate debt of its `min_value` to its destination root, whether or not other inputs commit
+    /// the same leaf or root. A destination is paid by the promised value of the outputs locked under it, so those
+    /// promises must add up to at least the sum of its debts.
+    ///
+    /// An input that already commits a destination root cannot be spent alongside a debt to that root. Input values are
+    /// hidden, so the part of the outputs that merely returns the destination's own value could not be told apart from
+    /// payment.
+    pub fn check_output_to_payments<'a, I>(&self, revealed_leaves: I) -> Result<(), RuntimeError>
+    where I: IntoIterator<Item = &'a SpendCondition> {
+        // Ordered, so that every validator reports the same destination when several are unpaid. The totals cannot
+        // overflow: each is a sum of far fewer than 2^64 `u64` values.
+        let mut debts = BTreeMap::<Hash32, u128>::new();
+        for condition in revealed_leaves.into_iter().flat_map(|leaf| leaf.conditions()) {
+            if let AtomicCondition::Covenant(Covenant::OutputTo {
+                condition_root,
+                min_value,
+            }) = condition
+            {
+                *debts.entry(*condition_root).or_default() += u128::from(*min_value);
+            }
+        }
+        if debts.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(root) = self
+            .input_condition_roots
+            .iter()
+            .flatten()
+            .find(|root| debts.contains_key(*root))
+        {
+            return Err(RuntimeError::SpendConditionNotMet {
+                details: format!(
+                    "the transfer owes an OutputTo payment to condition root {root} but also spends an input that \
+                     commits it"
+                ),
+            });
+        }
+
+        let mut payments = HashMap::<Hash32, u128>::new();
+        for output in &self.outputs {
+            if let Some(root) = output.auth.condition_root() &&
+                output.is_locked_under(root)
+            {
+                *payments.entry(*root).or_default() += u128::from(output.minimum_value_promise);
+            }
+        }
+        for (root, owed) in debts {
+            let paid = payments.get(&root).copied().unwrap_or_default();
+            if paid < owed {
+                return Err(RuntimeError::SpendConditionNotMet {
+                    details: format!(
+                        "the transfer owes {owed} in OutputTo payments to condition root {root} but its outputs \
+                         promise {paid}"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Whether the partition keyed by `condition_root` conserves value up to a cleartext outflow of at most

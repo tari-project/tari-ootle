@@ -59,8 +59,11 @@ pub fn outputs_preserve_condition(outputs: &[StealthOutputView], condition_root:
 }
 
 /// Value-flow covenant predicate: at least one stealth output is locked under exactly `Script(condition_root)` (no
-/// key-path escape) and promises at least `min_value`. Backs both the native `OutputTo` builtin and the
+/// key-path escape) and promises at least `min_value`. Backs both the native `OutputTo` covenant and the
 /// `SpendContext::require_output_to` helper.
+///
+/// This is an existence check: the same output satisfies any number of callers. For the native covenant the engine also
+/// checks that the outputs cover the sum of the payments a transfer owes.
 pub fn has_output_to(outputs: &[StealthOutputView], condition_root: &Hash32, min_value: u64) -> bool {
     outputs
         .iter()

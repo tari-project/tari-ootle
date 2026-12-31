@@ -136,9 +136,15 @@ impl SpendContext {
         );
     }
 
-    /// Value-flow covenant: asserts at least one output is authorised by exactly `Script(condition_root)` — no key-path
-    /// escape — and promises at least `min_value`. A recipient wanting a key path must encode it as a leaf in their own
-    /// condition tree (keeping the output a pure `Script`), so the payment remains auditable.
+    /// Output-existence check: asserts at least one output is authorised by exactly `Script(condition_root)` — no
+    /// key-path escape — and promises at least `min_value`. A recipient wanting a key path must encode it as a leaf in
+    /// their own condition tree (keeping the output a pure `Script`), so the payment remains auditable.
+    ///
+    /// This does not reserve the output for the invoking input. Other inputs of the transfer can be satisfied by the
+    /// same output, and its value may come from a spent input that already commits `condition_root`. When each input
+    /// must make its own payment, AND a native `Covenant::OutputTo` into the leaf: the engine adds up those payments
+    /// across the transfer. If the destination or amount is only known when the predicate runs, assert that
+    /// [`Self::inputs`] holds just the invoking input.
     pub fn require_output_to(&self, condition_root: &Hash32, min_value: u64) {
         assert!(
             has_output_to(&self.outputs(), condition_root, min_value),
@@ -147,8 +153,9 @@ impl SpendContext {
     }
 
     /// Full-conservation covenant (TIP-0006 Option A): asserts no value leaves the invoking partition. Change that
-    /// stays under the invoking condition nets out, and depositing into the partition is permitted; any cleartext
-    /// withdrawal of partition value is rejected. The confidential balance is never revealed.
+    /// stays under the invoking condition nets out; any cleartext withdrawal of partition value is rejected. The
+    /// partition cannot gain value either, because its proof can only state an outflow: deposit into it in a transfer
+    /// that does not spend from it. The confidential balance is never revealed.
     pub fn require_balance_preserved(&self) {
         assert!(
             self.covenant_balanced(0),

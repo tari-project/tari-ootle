@@ -1103,6 +1103,9 @@ impl<TStore: StateReader + Clone + 'static, TTemplateProvider: TemplateProvider<
     ///   inclusion proof is verified exactly once, here), then the leaf is evaluated: an `AccessRule` leaf natively, a
     ///   `TemplateFunction` leaf as a read-only WASM predicate.
     ///
+    /// Once every input is authorised, the `OutputTo` payments their leaves demand are checked against the outputs
+    /// together.
+    ///
     /// Taking an [`AdmittedStealthTransfer`] means admission has run first: covenant predicates look claims up by
     /// partition, and admission has already checked that each claim names a distinct input.
     fn verify_input_authorizations(
@@ -1174,7 +1177,14 @@ impl<TStore: StateReader + Clone + 'static, TTemplateProvider: TemplateProvider<
                 },
             }
         }
-        Ok(())
+
+        // Each input's own leaf holds, but `OutputTo` payments are owed by the transfer as a whole.
+        view.check_output_to_payments(statement.inputs_statement.inputs.iter().filter_map(
+            |input| match &input.witness {
+                SpendWitness::ScriptPath { leaf, .. } => Some(leaf),
+                SpendWitness::KeyPath => None,
+            },
+        ))
     }
 
     /// Verifies one script-path input authorisation: bounds the spender-supplied witness data and inclusion proof,

@@ -429,16 +429,13 @@ pub struct DecryptedOutput {
 /// **The field order is load-bearing**: each field maps to a specific crypto call in this exact
 /// order; reading them in any other order produces different proofs. The documented wire order is:
 ///
-/// 1. `mask` — the Pedersen commitment mask (output blinding factor).
-/// 2. `sender_nonce` — the sender ephemeral nonce secret driving `public_nonce`.
-/// 3. `aead_nonce` — the XChaCha20-Poly1305 AEAD nonce (see field docs for the 24/32 layout).
-/// 4. `elgamal_nonce` — the ElGamal ephemeral nonce (only when a `resource_view_key` is set).
-/// 5. `zk_nonces` — the three ZK nonces `[x_v, x_m, x_r]` (only when a `resource_view_key` is set).
+/// 1. `sender_nonce` — the sender ephemeral nonce secret driving `public_nonce` and the commitment mask.
+/// 2. `aead_nonce` — the XChaCha20-Poly1305 AEAD nonce (see field docs for the 24/32 layout).
+/// 3. `elgamal_nonce` — the ElGamal ephemeral nonce (only when a `resource_view_key` is set).
+/// 4. `zk_nonces` — the three ZK nonces `[x_v, x_m, x_r]` (only when a `resource_view_key` is set).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PerOutputEntropy {
-    /// Pedersen commitment mask (secret scalar).
-    pub mask: SecretKeyBytes,
-    /// Sender ephemeral nonce secret (drives `public_nonce`).
+    /// Sender ephemeral nonce secret (drives `public_nonce` and the commitment mask).
     pub sender_nonce: SecretKeyBytes,
     /// AEAD nonce. XChaCha20-Poly1305 uses a **24-byte** nonce, but this field is a 32-byte
     /// [`SecretKeyBytes`] so it stays uniform with every other entropy field: the **leading 24
@@ -503,7 +500,6 @@ impl StealthEntropy {
             .map(|i| {
                 let i = i as u64;
                 PerOutputEntropy {
-                    mask: seed::derive_mask(seed, i),
                     sender_nonce: seed::derive_sender_nonce(seed, i),
                     aead_nonce: seed::derive_aead_nonce(seed, i),
                     elgamal_nonce: Some(seed::derive_elgamal_nonce(seed, i)),
@@ -534,7 +530,6 @@ impl StealthEntropy {
         // slice differs from the full bytes only for the AEAD nonce.
         let mut scalars: Vec<(String, &[u8], &[u8])> = Vec::new();
         for (i, po) in self.per_output.iter().enumerate() {
-            scalars.push((format!("per_output[{i}].mask"), po.mask.as_bytes(), po.mask.as_bytes()));
             scalars.push((
                 format!("per_output[{i}].sender_nonce"),
                 po.sender_nonce.as_bytes(),
@@ -599,7 +594,6 @@ mod tests {
     fn sample_entropy() -> StealthEntropy {
         StealthEntropy {
             per_output: vec![PerOutputEntropy {
-                mask: SecretKeyBytes::from_array([1; 32]),
                 sender_nonce: SecretKeyBytes::from_array([2; 32]),
                 aead_nonce: SecretKeyBytes::from_array([3; 32]),
                 elgamal_nonce: Some(SecretKeyBytes::from_array([4; 32])),
@@ -620,14 +614,7 @@ mod tests {
         let back: StealthEntropy = serde_json::from_str(&json).unwrap();
         assert_eq!(back, e);
         // Structural format check: snake_case field names present.
-        for field in [
-            "per_output",
-            "mask",
-            "sender_nonce",
-            "aead_nonce",
-            "elgamal_nonce",
-            "zk_nonces",
-        ] {
+        for field in ["per_output", "sender_nonce", "aead_nonce", "elgamal_nonce", "zk_nonces"] {
             assert!(json.contains(field), "missing field {field} in {json}");
         }
     }
@@ -818,9 +805,9 @@ mod tests {
     #[test]
     fn entropy_secret_fields_are_not_copy() {
         let e = sample_entropy();
-        let moved = e.per_output[0].mask.clone();
+        let moved = e.per_output[0].sender_nonce.clone();
         let moved_again = moved;
-        assert_eq!(moved_again, SecretKeyBytes::from_array([1; 32]));
+        assert_eq!(moved_again, SecretKeyBytes::from_array([2; 32]));
         // `moved` is moved-from here — it would not compile if `SecretKeyBytes` were `Copy`, which is
         // the secrecy guarantee we want.
     }
@@ -871,7 +858,7 @@ mod tests {
         let xm0 = &e.per_output[0].zk_nonces.as_ref().unwrap()[1];
         let xm1 = &e.per_output[1].zk_nonces.as_ref().unwrap()[1];
         assert_ne!(xm0, xm1, "x_m must differ across outputs");
-        assert_ne!(e.per_output[0].mask, e.per_output[1].mask);
+        assert_ne!(e.per_output[0].sender_nonce, e.per_output[1].sender_nonce);
     }
 
     // (l) A freshly-derived bundle passes the rails (non-zero + pairwise-distinct).
@@ -886,7 +873,7 @@ mod tests {
     #[test]
     fn validate_rejects_duplicate_scalar() {
         let mut e = sample_entropy();
-        e.per_output[0].sender_nonce = e.per_output[0].mask.clone();
+        e.per_output[0].sender_nonce = e.per_output[0].aead_nonce.clone();
         let err = e.validate().unwrap_err();
         assert!(matches!(err, OotleSdkError::Validation(_)));
     }
@@ -895,7 +882,7 @@ mod tests {
     #[test]
     fn validate_rejects_zero_scalar() {
         let mut e = sample_entropy();
-        e.per_output[0].mask = SecretKeyBytes::from_array([0; 32]);
+        e.per_output[0].sender_nonce = SecretKeyBytes::from_array([0; 32]);
         let err = e.validate().unwrap_err();
         assert!(matches!(err, OotleSdkError::Validation(_)));
     }
@@ -957,14 +944,12 @@ mod tests {
         let e = StealthEntropy {
             per_output: vec![
                 PerOutputEntropy {
-                    mask: SecretKeyBytes::from_array([1; 32]),
                     sender_nonce: SecretKeyBytes::from_array([2; 32]),
                     aead_nonce: SecretKeyBytes::from_array(a),
                     elgamal_nonce: None,
                     zk_nonces: None,
                 },
                 PerOutputEntropy {
-                    mask: SecretKeyBytes::from_array([3; 32]),
                     sender_nonce: SecretKeyBytes::from_array([4; 32]),
                     aead_nonce: SecretKeyBytes::from_array(b),
                     elgamal_nonce: None,

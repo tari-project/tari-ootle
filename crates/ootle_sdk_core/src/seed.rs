@@ -5,8 +5,9 @@
 //! 32-byte [`BuildSeed`].
 //!
 //! A caller supplies a single seed; this module expands it, via a domain-separated KDF, into the
-//! distinct scalars each output's construction needs (the commitment mask, the sender ephemeral nonce,
-//! the AEAD nonce, and the ElGamal/ZK nonces for a viewable-balance proof). Same seed + same intent ⇒
+//! distinct scalars each output's construction needs (the sender ephemeral nonce, the AEAD nonce, and the
+//! ElGamal/ZK nonces for a viewable-balance proof). The commitment mask follows from the sender nonce and the
+//! output's amount (see `derive_output_mask` in `tari_ootle_wallet_crypto`). Same seed + same intent ⇒
 //! same scalars, so a build's *construction* is reproducible across machines and languages, while
 //! cross-output reuse is structurally impossible (each derived scalar is bound to its field label and
 //! its output index).
@@ -20,7 +21,7 @@
 //! The domain string, the per-field labels, and the input order (`domain ‖ label ‖ seed ‖ index`)
 //! are a frozen cross-language reproducibility contract: every golden vector and every host
 //! re-implementation depends on these exact bytes. Changing any of them is a vector-invalidating
-//! `v2`, not an edit.
+//! `v2`, not an edit. The label `mask` is retired and must not be reused.
 
 use blake2::{Blake2b, Digest, digest::consts::U64};
 use tari_crypto::{keys::SecretKey, ristretto::RistrettoSecretKey, tari_utilities::ByteArray};
@@ -33,7 +34,6 @@ const DOMAIN: &[u8] = b"ootle.sdk.entropy.v1";
 
 // Frozen per-field labels — the cross-language derivation contract. Never change these strings or the
 // input order once shipped; a change is a `v2`.
-const LABEL_MASK: &[u8] = b"mask";
 const LABEL_SENDER_NONCE: &[u8] = b"sender-nonce";
 const LABEL_AEAD_NONCE: &[u8] = b"aead-nonce";
 const LABEL_ELGAMAL_NONCE: &[u8] = b"elgamal-nonce";
@@ -56,11 +56,6 @@ fn derive_scalar(seed: &BuildSeed, label: &[u8], index: u64) -> SecretKeyBytes {
     let wide: [u8; 64] = hasher.finalize().into();
     let sk = RistrettoSecretKey::from_uniform_bytes(&wide).expect("64 uniform bytes reduce to a canonical scalar");
     SecretKeyBytes::from_bytes(sk.as_bytes()).expect("RistrettoSecretKey is always 32 bytes")
-}
-
-/// Derives a per-output mask scalar bound to output `index`.
-pub(crate) fn derive_mask(seed: &BuildSeed, index: u64) -> SecretKeyBytes {
-    derive_scalar(seed, LABEL_MASK, index)
 }
 
 /// Derives a per-output sender ephemeral nonce bound to output `index`.
@@ -109,20 +104,20 @@ mod tests {
     #[test]
     fn derivation_is_deterministic() {
         let s = seed(0x11);
-        assert_eq!(derive_mask(&s, 0), derive_mask(&s, 0));
+        assert_eq!(derive_sender_nonce(&s, 0), derive_sender_nonce(&s, 0));
         assert_eq!(derive_zk_nonces(&s, 0), derive_zk_nonces(&s, 0));
     }
 
     #[test]
     fn distinct_seeds_yield_distinct_scalars() {
-        assert_ne!(derive_mask(&seed(0x11), 0), derive_mask(&seed(0x22), 0));
+        assert_ne!(derive_sender_nonce(&seed(0x11), 0), derive_sender_nonce(&seed(0x22), 0));
     }
 
     #[test]
     fn index_binds_the_scalar() {
         let s = seed(0x11);
         // Same label, different output index ⇒ different scalar: cross-output reuse is structural.
-        assert_ne!(derive_mask(&s, 0), derive_mask(&s, 1));
+        assert_ne!(derive_sender_nonce(&s, 0), derive_sender_nonce(&s, 1));
         let xm0 = derive_zk_nonces(&s, 0)[1].clone();
         let xm1 = derive_zk_nonces(&s, 1)[1].clone();
         assert_ne!(xm0, xm1);
@@ -132,7 +127,6 @@ mod tests {
     fn labels_separate_scalars() {
         let s = seed(0x11);
         let scalars = [
-            derive_mask(&s, 0),
             derive_sender_nonce(&s, 0),
             derive_aead_nonce(&s, 0),
             derive_elgamal_nonce(&s, 0),

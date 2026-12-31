@@ -72,8 +72,9 @@ single 32-byte **build seed**, never per-nonce material:
 - **Key-derivation vectors** (`keys/`) carry a bare `seed` — the host input to the deterministic keygen.
 
 The seed is **not** consumed directly: each seeded entry point expands it in-core through a frozen
-domain-separated KDF into all the nonces / blinding factors that build needs. (The contract exists and
-is stable across languages; its internals are not re-documented here.)
+domain-separated KDF into all the nonces that build needs. (The contract exists and is stable across
+languages; its internals are not re-documented here.) Each stealth output's commitment mask is derived from
+the output's shared key and amount, so it also depends on the network and the recipient's view key.
 
 ## Comparison mode (`compare`)
 

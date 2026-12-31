@@ -2,8 +2,8 @@
   "name": "stealth_transfer/stealth_seal_with_input",
   "schema_version": 1,
   "provenance": {
-    "core_version": "0.53.5",
-    "git_rev": "f987c537728b97c86b80eaef15a7d13a1dc094b6",
+    "core_version": "0.58.0",
+    "git_rev": "e48cb233d0bf887ee969c8c90fb14dfa92a0dfba",
     "generated_by": "ootle_sdk_core golden-vector generator"
   },
   "operation": "build_and_encode_stealth_transfer",
@@ -123,8 +123,8 @@
                             "Key": "90c2dad63cf53f57349b2563ac3cc81312d7f69e667079dbda35959444b1c41a"
                           },
                           "output": {
-                            "commitment": "a422410dd4430276a8b3ac9e2352b2787db57548187895157914eb621dbe4c59",
-                            "encrypted_data": "aeb21295a10115b9e3206aa572f15280d0a3bc4592a8a0a13710ad11b9948edf380a2c7505e5b023d762a20fa6c4626981dbde9ec00c03de2e6086ef7969522b8206211954836af820d9b479f2af6fdd",
+                            "commitment": "9ec59afb7852555055b6531772f1f453f51fe05ef672c438cbff0b5c15003679",
+                            "encrypted_data": "cc3fa7156daa581084698d07b33108e0d0a3bc4592a8a0a13710ad11b9948edf380a2c7505e5b02333cd1b0c5496ed41f010ff61aee0809eae63e3bd9707450287226f1c090625db9eeb14bf2668d00a",
                             "minimum_value_promise": 0,
                             "sender_public_nonce": "4ad5eb613bdf083afe27c5ee18648e788d439be4b825d0ac63ca75ff42268e36",
                             "viewable_balance_proof": null

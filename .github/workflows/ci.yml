@@ -218,6 +218,10 @@ jobs:
       - name: Clippy check (with lints)
         run: cargo lints clippy --all-targets --all-features
 
+      # `--all-features` enables `std`, so the clippy step never builds the `no_std` code.
+      - name: Check tari_template_lib without std
+        run: cargo check -p tari_template_lib --no-default-features --features alloc --locked
+
       - name: target dir size
         if: always()
         run: du -sh target/ 2>/dev/null || true

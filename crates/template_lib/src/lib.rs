@@ -144,7 +144,7 @@
 //! ```
 //!
 //! You will need to provide a global allocator (e.g. `talc`, `lol_alloc`). This crate provides a panic handler for
-//! `no_std`.
+//! `no_std` on `wasm32`. On other `no_std` targets, the final binary must provide its own.
 
 // Support no_std environments
 #![cfg_attr(not(feature = "std"), no_std)]

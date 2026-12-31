@@ -84,4 +84,10 @@ mod _panic_handler {
     pub fn register_panic_hook() {}
 }
 
+#[cfg(all(not(feature = "std"), not(target_arch = "wasm32")))]
+mod _panic_handler {
+    /// No-op for other no_std targets, where the final binary provides the panic handler
+    pub fn register_panic_hook() {}
+}
+
 pub use _panic_handler::register_panic_hook;

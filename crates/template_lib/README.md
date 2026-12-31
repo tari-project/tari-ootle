@@ -26,7 +26,12 @@ re-exports low-level ABI functions in `tari_template_abi` and the `tari_template
 
 ## no_std
 
-no_std can be enabled using the `no_std` feature flag.
+To use this crate in `no_std`, disable the default features and enable the `alloc` feature:
+
+```toml
+[dependencies]
+tari_template_lib = { version = "*", default-features = false, features = ["alloc"] }
+```
 
 ## Documentation
 

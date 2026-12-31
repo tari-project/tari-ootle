@@ -366,7 +366,12 @@ pub enum Covenant {
     /// must be at least one such output.
     #[n(0)]
     OutputPreservesCondition,
-    /// Value-flow: at least one stealth output must commit `condition_root` and promise at least `min_value`.
+    /// Value-flow: the spend must pay at least `min_value` to `condition_root`. At least one stealth output locked
+    /// under exactly `Script(condition_root)` must promise at least `min_value`.
+    ///
+    /// Payments are never shared. Each `OutputTo` revealed by a transfer is a separate debt, even between inputs that
+    /// commit the same leaf, and the promises of the outputs locked under a root must cover the sum of the debts to
+    /// it. A transfer that owes a root cannot also spend an input that commits that root via the script path.
     #[n(1)]
     OutputTo {
         #[n(0)]

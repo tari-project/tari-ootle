@@ -42,7 +42,7 @@ use tari_template_test_tooling::{
     TemplateTest,
     support::{
         assert_error::assert_reject_reason,
-        spec::{InputAuthSpec, InputSpec, OutputAuthSpec},
+        spec::{InputAuthSpec, InputSpec, OutputAuthSpec, OutputSpec},
         stealth,
         stealth::StealthSecretTransferData,
     },
@@ -1516,6 +1516,176 @@ fn builtin_output_to_rejects_added_key_path() {
     // target, since the payer can reclaim it. OutputTo must reject it.
     let transfer = spend_into(&mint, key_and_conditions(test.to_public_key_bytes(), vec![target]));
     submit_expect_rejected(&mut test, resx, transfer, "Spend condition not met");
+}
+
+/// An output under `auth` that promises its full value, so that it counts towards an `OutputTo` payment.
+fn promised(value: u64, auth: impl Into<OutputAuthSpec>) -> OutputSpec {
+    OutputSpec::new(value, auth.into()).with_minimum_value_promise(value)
+}
+
+fn output_to(destination: &SpendCondition, min_value: u64) -> SpendCondition {
+    covenant(Covenant::OutputTo {
+        condition_root: MerkleTree::from_conditions([destination]).unwrap().root(),
+        min_value,
+    })
+}
+
+/// [`output_to`] in a leaf bound to `nonce`, so that UTXOs with different nonces commit distinct roots.
+fn output_to_with_nonce(destination: &SpendCondition, min_value: u64, nonce: u64) -> SpendCondition {
+    all(vec![
+        output_to(destination, min_value),
+        builtin(BuiltinPredicate::BeforeEpoch(u64::MAX - nonce)),
+    ])
+}
+
+/// Mints one 100-unit UTXO per leaf in `inputs`, then builds the transfer that spends all of them into `outputs`.
+fn mint_and_spend_all(
+    test: &mut TemplateTest,
+    inputs: Vec<SpendCondition>,
+    outputs: Vec<OutputSpec>,
+) -> (ResourceAddress, StealthSecretTransferData) {
+    let num_inputs = inputs.len();
+    let (resx, mint) = mint_utxos(test, inputs.into_iter().map(Into::into).collect());
+    let inputs = (0..num_inputs).map(|i| mint.input_spec_for(i, 100)).collect::<Vec<_>>();
+    (resx, stealth::generate_transfer_data(inputs, 0u64, outputs, 0u64))
+}
+
+/// A destination that nobody can spend, so a test cannot depend on access to it.
+fn unspendable_destination() -> SpendCondition {
+    SpendCondition::access_rule(AccessRule::DenyAll)
+}
+
+#[test]
+fn builtin_output_to_rejects_underpayment() {
+    let mut test = TemplateTest::new(CRATE_PATH, TEMPLATE_PATHS);
+    let payer = test.to_public_key_bytes();
+    let destination = unspendable_destination();
+    let (resx, transfer) = mint_and_spend_all(&mut test, vec![output_to(&destination, 100)], vec![
+        promised(99, destination),
+        promised(1, key_path(payer)),
+    ]);
+    submit_expect_rejected(&mut test, resx, transfer, "Spend condition not met");
+}
+
+#[test]
+fn builtin_output_to_rejects_one_payment_for_inputs_with_distinct_roots() {
+    let mut test = TemplateTest::new(CRATE_PATH, TEMPLATE_PATHS);
+    let payer = test.to_public_key_bytes();
+    let destination = unspendable_destination();
+    let (resx, transfer) = mint_and_spend_all(
+        &mut test,
+        vec![
+            output_to_with_nonce(&destination, 100, 1),
+            output_to_with_nonce(&destination, 100, 2),
+        ],
+        vec![promised(100, destination), promised(100, key_path(payer))],
+    );
+    submit_expect_rejected(&mut test, resx, transfer, "the transfer owes 200");
+}
+
+#[test]
+fn builtin_output_to_rejects_one_payment_for_inputs_with_the_same_root() {
+    let mut test = TemplateTest::new(CRATE_PATH, TEMPLATE_PATHS);
+    let payer = test.to_public_key_bytes();
+    let destination = unspendable_destination();
+    let leaf = output_to(&destination, 100);
+    let (resx, transfer) = mint_and_spend_all(&mut test, vec![leaf.clone(), leaf], vec![
+        promised(100, destination),
+        promised(100, key_path(payer)),
+    ]);
+    submit_expect_rejected(&mut test, resx, transfer, "the transfer owes 200");
+}
+
+#[test]
+fn builtin_output_to_rejects_one_payment_for_repeated_atoms_in_a_leaf() {
+    let mut test = TemplateTest::new(CRATE_PATH, TEMPLATE_PATHS);
+    let payer = test.to_public_key_bytes();
+    let destination = unspendable_destination();
+    let leaf = all(vec![output_to(&destination, 50), output_to(&destination, 30)]);
+    let (resx, transfer) = mint_and_spend_all(&mut test, vec![leaf], vec![
+        promised(79, destination),
+        promised(21, key_path(payer)),
+    ]);
+    submit_expect_rejected(&mut test, resx, transfer, "the transfer owes 80");
+}
+
+#[test]
+fn builtin_output_to_counts_only_the_promised_value() {
+    let mut test = TemplateTest::new(CRATE_PATH, TEMPLATE_PATHS);
+    let destination = unspendable_destination();
+    // The outputs hold the 200 owed, but promise only 199 of it.
+    let (resx, transfer) = mint_and_spend_all(
+        &mut test,
+        vec![
+            output_to_with_nonce(&destination, 100, 1),
+            output_to_with_nonce(&destination, 100, 2),
+        ],
+        vec![
+            promised(100, destination.clone()),
+            OutputSpec::new(100, destination.into()).with_minimum_value_promise(99),
+        ],
+    );
+    submit_expect_rejected(&mut test, resx, transfer, "the transfer owes 200");
+}
+
+#[test]
+fn builtin_output_to_allows_a_payment_for_each_input() {
+    let destination = unspendable_destination();
+    for payments in [vec![100, 100], vec![200], vec![150, 50]] {
+        let mut test = TemplateTest::new(CRATE_PATH, TEMPLATE_PATHS);
+        let outputs = payments
+            .into_iter()
+            .map(|value| promised(value, destination.clone()))
+            .collect();
+        let (resx, transfer) = mint_and_spend_all(
+            &mut test,
+            vec![
+                output_to_with_nonce(&destination, 100, 1),
+                output_to_with_nonce(&destination, 100, 2),
+            ],
+            outputs,
+        );
+        submit_expect_success(&mut test, resx, transfer);
+    }
+}
+
+#[test]
+fn builtin_output_to_accounts_for_each_destination_separately() {
+    let mut test = TemplateTest::new(CRATE_PATH, TEMPLATE_PATHS);
+    let payer = test.to_public_key_bytes();
+    let first = unspendable_destination();
+    let second = SpendCondition::access_rule(AccessRule::AllowAll);
+    let (resx, transfer) = mint_and_spend_all(&mut test, vec![output_to(&first, 70), output_to(&second, 80)], vec![
+        promised(70, first),
+        promised(80, second),
+        promised(50, key_path(payer)),
+    ]);
+    submit_expect_success(&mut test, resx, transfer);
+}
+
+#[test]
+fn builtin_output_to_rejects_payment_from_the_destinations_own_value() {
+    let mut test = TemplateTest::new(CRATE_PATH, TEMPLATE_PATHS);
+    let payer = test.to_public_key_bytes();
+    let destination = covenant(Covenant::BalancePreserved(0));
+    let (resx, transfer) = mint_and_spend_all(
+        &mut test,
+        vec![output_to(&destination, 100), destination.clone()],
+        vec![promised(100, destination), promised(100, key_path(payer))],
+    );
+    submit_expect_rejected(&mut test, resx, transfer, "also spends an input");
+}
+
+#[test]
+fn builtin_output_to_of_zero_allows_spending_from_the_destination() {
+    let mut test = TemplateTest::new(CRATE_PATH, TEMPLATE_PATHS);
+    let payer = test.to_public_key_bytes();
+    let destination = covenant(Covenant::BalancePreserved(0));
+    let (resx, transfer) = mint_and_spend_all(&mut test, vec![output_to(&destination, 0), destination.clone()], vec![
+        promised(100, destination),
+        promised(100, key_path(payer)),
+    ]);
+    submit_expect_success(&mut test, resx, transfer);
 }
 
 // ---- Hashlock (witness-carrying) ----

@@ -43,18 +43,30 @@ impl From<Vec<SpendCondition>> for OutputAuthSpec {
 pub struct OutputSpec {
     value: u64,
     auth: OutputAuthSpec,
+    minimum_value_promise: u64,
 }
 
 impl OutputSpec {
     pub fn new(value: u64, auth: OutputAuthSpec) -> Self {
-        Self { value, auth }
+        Self {
+            value,
+            auth,
+            minimum_value_promise: 0,
+        }
     }
 
     pub fn key_path_from_mask(value: u64) -> Self {
-        Self {
-            value,
-            auth: OutputAuthSpec::KeyPathFromMask,
-        }
+        Self::new(value, OutputAuthSpec::KeyPathFromMask)
+    }
+
+    /// Sets the public lower bound on the value that the output's range proof attests to. It may not exceed the value.
+    pub fn with_minimum_value_promise(mut self, minimum_value_promise: u64) -> Self {
+        self.minimum_value_promise = minimum_value_promise;
+        self
+    }
+
+    pub fn minimum_value_promise(&self) -> u64 {
+        self.minimum_value_promise
     }
 
     pub fn value(&self) -> u64 {
@@ -74,16 +86,13 @@ impl From<u64> for OutputSpec {
 
 impl From<(u64, SpendCondition)> for OutputSpec {
     fn from((value, condition): (u64, SpendCondition)) -> Self {
-        Self {
-            value,
-            auth: OutputAuthSpec::Conditions(vec![condition]),
-        }
+        Self::new(value, OutputAuthSpec::Conditions(vec![condition]))
     }
 }
 
 impl From<(u64, OutputAuthSpec)> for OutputSpec {
     fn from((value, auth): (u64, OutputAuthSpec)) -> Self {
-        Self { value, auth }
+        Self::new(value, auth)
     }
 }
 

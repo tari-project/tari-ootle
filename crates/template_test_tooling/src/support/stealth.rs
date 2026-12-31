@@ -306,7 +306,7 @@ where
                 resource_view_key: view_key.clone(),
                 // This is client/wallet on-chain data and not required for spending in tests
                 sender_public_nonce: test_sender_public_nonce(),
-                minimum_value_promise: 0,
+                minimum_value_promise: spec.minimum_value_promise(),
                 encrypted_data: EncryptedData::try_from(vec![0; EncryptedData::min_size()]).unwrap(),
             };
 

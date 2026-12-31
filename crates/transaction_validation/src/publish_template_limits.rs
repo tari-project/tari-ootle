@@ -56,6 +56,15 @@ impl Validator<Transaction> for PublishTemplateLimitValidator {
             .filter(|instruction| matches!(instruction, Instruction::PublishTemplate { .. }))
             .count();
 
+        if count > 0 && transaction.main_signer().is_none() {
+            let transaction_id = transaction.calculate_id();
+            warn!(
+                target: LOG_TARGET,
+                "PublishTemplateLimitValidator - FAIL: {transaction_id} publishes a template without a main signer"
+            );
+            return Err(TransactionValidationError::PublishTemplateRequiresMainSigner { transaction_id });
+        }
+
         // The binary is charged for the Cranelift compile it makes every validator run, and that charge is what
         // sets the size bound, so a binary past it can never be published however much fee it carries.
         //
@@ -210,5 +219,37 @@ mod tests {
             TransactionValidationError::TooManyPublishTemplateInstructions { max, actual, .. }
             if max == MAX_PUBLISH_TEMPLATES_PER_TRANSACTION && actual == over_limit
         ));
+    }
+
+    #[test]
+    fn rejects_publish_template_without_main_signer() {
+        use tari_common_types::types::PrivateKey;
+        use tari_crypto::{keys::PublicKey as _, ristretto::RistrettoPublicKey, tari_utilities::ByteArray as _};
+        use tari_ootle_transaction::MainSigner;
+        use tari_template_lib::types::{Amount, ComponentAddress};
+
+        let pk = |sk: &PrivateKey| {
+            RistrettoPublicKeyBytes::from_bytes(RistrettoPublicKey::from_secret_key(sk).as_bytes()).unwrap()
+        };
+        let sealer = PrivateKey::from(1u64);
+        let authorizer = PrivateKey::from(2u64);
+
+        let unsigned = Transaction::builder_localnet(Epoch(10))
+            .with_main_signer(MainSigner::None)
+            .pay_fee_from_component(ComponentAddress::from_array([1u8; 32]), Amount::new(1000))
+            .publish_template(vec![0u8; 8])
+            .build_unsigned();
+        let no_main_signer_tx = unsigned.authorize(&pk(&sealer), [&authorizer]).seal(&sealer);
+        assert!(no_main_signer_tx.verify_all_signatures());
+        assert!(no_main_signer_tx.main_signer().is_none());
+
+        let err = PublishTemplateLimitValidator::new()
+            .validate(&(), &no_main_signer_tx)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            TransactionValidationError::PublishTemplateRequiresMainSigner { .. }
+        ));
+        assert!(err.is_sender_fault());
     }
 }

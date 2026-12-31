@@ -28,7 +28,10 @@ impl Validator<Transaction> for InstructionLimitValidator {
     type Error = TransactionValidationError;
 
     fn validate(&self, _context: &(), transaction: &Transaction) -> Result<(), Self::Error> {
-        let count = transaction.fee_instructions().len() + transaction.instructions().len();
+        let count = transaction
+            .fee_instructions()
+            .len()
+            .saturating_add(transaction.instructions().len());
         if count > MAX_TRANSACTION_INSTRUCTIONS {
             let transaction_id = transaction.calculate_id();
             warn!(

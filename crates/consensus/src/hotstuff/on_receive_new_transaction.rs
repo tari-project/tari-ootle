@@ -1,15 +1,18 @@
 //   Copyright 2023 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
+use std::thread;
+
 use log::*;
 use tari_consensus_types::{BlockId, Decision};
 use tari_ootle_common_types::{Epoch, committee::CommitteeInfo};
 use tari_ootle_storage::{
     StateStore,
+    StateStoreReadTransaction,
     consensus_models::{TransactionPool, TransactionRecord},
 };
 use tari_ootle_transaction::{Transaction, TransactionId};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task};
 
 use crate::{
     hotstuff::error::HotStuffError,
@@ -18,14 +21,6 @@ use crate::{
 };
 
 const LOG_TARGET: &str = "tari::ootle::consensus::hotstuff::on_receive_new_transaction";
-
-/// Where a transaction entered consensus from, which determines how much validation it still requires.
-enum TransactionSource {
-    /// Received from our own mempool, where it has already passed full validation.
-    OwnMempool,
-    /// Requested from a peer as a missing transaction; not yet validated locally.
-    Requested,
-}
 
 pub struct OnReceiveNewTransaction<TConsensusSpec: ConsensusSpec> {
     store: TConsensusSpec::StateStore,
@@ -61,18 +56,26 @@ where TConsensusSpec: ConsensusSpec
     ) -> Result<(), HotStuffError> {
         let _timer = TraceTimer::debug(LOG_TARGET, "OnReceiveRequestedTransactions");
         info!(target: LOG_TARGET, "Received {} requested transaction(s) for block {} from {:?}", transactions.len(), block_id, from);
+        let recs = self.store.with_read_tx(|tx| {
+            let mut unvalidated = Vec::with_capacity(transactions.len());
+            for rec in TransactionRecord::get_any_or_build(tx, transactions)? {
+                if self.is_pooled_or_committed(tx, rec.id())? {
+                    debug!(target: LOG_TARGET, "Transaction {} is already pooled or committed. Ignoring", rec.id());
+                    continue;
+                }
+                unvalidated.push(rec);
+            }
+            Ok::<_, HotStuffError>(unvalidated)
+        })?;
+        let recs = self.validate_in_parallel(current_epoch, recs).await?;
+
         self.store.with_write_tx(|tx| {
-            let recs = TransactionRecord::get_any_or_build(&**tx, transactions)?;
             let mut batch = Vec::with_capacity(recs.len());
             debug!(target: LOG_TARGET, "Processing {} requested transactions", recs.len());
             for transaction in recs {
-                if let Some(validate_data) = self.validate_new_transaction(
-                    tx,
-                    current_epoch,
-                    transaction,
-                    local_committee_info,
-                    TransactionSource::Requested,
-                )? {
+                if let Some(validate_data) =
+                    self.validate_new_transaction(tx, current_epoch, transaction, local_committee_info)?
+                {
                     debug!(
                         target: LOG_TARGET,
                         "Transaction {} must sequence: {}.",
@@ -106,6 +109,58 @@ where TConsensusSpec: ConsensusSpec
         })
     }
 
+    /// Whether this node can already tell that `id` does not need sequencing, so that it need not be validated.
+    fn is_pooled_or_committed<TTx: StateStoreReadTransaction>(
+        &self,
+        tx: &TTx,
+        id: &TransactionId,
+    ) -> Result<bool, HotStuffError> {
+        if self.transaction_pool.exists(tx, id)? {
+            return Ok(true);
+        }
+        if TransactionRecord::get_finalized_decision(tx, id)?.is_some_and(|decision| decision.is_commit()) {
+            return Ok(true);
+        }
+        Ok(TransactionRecord::receipt_exists(tx, id)?)
+    }
+
+    /// Fully validates transactions on blocking threads, one share per core, and returns those that pass.
+    ///
+    /// Signature checks dominate validation, and a peer may return as many transactions as a block can name. The
+    /// caller handles no votes or proposals until this returns, so all cores are put to it.
+    async fn validate_in_parallel(
+        &self,
+        current_epoch: Epoch,
+        mut recs: Vec<TransactionRecord>,
+    ) -> Result<Vec<TransactionRecord>, HotStuffError> {
+        let num_threads = thread::available_parallelism().map_or(1, |n| n.get());
+        let share = recs.len().div_ceil(num_threads);
+        let mut valid = Vec::with_capacity(recs.len());
+
+        let mut tasks = Vec::with_capacity(num_threads);
+        while !recs.is_empty() {
+            let mut batch = recs.split_off(recs.len().saturating_sub(share));
+            let validator = self.validator.clone();
+            tasks.push(task::spawn_blocking(move || {
+                batch.retain(|rec| match validator.validate_full(current_epoch, rec.transaction()) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        warn!(
+                            target: LOG_TARGET,
+                            "Transaction {} failed validation and will be ignored: {}", rec.id(), err
+                        );
+                        false
+                    },
+                });
+                batch
+            }));
+        }
+        for task in tasks {
+            valid.extend(task.await?);
+        }
+        Ok(valid)
+    }
+
     pub fn try_sequence_transaction(
         &mut self,
         current_epoch: Epoch,
@@ -113,13 +168,8 @@ where TConsensusSpec: ConsensusSpec
         local_committee_info: &CommitteeInfo,
     ) -> Result<Option<TransactionRecord>, HotStuffError> {
         self.store.with_write_tx(|tx| {
-            let Some(validate_data) = self.validate_new_transaction(
-                tx,
-                current_epoch,
-                transaction,
-                local_committee_info,
-                TransactionSource::OwnMempool,
-            )?
+            let Some(validate_data) =
+                self.validate_new_transaction(tx, current_epoch, transaction, local_committee_info)?
             else {
                 return Ok(None);
             };
@@ -189,13 +239,7 @@ where TConsensusSpec: ConsensusSpec
         for rec in recs {
             // A record is only ever persisted by `validate_new_transaction` below, after it has passed
             // full validation, so reading one back needs the epoch rules re-checked and nothing more.
-            if let Some(validate_data) = self.validate_new_transaction(
-                tx,
-                current_epoch,
-                rec,
-                local_committee_info,
-                TransactionSource::OwnMempool,
-            )? {
+            if let Some(validate_data) = self.validate_new_transaction(tx, current_epoch, rec, local_committee_info)? {
                 batch.push(validate_data);
             }
         }
@@ -222,13 +266,16 @@ where TConsensusSpec: ConsensusSpec
         Ok(num_sequenced)
     }
 
+    /// Decides whether `rec` can be sequenced, and stores it if so.
+    ///
+    /// `rec` must already have passed full validation. Its structural properties are immutable, so only the
+    /// epoch-dependent rules are checked here.
     fn validate_new_transaction(
         &self,
         tx: &mut <<TConsensusSpec as ConsensusSpec>::StateStore as StateStore>::WriteTransaction<'_>,
         current_epoch: Epoch,
         rec: TransactionRecord,
         local_committee_info: &CommitteeInfo,
-        source: TransactionSource,
     ) -> Result<Option<NewTransactionValidation>, HotStuffError> {
         if self.transaction_pool.exists(&**tx, rec.id())? {
             return Ok(None);
@@ -277,15 +324,7 @@ where TConsensusSpec: ConsensusSpec
             return Ok(None);
         }
 
-        // Mempool-originated transactions have already passed full validation; their structural properties are
-        // immutable, so only the epoch-dependent rules are re-checked. Peer-requested transactions have not been
-        // validated locally and are validated in full.
-        let result = match source {
-            TransactionSource::OwnMempool => self.validator.validate_epoch(current_epoch, rec.transaction()),
-            TransactionSource::Requested => self.validator.validate_full(current_epoch, rec.transaction()),
-        };
-
-        if let Err(err) = result {
+        if let Err(err) = self.validator.validate_epoch(current_epoch, rec.transaction()) {
             warn!(
                 target: LOG_TARGET,
                 "Transaction {} failed validation and will be ignored: {}", rec.id(), err

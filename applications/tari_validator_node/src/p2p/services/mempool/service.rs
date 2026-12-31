@@ -20,7 +20,7 @@
 //   WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //   USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::{collections::HashSet, fmt::Display, mem, sync::Arc};
+use std::{collections::HashSet, fmt::Display, mem, panic, sync::Arc, thread};
 
 use libp2p::gossipsub::MessageAcceptance;
 use log::*;
@@ -32,7 +32,10 @@ use tari_ootle_p2p::{GossipValidation, NewTransactionMessage, PeerAddress, TariM
 use tari_ootle_storage::{StateStore, StateStoreReadTransaction, StorageError, consensus_models::TransactionRecord};
 use tari_ootle_transaction::{Transaction, TransactionId};
 use tari_ootle_transaction_validation::{TransactionValidationError, Validator};
-use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
+use tokio::{
+    sync::{Semaphore, broadcast, mpsc, oneshot},
+    task::JoinSet,
+};
 
 use super::MempoolError;
 #[cfg(feature = "metrics")]
@@ -54,6 +57,17 @@ const LOG_TARGET: &str = "tari::validator_node::mempool::service";
 /// templates can tie up, and the tasks it can create. Past it a transaction is handed to consensus
 /// without waiting, which is where a node with no prewarm pool starts.
 const MAX_CONCURRENT_PREWARM_WAITS: usize = 64;
+
+/// Transactions validated at one time, each on a thread of its own.
+///
+/// Validation competes with consensus execution for the same cores, and anyone who can gossip can ask for it, so it is
+/// kept to a quarter of them. The mempool takes no further transactions while this many are being validated, which
+/// leaves a burst in the bounded gossip queue.
+fn max_concurrent_validations() -> usize {
+    thread::available_parallelism()
+        .map_or(1, |cores| cores.get() / 4)
+        .max(1)
+}
 
 /// Transaction ids the mempool remembers having seen. See [`SeenTransactions`] for the footprint
 /// this implies; it is a cache with a database fallback, so this trades memory against how often a
@@ -80,12 +94,34 @@ impl Gossip for MempoolGossip {
     }
 }
 
+/// Where a transaction came from, and who is waiting to hear what became of it.
+#[derive(Debug)]
+enum TransactionSource {
+    /// Submitted by a local client. This node is responsible for publishing it.
+    Local {
+        reply: oneshot::Sender<Result<(), MempoolError>>,
+    },
+    /// Received over gossip. The verdict must be reported against `validation`.
+    Gossip { validation: GossipValidation },
+}
+
+#[derive(Debug)]
+struct ValidatedTransaction {
+    transaction: Transaction,
+    transaction_id: TransactionId,
+    source: TransactionSource,
+    num_pending: usize,
+    result: Result<(), TransactionValidationError>,
+}
+
 #[derive(Debug)]
 pub struct MempoolService<TValidator, TStateStore, TGossip = MempoolGossip> {
     transactions: SeenTransactions,
     mempool_requests: mpsc::Receiver<MempoolRequest>,
     epoch_manager: EpochManagerHandle<PeerAddress>,
-    before_execute_validator: TValidator,
+    before_execute_validator: Arc<TValidator>,
+    validations: JoinSet<ValidatedTransaction>,
+    max_concurrent_validations: usize,
     state_store: TStateStore,
     gossip: TGossip,
     consensus_handle: ConsensusHandle,
@@ -97,7 +133,7 @@ pub struct MempoolService<TValidator, TStateStore, TGossip = MempoolGossip> {
 
 impl<TValidator, TStateStore> MempoolService<TValidator, TStateStore, MempoolGossip>
 where
-    TValidator: Validator<Transaction, Context = Epoch, Error = TransactionValidationError>,
+    TValidator: Validator<Transaction, Context = Epoch, Error = TransactionValidationError> + Send + Sync + 'static,
     TStateStore: StateStore,
 {
     pub(super) fn new(
@@ -116,7 +152,9 @@ where
             transactions: SeenTransactions::new(MEM_MAX_TRANSACTIONS_DEDUP),
             mempool_requests,
             epoch_manager,
-            before_execute_validator,
+            before_execute_validator: Arc::new(before_execute_validator),
+            validations: JoinSet::new(),
+            max_concurrent_validations: max_concurrent_validations(),
             state_store,
             consensus_handle,
             template_prewarmer,
@@ -130,8 +168,18 @@ where
         let mut consensus_events = self.consensus_handle.subscribe_to_hotstuff_events()?;
 
         loop {
+            let can_validate = self.validations.len() < self.max_concurrent_validations;
             tokio::select! {
-                req = self.mempool_requests.recv() => {
+                Some(result) = self.validations.join_next() => {
+                    match result {
+                        Ok(validated) => self.on_transaction_validated(validated).await,
+                        Err(err) => match err.try_into_panic() {
+                            Ok(payload) => panic::resume_unwind(payload),
+                            Err(err) => return Err(err.into()),
+                        },
+                    }
+                },
+                req = self.mempool_requests.recv(), if can_validate => {
                     match req {
                         Some(req) => self.handle_request(req).await,
                         None => {
@@ -140,7 +188,7 @@ where
                         }
                     }
                 },
-                result = self.gossip.next_message() => {
+                result = self.gossip.next_message(), if can_validate => {
                     match result {
                         Some(msg) => {
                             if let Err(e) = self.handle_new_transaction_from_remote(msg).await {
@@ -190,14 +238,14 @@ where
 
 impl<TValidator, TStateStore, TGossip> MempoolService<TValidator, TStateStore, TGossip>
 where
-    TValidator: Validator<Transaction, Context = Epoch, Error = TransactionValidationError>,
+    TValidator: Validator<Transaction, Context = Epoch, Error = TransactionValidationError> + Send + Sync + 'static,
     TStateStore: StateStore,
     TGossip: Gossip,
 {
     async fn handle_request(&mut self, request: MempoolRequest) {
         match request {
             MempoolRequest::SubmitTransaction { transaction, reply } => {
-                handle(reply, self.handle_new_transaction_from_local(*transaction).await);
+                self.handle_new_transaction_from_local(*transaction, reply).await;
             },
             MempoolRequest::RemoveTransactions { transaction_ids, reply } => {
                 let num_found = self.remove_transactions(&transaction_ids);
@@ -219,25 +267,33 @@ where
         num_found
     }
 
-    async fn handle_new_transaction_from_local(&mut self, transaction: Transaction) -> Result<(), MempoolError> {
+    async fn handle_new_transaction_from_local(
+        &mut self,
+        transaction: Transaction,
+        reply: oneshot::Sender<Result<(), MempoolError>>,
+    ) {
         let transaction_id = transaction.calculate_id();
-        if self.transaction_exists(&transaction_id)? {
-            return Ok(());
+        match self.transaction_exists(&transaction_id) {
+            Ok(false) => {},
+            Ok(true) => return handle(reply, Ok(())),
+            Err(err) => return handle(reply, Err(err)),
         }
+        let current_epoch = match self.current_epoch().await {
+            Ok(epoch) => epoch,
+            Err(err) => return handle(reply, Err(err)),
+        };
         info!(
             target: LOG_TARGET,
             "🎱 Received NEW transaction from local: {transaction}",
         );
 
-        self.handle_new_transaction(
+        self.spawn_validation(
             transaction,
             transaction_id,
-            None,
+            TransactionSource::Local { reply },
+            current_epoch,
             self.gossip.get_num_incoming_messages(),
-        )
-        .await?;
-
-        Ok(())
+        );
     }
 
     async fn handle_new_transaction_from_remote(
@@ -279,61 +335,127 @@ where
             transaction
         );
 
-        self.handle_new_transaction(transaction, transaction_id, Some(validation), num_pending)
-            .await?;
+        let current_epoch = self.current_epoch().await?;
+        self.spawn_validation(
+            transaction,
+            transaction_id,
+            TransactionSource::Gossip { validation },
+            current_epoch,
+            num_pending,
+        );
 
         Ok(())
     }
 
-    /// `tx_id` must be the id of `transaction`. Taken from the caller rather than recomputed:
+    /// The epoch transactions are validated against.
+    ///
+    /// While consensus is not running, its view is still at Epoch(0) or the last epoch it ran in, so the current epoch
+    /// comes from the epoch manager instead.
+    async fn current_epoch(&self) -> Result<Epoch, MempoolError> {
+        if self.consensus_handle.is_running() {
+            Ok(self.consensus_handle.current_view().get_epoch())
+        } else {
+            Ok(self.epoch_manager.current_epoch().await?)
+        }
+    }
+
+    /// Validates `transaction` on a blocking thread. [`Self::on_transaction_validated`] takes it from there.
+    ///
+    /// `transaction_id` must be the id of `transaction`. Taken from the caller rather than recomputed:
     /// deriving it hashes every blob payload, and both callers already hold it.
     ///
-    /// `gossip_validation` is `Some` for a transaction that arrived over gossip, and carries the
-    /// handle its verdict must be reported against; `None` marks a transaction introduced by a local
-    /// client, which we are responsible for publishing.
+    /// The epoch-dependent rules are checked alongside the structural ones, so that a transaction outside its validity
+    /// window is refused before it is admitted or re-gossiped rather than after.
+    fn spawn_validation(
+        &mut self,
+        transaction: Transaction,
+        transaction_id: TransactionId,
+        source: TransactionSource,
+        current_epoch: Epoch,
+        num_pending: usize,
+    ) {
+        #[cfg(feature = "metrics")]
+        self.metrics.on_transaction_received(&transaction);
+
+        let validator = self.before_execute_validator.clone();
+        self.validations.spawn_blocking(move || {
+            let result = validator.validate(&current_epoch, &transaction);
+            ValidatedTransaction {
+                transaction,
+                transaction_id,
+                source,
+                num_pending,
+                result,
+            }
+        });
+    }
+
+    async fn on_transaction_validated(&mut self, validated: ValidatedTransaction) {
+        let ValidatedTransaction {
+            transaction,
+            transaction_id,
+            source,
+            num_pending,
+            result,
+        } = validated;
+
+        // Copies of one transaction can be validated at the same time. They are told apart only here, because an id
+        // does not commit to the seal signature: a copy with an invalid one must not displace a valid copy.
+        let is_duplicate = self.transactions.contains(&transaction_id);
+
+        match source {
+            TransactionSource::Local { reply } => {
+                let result = match result {
+                    Ok(()) if is_duplicate => Ok(()),
+                    result => {
+                        self.handle_validated_transaction(transaction, transaction_id, result, true, num_pending)
+                            .await
+                    },
+                };
+                handle(reply, result);
+            },
+            TransactionSource::Gossip { validation } => {
+                // Reported before the transaction is handled: everything after this is about whether *we* act on the
+                // transaction, not whether it is valid, and gossipsub only holds a message in its validation cache for
+                // a few heartbeats. A transaction we are not involved in is still accepted — other shard groups need
+                // it.
+                //
+                // Only a failure the sender is responsible for is rejected back to the mesh, since
+                // rejection counts against their peer score. A transaction we consider invalid because
+                // of our own view of runtime state — a template we have not synced — or because of our
+                // own storage health is withheld without penalty: a peer that is ahead of us, or our
+                // own failing database, must not graylist honest peers.
+                let acceptance = match &result {
+                    Ok(()) if is_duplicate => MessageAcceptance::Ignore,
+                    Ok(()) => MessageAcceptance::Accept,
+                    Err(err) if err.is_sender_fault() => MessageAcceptance::Reject,
+                    Err(_) => MessageAcceptance::Ignore,
+                };
+                self.gossip.report(validation, acceptance).await;
+
+                if is_duplicate && result.is_ok() {
+                    return;
+                }
+                if let Err(e) = self
+                    .handle_validated_transaction(transaction, transaction_id, result, false, num_pending)
+                    .await
+                {
+                    warn!(target: LOG_TARGET, "Mempool rejected transaction: {}", e);
+                }
+            },
+        }
+    }
+
+    /// `is_local` marks a transaction introduced by a local client, which we are responsible for publishing.
     #[allow(clippy::too_many_lines)]
-    async fn handle_new_transaction(
+    async fn handle_validated_transaction(
         &mut self,
         transaction: Transaction,
         tx_id: TransactionId,
-        gossip_validation: Option<GossipValidation>,
+        validation_result: Result<(), TransactionValidationError>,
+        is_local: bool,
         num_pending: usize,
     ) -> Result<(), MempoolError> {
-        #[cfg(feature = "metrics")]
-        self.metrics.on_transaction_received(&transaction);
-        let is_local = gossip_validation.is_none();
-
-        // The epoch-dependent rules are checked here, alongside the structural ones, so that a
-        // transaction outside its validity window is refused before it is admitted or re-gossiped
-        // rather than after. Both feed the single acceptance verdict below. While consensus is not
-        // running, its view is still at Epoch(0) or the last epoch it ran in, so the current epoch
-        // comes from the epoch manager instead.
-        let is_running = self.consensus_handle.is_running();
-        let current_epoch = if is_running {
-            self.consensus_handle.current_view().get_epoch()
-        } else {
-            self.epoch_manager.current_epoch().await?
-        };
-        let validation_result = self.before_execute_validator.validate(&current_epoch, &transaction);
-
-        // Reported here rather than at the end of this function: everything below is about whether
-        // *we* act on the transaction, not whether it is valid, and gossipsub only holds a message
-        // in its validation cache for a few heartbeats. A transaction we are not involved in is
-        // still accepted — other shard groups need it.
-        if let Some(validation) = gossip_validation {
-            // Only a failure the sender is responsible for is rejected back to the mesh, since
-            // rejection counts against their peer score. A transaction we consider invalid because
-            // of our own view of runtime state — a template we have not synced — or because of our
-            // own storage health is withheld without penalty: a peer that is ahead of us, or our
-            // own failing database, must not graylist honest peers.
-            let acceptance = match &validation_result {
-                Ok(_) => MessageAcceptance::Accept,
-                Err(err) if err.is_sender_fault() => MessageAcceptance::Reject,
-                Err(_) => MessageAcceptance::Ignore,
-            };
-            self.gossip.report(validation, acceptance).await;
-        }
-
         if let Err(e) = validation_result {
             // Throw the transaction away
             #[cfg(feature = "metrics")]
@@ -345,13 +467,14 @@ where
         // or leaves the bounded rx_new_transactions channel unread, which would block this service's
         // select! loop once full. A local submission is propagated without admitting it locally or
         // handing it to consensus.
-        if !is_running {
+        if !self.consensus_handle.is_running() {
             if is_local {
                 self.propagate(tx_id, transaction).await;
             }
             return Ok(());
         }
 
+        let current_epoch = self.current_epoch().await?;
         let local_committee_shard = self.epoch_manager.get_local_committee_info(current_epoch).await?;
         let is_involved = transaction.is_involved(&local_committee_shard);
 
@@ -590,11 +713,21 @@ fn handle<T, E: Display>(reply: oneshot::Sender<Result<T, E>>, result: Result<T,
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, atomic::AtomicU64};
+    use std::{
+        collections::VecDeque,
+        sync::{Mutex, atomic::AtomicU64},
+    };
 
+    use libp2p::{PeerId, gossipsub::MessageId};
     use tari_crypto::{keys::SecretKey, ristretto::RistrettoSecretKey};
-    use tari_epoch_manager::service::CommitteeCache;
-    use tari_ootle_common_types::services::template_provider::TemplateProvider;
+    use tari_epoch_manager::service::{CommitteeCache, EpochManagerRequest};
+    use tari_ootle_common_types::{
+        NumPreshards,
+        ShardGroup,
+        VotePower,
+        committee::CommitteeInfo,
+        services::template_provider::TemplateProvider,
+    };
     use tari_ootle_template_provider::ResidentTemplateProvider;
     use tari_state_store_rocksdb::{DatabaseOptions, RocksDbStateStore};
     use tari_template_lib::types::TemplateAddress;
@@ -608,10 +741,13 @@ mod tests {
     #[derive(Default)]
     struct RecordingGossip {
         forwarded: Vec<TransactionId>,
+        reported: Vec<MessageAcceptance>,
     }
 
     impl Gossip for RecordingGossip {
-        async fn report(&mut self, _validation: GossipValidation, _acceptance: MessageAcceptance) {}
+        async fn report(&mut self, _validation: GossipValidation, acceptance: MessageAcceptance) {
+            self.reported.push(acceptance);
+        }
 
         async fn forward(&mut self, msg: NewTransactionMessage) -> Result<(), MempoolError> {
             self.forwarded.push(msg.transaction.calculate_id());
@@ -626,6 +762,17 @@ mod tests {
     #[derive(Default)]
     struct RecordingValidator {
         validated_epochs: Mutex<Vec<Epoch>>,
+        /// Errors returned by the first validations. Any after them pass.
+        errors: Mutex<VecDeque<TransactionValidationError>>,
+    }
+
+    impl RecordingValidator {
+        fn failing_with(errors: impl IntoIterator<Item = TransactionValidationError>) -> Self {
+            Self {
+                validated_epochs: Mutex::default(),
+                errors: Mutex::new(errors.into_iter().collect()),
+            }
+        }
     }
 
     impl Validator<Transaction> for RecordingValidator {
@@ -634,7 +781,7 @@ mod tests {
 
         fn validate(&self, context: &Self::Context, _item: &Transaction) -> Result<(), Self::Error> {
             self.validated_epochs.lock().unwrap().push(*context);
-            Ok(())
+            self.errors.lock().unwrap().pop_front().map_or(Ok(()), Err)
         }
     }
 
@@ -660,11 +807,187 @@ mod tests {
         }
     }
 
+    type TestService = MempoolService<RecordingValidator, RocksDbStateStore<PeerAddress>, RecordingGossip>;
+
+    fn new_service(
+        store: RocksDbStateStore<PeerAddress>,
+        epoch_manager: EpochManagerHandle<PeerAddress>,
+        consensus_handle: ConsensusHandle,
+        validator: RecordingValidator,
+    ) -> TestService {
+        let (_, mempool_requests) = mpsc::channel(1);
+        let template_prewarmer = crate::template_prewarm::spawn(
+            NoopTemplateProvider,
+            store.clone(),
+            #[cfg(feature = "metrics")]
+            &mut prometheus_client::registry::Registry::default(),
+        );
+        MempoolService {
+            transactions: SeenTransactions::new(MEM_MAX_TRANSACTIONS_DEDUP),
+            mempool_requests,
+            epoch_manager,
+            before_execute_validator: Arc::new(validator),
+            validations: JoinSet::new(),
+            max_concurrent_validations: 1,
+            state_store: store,
+            gossip: RecordingGossip::default(),
+            consensus_handle,
+            template_prewarmer,
+            prewarm_waits: Arc::new(Semaphore::new(MAX_CONCURRENT_PREWARM_WAITS)),
+            #[cfg(feature = "metrics")]
+            metrics: PrometheusMempoolMetrics::new(&mut prometheus_client::registry::Registry::default()),
+        }
+    }
+
+    /// A mempool of a validator in the only committee, with consensus running, and the transactions it hands over.
+    fn new_running_service(
+        store: RocksDbStateStore<PeerAddress>,
+        validator: RecordingValidator,
+    ) -> (TestService, mpsc::Receiver<(Transaction, usize)>) {
+        let (tx_epoch_request, mut rx_epoch_request) = mpsc::channel(1);
+        tokio::spawn(async move {
+            while let Some(request) = rx_epoch_request.recv().await {
+                let EpochManagerRequest::GetLocalCommitteeInfo { epoch, reply } = request else {
+                    panic!("unexpected epoch manager request");
+                };
+                let shard_group = ShardGroup::all_shards(NumPreshards::P256);
+                let info = CommitteeInfo::new(NumPreshards::P256, 1, 1, shard_group, epoch, VotePower::of(1));
+                let _ignore = reply.send(Ok(info));
+            }
+        });
+        let (tx_epoch_events, _) = broadcast::channel(1);
+        let epoch_manager = EpochManagerHandle::new(
+            tx_epoch_request,
+            tx_epoch_events.downgrade(),
+            Arc::new(AtomicU64::new(0)),
+            CommitteeCache::new(),
+        );
+        let (tx_consensus_events, _) = broadcast::channel(1);
+        let (consensus_handle, rx_new_transactions) = ConsensusHandle::for_test_running(&tx_consensus_events);
+        let service = new_service(store, epoch_manager, consensus_handle, validator);
+        (service, rx_new_transactions)
+    }
+
+    fn new_transaction() -> Transaction {
+        let secret = RistrettoSecretKey::random(&mut rand::rng());
+        Transaction::builder_localnet(Epoch(7)).build_and_seal(&secret)
+    }
+
+    async fn receive_gossip(service: &mut TestService, transaction: Transaction) {
+        let message = IncomingMessage {
+            address: PeerId::random().into(),
+            message: TariMessage::NewTransaction(Box::new(NewTransactionMessage { transaction })),
+            num_pending: 0,
+            message_size: 0,
+            validation: GossipValidation::new((MessageId::new(&[]), PeerId::random())),
+        };
+        service.handle_new_transaction_from_remote(Ok(message)).await.unwrap();
+    }
+
+    async fn finish_validations(service: &mut TestService) {
+        while let Some(validated) = service.validations.join_next().await {
+            service.on_transaction_validated(validated.unwrap()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn each_gossiped_transaction_is_reported_with_its_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RocksDbStateStore::<PeerAddress>::open(dir.path(), DatabaseOptions::default()).unwrap();
+        let validator = RecordingValidator::failing_with([
+            TransactionValidationError::InvalidSignature,
+            TransactionValidationError::TemplateNotFound {
+                address: TemplateAddress::from_array([1; 32]),
+            },
+        ]);
+        let (mut service, mut rx_new_transactions) = new_running_service(store, validator);
+
+        for _ in 0..2 {
+            receive_gossip(&mut service, new_transaction()).await;
+            finish_validations(&mut service).await;
+        }
+        assert!(rx_new_transactions.try_recv().is_err());
+
+        let valid = new_transaction();
+        receive_gossip(&mut service, valid.clone()).await;
+        finish_validations(&mut service).await;
+
+        assert!(matches!(service.gossip.reported.as_slice(), [
+            MessageAcceptance::Reject,
+            MessageAcceptance::Ignore,
+            MessageAcceptance::Accept
+        ]));
+        let (handed_over, _) = rx_new_transactions.try_recv().unwrap();
+        assert_eq!(handed_over.calculate_id(), valid.calculate_id());
+    }
+
+    #[tokio::test]
+    async fn copies_validated_at_the_same_time_are_admitted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RocksDbStateStore::<PeerAddress>::open(dir.path(), DatabaseOptions::default()).unwrap();
+        let (mut service, mut rx_new_transactions) = new_running_service(store, RecordingValidator::default());
+        let transaction = new_transaction();
+
+        let (reply, rx_reply) = oneshot::channel();
+        receive_gossip(&mut service, transaction.clone()).await;
+        receive_gossip(&mut service, transaction.clone()).await;
+        service.handle_new_transaction_from_local(transaction, reply).await;
+        assert_eq!(service.validations.len(), 3);
+        finish_validations(&mut service).await;
+
+        rx_reply.await.unwrap().unwrap();
+        assert!(rx_new_transactions.try_recv().is_ok());
+        assert!(rx_new_transactions.try_recv().is_err(), "consensus must be told once");
+        let num_accepted = service
+            .gossip
+            .reported
+            .iter()
+            .filter(|acceptance| matches!(acceptance, MessageAcceptance::Accept))
+            .count();
+        assert_eq!(service.gossip.reported.len(), 2);
+        assert!(
+            num_accepted + service.gossip.forwarded.len() == 1,
+            "the network must get one copy"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_copy_does_not_displace_a_valid_one_validated_at_the_same_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RocksDbStateStore::<PeerAddress>::open(dir.path(), DatabaseOptions::default()).unwrap();
+        let validator = RecordingValidator::failing_with([TransactionValidationError::InvalidSignature]);
+        let (mut service, mut rx_new_transactions) = new_running_service(store, validator);
+        let transaction = new_transaction();
+
+        receive_gossip(&mut service, transaction.clone()).await;
+        receive_gossip(&mut service, transaction.clone()).await;
+        finish_validations(&mut service).await;
+
+        assert!(rx_new_transactions.try_recv().is_ok());
+        assert!(service.transactions.contains(&transaction.calculate_id()));
+    }
+
+    #[tokio::test]
+    async fn a_refused_local_submission_is_answered_with_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RocksDbStateStore::<PeerAddress>::open(dir.path(), DatabaseOptions::default()).unwrap();
+        let validator = RecordingValidator::failing_with([TransactionValidationError::InvalidSignature]);
+        let (mut service, _rx_new_transactions) = new_running_service(store, validator);
+
+        let (reply, rx_reply) = oneshot::channel();
+        service
+            .handle_new_transaction_from_local(new_transaction(), reply)
+            .await;
+        finish_validations(&mut service).await;
+
+        assert!(rx_reply.await.unwrap().unwrap_err().is_transaction_validator_error());
+        assert!(service.gossip.forwarded.is_empty());
+    }
+
     #[tokio::test]
     async fn a_local_submission_while_consensus_is_not_running_is_propagated_without_admission() {
         let dir = tempfile::tempdir().unwrap();
         let store = RocksDbStateStore::<PeerAddress>::open(dir.path(), DatabaseOptions::default()).unwrap();
-        let (_tx_req, rx_req) = mpsc::channel(1);
         let (tx_epoch_request, rx_epoch_request) = mpsc::channel(1);
         // Drop the epoch-manager request receiver so any regression that calls `get_local_committee_info`
         // while consensus is not running fails immediately with `SendError` instead of hanging.
@@ -680,31 +1003,15 @@ mod tests {
         let consensus_handle = ConsensusHandle::for_test(&tx_consensus_events);
         assert!(!consensus_handle.is_running());
 
-        let template_prewarmer = crate::template_prewarm::spawn(
-            NoopTemplateProvider,
-            store.clone(),
-            #[cfg(feature = "metrics")]
-            &mut prometheus_client::registry::Registry::default(),
-        );
-        let mut service = MempoolService {
-            transactions: SeenTransactions::new(MEM_MAX_TRANSACTIONS_DEDUP),
-            mempool_requests: rx_req,
-            epoch_manager,
-            before_execute_validator: RecordingValidator::default(),
-            state_store: store,
-            gossip: RecordingGossip::default(),
-            consensus_handle,
-            template_prewarmer,
-            prewarm_waits: Arc::new(Semaphore::new(MAX_CONCURRENT_PREWARM_WAITS)),
-            #[cfg(feature = "metrics")]
-            metrics: PrometheusMempoolMetrics::new(&mut prometheus_client::registry::Registry::default()),
-        };
+        let mut service = new_service(store, epoch_manager, consensus_handle, RecordingValidator::default());
 
-        let secret = RistrettoSecretKey::random(&mut rand::rng());
-        let transaction = Transaction::builder_localnet(Epoch(7)).build_and_seal(&secret);
+        let transaction = new_transaction();
         let tx_id = transaction.calculate_id();
 
-        service.handle_new_transaction_from_local(transaction).await.unwrap();
+        let (reply, rx_reply) = oneshot::channel();
+        service.handle_new_transaction_from_local(transaction, reply).await;
+        finish_validations(&mut service).await;
+        rx_reply.await.unwrap().unwrap();
 
         assert_eq!(
             *service.before_execute_validator.validated_epochs.lock().unwrap(),

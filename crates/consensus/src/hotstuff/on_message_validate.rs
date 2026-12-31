@@ -1398,17 +1398,24 @@ mod tests {
             ShardGroup,
             SubstateAddress,
             SubstateRequirement,
+            SubstateVersion,
             ValidatorSetHash,
+            VersionedSubstateId,
             VotePower,
             committee::CommitteeMember,
         };
         use tari_ootle_storage::{
+            StorageError,
             consensus_models::{
                 BlockCommands,
                 BlockHeader,
                 Command,
                 LocalOnlyAtom,
                 LockedEpoch,
+                SubstateRecord,
+                SubstateTransition,
+                SubstateUpdateBatch,
+                SubstateValueOrHash,
                 TransactionExecution,
                 TransactionPool,
             },
@@ -1449,6 +1456,7 @@ mod tests {
         type TestAddr = RistrettoPublicKeyBytes;
         type TestStore = RocksDbStateStore<TestAddr>;
 
+        /// Refuses a transaction past its `max_epoch`, and in full validation one without inputs too.
         #[derive(Clone)]
         struct MaxEpochValidator;
 
@@ -1456,6 +1464,13 @@ mod tests {
             type Error = ProposalValidationError;
 
             fn validate_full(&self, current_epoch: Epoch, transaction: &Transaction) -> Result<(), Self::Error> {
+                if transaction.inputs().is_empty() {
+                    return Err(ProposalValidationError::FutureEpoch {
+                        block_id: BlockId::zero(),
+                        current_epoch,
+                        block_epoch: transaction.max_epoch(),
+                    });
+                }
                 self.validate_epoch(current_epoch, transaction)
             }
 
@@ -1879,6 +1894,96 @@ mod tests {
                         ProposalOrigin::CatchUp,
                         missing,
                     )
+                })
+                .unwrap();
+        }
+
+        /// Puts the receipt of `tx_id` in state, as committing the transaction does.
+        fn commit_receipt(
+            tx: &mut <TestStore as StateStore>::WriteTransaction<'_>,
+            tx_id: TransactionId,
+        ) -> Result<(), StorageError> {
+            let receipt = SubstateId::TransactionReceipt(tx_id.into());
+            let shard = VersionedSubstateId::new(receipt.clone(), SubstateVersion::ZERO).to_shard(NumPreshards::P256);
+            let mut batch = SubstateUpdateBatch::new(Network::LocalNet, Epoch::zero());
+            batch.with_transition(shard, 0).push(SubstateTransition::Up {
+                id: receipt,
+                version: SubstateVersion::ZERO,
+                substate_or_hash: SubstateValueOrHash::Hash(Default::default()),
+            });
+            SubstateRecord::commit_batch(tx, batch)
+        }
+
+        #[tokio::test]
+        async fn requested_transactions_are_sequenced_only_if_valid_and_new() {
+            let epoch = Epoch(1);
+            let dir = tempfile::tempdir().unwrap();
+            let store = TestStore::open(dir.path(), DatabaseOptions::default()).unwrap();
+            let pool = TransactionPool::<TestStore>::new();
+            let (tx_missing, mut rx_missing) = mpsc::unbounded_channel();
+            let mut new_transactions =
+                OnReceiveNewTransaction::<TestSpec>::new(store.clone(), pool.clone(), MaxEpochValidator, tx_missing);
+            let committee_info = CommitteeInfo::new(
+                NumPreshards::P256,
+                1,
+                1,
+                ShardGroup::all_shards(NumPreshards::P256),
+                epoch,
+                VotePower::of(1),
+            );
+            let secret = tari_common_types::types::PrivateKey::from(1u64);
+            let with_input = |seed: u8| {
+                let input = SubstateId::Component(ComponentAddress::from_array([seed; ObjectKey::LENGTH]));
+                Transaction::builder_localnet(epoch)
+                    .add_input(SubstateRequirement::unversioned(input))
+                    .build_and_seal(&secret)
+            };
+
+            // More than there are cores, so that some are validated in the same batch.
+            let valid = (0..=200u8).map(with_input).collect::<Vec<_>>();
+            let pooled = with_input(201);
+            let committed = with_input(202);
+            let invalid = Transaction::builder_localnet(epoch).build_and_seal(&secret);
+
+            store
+                .with_write_tx(|tx| {
+                    let pooled = TransactionRecord::new(pooled.clone());
+                    pooled.save(tx)?;
+                    pool.insert_new_batched(tx, NumPreshards::P256, 1, [(&pooled, Decision::Commit, true)])?;
+                    commit_receipt(tx, committed.calculate_id())?;
+                    Ok::<_, HotStuffError>(())
+                })
+                .unwrap();
+
+            let mut requested = valid.clone();
+            requested.extend([pooled.clone(), committed.clone(), invalid.clone()]);
+            new_transactions
+                .process_requested(
+                    epoch,
+                    RistrettoPublicKeyBytes::default(),
+                    BlockId::zero(),
+                    requested,
+                    &committee_info,
+                )
+                .await
+                .unwrap();
+
+            let valid_ids = valid.iter().map(|tx| tx.calculate_id()).collect::<HashSet<_>>();
+            let sequenced = rx_missing.try_recv().unwrap().into_iter().collect::<HashSet<_>>();
+            assert_eq!(
+                sequenced, valid_ids,
+                "parked blocks must hear of exactly the sequenced transactions"
+            );
+            store
+                .with_read_tx(|tx| {
+                    for id in &valid_ids {
+                        assert!(pool.exists(tx, id)?);
+                    }
+                    for refused in [&committed, &invalid] {
+                        assert!(!pool.exists(tx, &refused.calculate_id())?);
+                        assert!(!TransactionRecord::exists(tx, &refused.calculate_id())?);
+                    }
+                    Ok::<_, HotStuffError>(())
                 })
                 .unwrap();
         }

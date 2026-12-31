@@ -1,12 +1,7 @@
 //   Copyright 2024 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    fmt::Display,
-    iter,
-};
+use std::{borrow::Cow, collections::HashMap, fmt::Display, iter};
 
 use indexmap::IndexMap;
 use log::*;
@@ -19,7 +14,6 @@ use tari_ootle_common_types::{
     SubstateRequirement,
     SubstateVersion,
     ToSubstateAddress,
-    VersionedSubstateId,
     VersionedSubstateIdRef,
     displayable::Displayable,
     optional::Optional,
@@ -53,9 +47,9 @@ pub struct PendingSubstateStore<'store, TTx: StateStoreReadTransaction> {
     /// Encoded bytes of the substates this block puts up and the ids of those it puts down, per shard.
     /// Each shard's total is what the block adds to that shard's next state version.
     shard_output_bytes: HashMap<Shard, usize>,
-    /// Input substates this block pledges to foreign shard groups. Every foreign shard group's pledge from this block
-    /// is a subset of these.
-    pledged_inputs: HashSet<VersionedSubstateId>,
+    /// Input substates this block pledges to foreign shard groups, each at the one version a block pledge can carry.
+    /// Every foreign shard group's pledge from this block is a subset of these.
+    pledged_inputs: HashMap<SubstateId, SubstateVersion>,
     /// Encoded bytes of `pledged_inputs`, as they travel in a block pledge.
     pledge_bytes: usize,
     /// The most bytes [`Self::pledge_inputs`] lets this block pledge, if it is being proposed.
@@ -71,7 +65,7 @@ impl<'a, TTx: StateStoreReadTransaction> PendingSubstateStore<'a, TTx> {
             chain: ChainView::init(store, parent_block, num_preshards)?,
             log: ChangeLog::new(),
             shard_output_bytes: HashMap::new(),
-            pledged_inputs: HashSet::new(),
+            pledged_inputs: HashMap::new(),
             pledge_bytes: 0,
             max_pledge_bytes: None,
             input_load: InputLoadTally::default(),
@@ -751,9 +745,10 @@ impl<'store, TTx: StateStoreReadTransaction> PendingSubstateStore<'store, TTx> {
     /// Adds a transaction's local inputs to the substates this block pledges to foreign shard groups. Every input
     /// must be UP.
     ///
-    /// Nothing is added if the inputs alone come to more than `max_transaction_bytes`, or if they would take the
-    /// block past its pledge budget (see [`Self::with_pledge_budget`]). An input another command of the block already
-    /// pledges is counted once, because a block pledge carries each substate once.
+    /// Nothing is added if the inputs alone come to more than `max_transaction_bytes`, if the block already pledges
+    /// one of them at another version, or if they would take the block past its pledge budget (see
+    /// [`Self::with_pledge_budget`]). An input another command of the block already pledges is counted once, because a
+    /// block pledge carries each substate once, at one version.
     pub fn pledge_inputs<'i, I>(
         &mut self,
         inputs: I,
@@ -795,22 +790,42 @@ impl<'store, TTx: StateStoreReadTransaction> PendingSubstateStore<'store, TTx> {
         F: Fn(&Self, VersionedSubstateIdRef<'i>) -> Result<Substate, SubstateStoreError>,
     {
         let mut transaction_bytes = 0usize;
-        let mut new_inputs = HashSet::new();
+        let mut new_inputs = HashMap::new();
         let mut new_bytes = 0usize;
+        let mut conflict = None;
         for id in inputs {
             let substate = get(self, id)?;
             let bytes = up_encoded_len(id.substate_id(), &substate);
             transaction_bytes = transaction_bytes.saturating_add(bytes);
-            let id = id.to_owned();
-            if !self.pledged_inputs.contains(&id) && new_inputs.insert(id) {
-                new_bytes = new_bytes.saturating_add(bytes);
+            let pledged = self
+                .pledged_inputs
+                .get(id.substate_id())
+                .or_else(|| new_inputs.get(id.substate_id()))
+                .copied();
+            match pledged {
+                Some(pledged) if pledged != id.version() => {
+                    conflict.get_or_insert_with(|| InputPledge::ConflictingVersion {
+                        substate_id: id.substate_id().clone(),
+                        pledged,
+                        requested: id.version(),
+                    });
+                },
+                Some(_) => {},
+                None => {
+                    new_inputs.insert(id.substate_id().clone(), id.version());
+                    new_bytes = new_bytes.saturating_add(bytes);
+                },
             }
         }
 
+        // The size of the transaction's inputs is judged first because no later block can clear it
         if transaction_bytes > max_transaction_bytes {
             return Ok(InputPledge::TransactionTooLarge {
                 bytes: transaction_bytes,
             });
+        }
+        if let Some(conflict) = conflict {
+            return Ok(conflict);
         }
         let total_bytes = self.pledge_bytes.saturating_add(new_bytes);
         if let Some(max_bytes) = self.max_pledge_bytes &&
@@ -921,12 +936,20 @@ impl<'store, TTx: StateStoreReadTransaction> PendingSubstateStore<'store, TTx> {
 }
 
 /// The outcome of [`PendingSubstateStore::pledge_inputs`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputPledge {
     Pledged,
     /// The transaction's inputs alone are more than one block may pledge.
     TransactionTooLarge {
         bytes: usize,
+    },
+    /// The block already pledges one of the inputs at another version. An in-place update, such as a leader fee
+    /// deposit into a validator fee pool, supersedes a version that a transaction has locked, so transactions that
+    /// prepared either side of it hold different versions. They can be pledged in separate blocks.
+    ConflictingVersion {
+        substate_id: SubstateId,
+        pledged: SubstateVersion,
+        requested: SubstateVersion,
     },
     /// The inputs fit an empty block but not alongside what this block already pledges.
     BlockBudgetReached {

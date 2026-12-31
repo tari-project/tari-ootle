@@ -11,7 +11,6 @@
 //! stay close, since the surplus is funds a builder locks and cannot spend.
 
 use tari_crypto::ristretto::RistrettoSecretKey;
-use tari_engine::fees::FeeTable;
 use tari_engine_types::{
     fees::{FeeRates, FeeReceipt, FeeScale},
     stealth::{MergedStealthTransferShape, persisted_utxo_bytes},
@@ -55,13 +54,7 @@ fn setup() -> Harness {
     let mut test = TemplateTest::new(CRATE_PATH, Vec::<&str>::new());
     let (account, owner, key) = test.create_funded_account();
     test.enable_auto_add_proofs_from_signers();
-    // The harness prices a created substate at 1; the shipped tables price it at 250. Take the
-    // shipped figure so the slot premium carries the weight it does on a real network, where an
-    // extra output costs the most.
-    test.set_fee_table(FeeTable {
-        per_substate_create_cost: 250,
-        ..test.fee_table().clone()
-    });
+    test.use_network_fee_table();
     Harness {
         test,
         account,

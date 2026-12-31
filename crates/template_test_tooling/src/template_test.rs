@@ -282,23 +282,12 @@ impl TemplateTest {
             enable_fees: false,
             dry_run: false,
             claim_proof_verifier: Arc::new(AlwaysPassesProofVerifier),
+            // Default harness rates keep template load and substate creation at `1`; call
+            // `use_network_fee_table` to run against shipped network rates.
             fee_table: FeeTable {
-                per_transaction_weight_cost: 1,
-                per_module_call_cost: 1,
-                per_byte_storage_cost: 1,
                 per_template_load_cost_unit: 1,
                 per_substate_create_cost: 1,
-                per_wasm_point_cost: 1,
-                storage_cost_divisor: 1,
-                template_load_bytes_cost_divisor: 3000,
-                wasm_points_cost_divisor: 1000,
-                log_bytes_cost_divisor: 64,
-                input_load_bytes_cost_divisor: 64,
-                input_fanout_bytes_cost_divisor: 4,
-                template_size_premium_free_bytes: 96 * 1024,
-                template_size_premium_unit_bytes: 1024,
-                per_template_size_premium_unit_cost: 100,
-                per_template_publish_cost: 250_000,
+                ..FeeTable::for_network(Network::LocalNet).clone()
             },
             burn_rate: ExhaustBurnRate::new(0),
             input_fanout: 0,
@@ -410,6 +399,13 @@ impl TemplateTest {
     /// Replaces the fee table with the given one. Only has effect when fees are enabled.
     pub fn set_fee_table(&mut self, fee_table: FeeTable) -> &mut Self {
         self.fee_table = fee_table;
+        self
+    }
+
+    /// Sets the fee table to the shipped [`Network::LocalNet`] rates (matching the network this
+    /// test runner executes on). Only has effect when fees are enabled.
+    pub fn use_network_fee_table(&mut self) -> &mut Self {
+        self.fee_table = FeeTable::for_network(Network::LocalNet).clone();
         self
     }
 
@@ -1253,5 +1249,22 @@ impl SnapshotExecutor {
         let mut wrapped_transaction = WrappedTransaction::new(transaction);
         wrapped_transaction.extend_inputs(self.extra_inputs.iter().cloned());
         processor.execute(wrapped_transaction)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn use_network_fee_table_applies_shipped_rates() {
+        let mut test = TemplateTest::new_builtin_only();
+        assert_eq!(test.fee_table().per_template_load_cost_unit(), 1);
+        assert_eq!(test.fee_table().per_substate_create_cost(), 1);
+
+        test.use_network_fee_table();
+        assert_eq!(test.fee_table(), FeeTable::for_network(Network::LocalNet));
+        assert_eq!(test.fee_table().per_template_load_cost_unit(), 10);
+        assert_eq!(test.fee_table().per_substate_create_cost(), 250);
     }
 }

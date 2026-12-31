@@ -10,7 +10,9 @@ use tari_engine_types::{
     component::{Component, ComponentBody, ComponentHeader},
     limits,
     resource::Resource,
+    resource_container::ResourceContainer,
     substate::SubstateId,
+    vault::Vault,
 };
 use tari_ootle_common_types::{Epoch, InputDeclaration, SubstateVersion};
 use tari_ootle_light_client::test_fixtures::ValidatorSetFixture;
@@ -43,16 +45,18 @@ use tari_ootle_wallet_sdk::{
     network::WalletNetworkInterface,
     storage::{WalletStoreWriter, WriteableWalletStore},
 };
-use tari_template_builtin::ACCOUNT_TEMPLATE_ADDRESS;
+use tari_template_builtin::LIQUIDITY_POOL_TEMPLATE_ADDRESS;
 use tari_template_lib::types::{
     Amount,
     ComponentAddress,
     EncryptedData,
     Hash32,
     Metadata,
+    ObjectKey,
     ResourceAddress,
     ResourceType,
     SubstateOwnerRule,
+    TemplateAddress,
     UtxoAddress,
     VaultId,
     access_rules::{ComponentAccessRules, ResourceAccessRules},
@@ -820,6 +824,159 @@ async fn stealth_transfer_with_badge_declares_account_and_badge_vault_inputs() {
     lock.release();
 }
 
+fn fee_swap_pool_address() -> ComponentAddress {
+    ComponentAddress::new(ObjectKey::from_array([60; ObjectKey::LENGTH]))
+}
+
+fn fungible_resource() -> Resource {
+    Resource::new(
+        ResourceType::Fungible,
+        SubstateOwnerRule::None,
+        ResourceAccessRules::new(),
+        Metadata::new(),
+        None,
+        None,
+        6,
+        false,
+    )
+}
+
+/// Serves a component of `template_address` at [`fee_swap_pool_address`] that holds one vault of each of `resources`,
+/// and returns the vaults.
+fn serve_pool(
+    network: &ProvingNetwork,
+    template_address: TemplateAddress,
+    resources: [ResourceAddress; 2],
+) -> [VaultId; 2] {
+    let vaults = [61, 62].map(|seed| VaultId::new(ObjectKey::from_array([seed; ObjectKey::LENGTH])));
+    for (vault_id, resource) in vaults.into_iter().zip(resources) {
+        network.serve_substate(
+            SubstateId::Vault(vault_id),
+            SubstateVersion::ZERO,
+            Vault::new(ResourceContainer::public_fungible(resource, 1_000_000u64)).into(),
+            None,
+        );
+        network.serve_substate(
+            SubstateId::Resource(resource),
+            SubstateVersion::ZERO,
+            fungible_resource().into(),
+            None,
+        );
+    }
+    network.serve_substate(
+        SubstateId::Component(fee_swap_pool_address()),
+        SubstateVersion::ZERO,
+        Component {
+            header: ComponentHeader {
+                template_address,
+                owner_rule: SubstateOwnerRule::None,
+                access_rules: ComponentAccessRules::new(),
+                entity_id: Default::default(),
+                upgrade_rule: Default::default(),
+                rules_updater: None,
+            },
+            body: ComponentBody::from_cbor_value(tari_bor::to_value(&vaults.to_vec()).unwrap()),
+        }
+        .into(),
+        None,
+    );
+    vaults
+}
+
+/// Asserts that the wallet refuses to pay a transfer's fee by swapping the account's revealed `swap_resource` funds
+/// through the component at [`fee_swap_pool_address`], and returns the reason it gives.
+async fn expect_fee_swap_refused(network: ProvingNetwork, swap_resource: ResourceAddress) -> String {
+    let test = TestWithNetwork::with_network(network);
+    let sdk = test.sdk();
+    let owner_account = sdk
+        .accounts_api()
+        .get_account_by_address(&Test::test_account_address())
+        .unwrap();
+    add_owned_stealth_output(&test, &owner_account, STEALTH_TARI_RESOURCE_ADDRESS, 5_000);
+    sdk.resources_api()
+        .upsert_resource(&swap_resource, &fungible_resource())
+        .unwrap();
+    let swap_vault_id = VaultId::new(ObjectKey::from_array([63; ObjectKey::LENGTH]));
+    sdk.accounts_api()
+        .add_vault(
+            Test::test_account_address(),
+            swap_vault_id,
+            SubstateVersion::ZERO,
+            swap_resource,
+            ResourceType::Fungible,
+            Some("SWP".to_string()),
+            6,
+        )
+        .unwrap();
+    sdk.accounts_api()
+        .update_vault_balance_and_record_change(
+            swap_vault_id,
+            SubstateVersion::ZERO,
+            500u64.into(),
+            0u64.into(),
+            BalanceChangeSource::Scan,
+        )
+        .unwrap();
+
+    let mut params = confidential_transfer_params(vec![blinded_output_to_self(&owner_account, 100)], 100, None);
+    params.fee_params =
+        TransferFeeParams::new(UtxoInputSelection::RevealedOnly).with_pay_fee_with_swap(PayFeeWithSwapParams {
+            pool_address: fee_swap_pool_address(),
+            input_resource: swap_resource,
+            input_amount: 1u64.into(),
+            min_xtr_output_amount: 100u64.into(),
+        });
+    let result = sdk.stealth_transfer_api().transfer(owner_account, params).await;
+    match result {
+        Ok(_) => panic!("the wallet built a transaction that swaps through the component"),
+        Err(StealthTransferApiError::InvalidParameter { param, reason }) => {
+            assert_eq!(param, "pay_fee_with_swap.pool_address");
+            reason
+        },
+        Err(err) => panic!("expected an InvalidParameter naming the pool address, got: {err}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fee_swap_refuses_a_component_of_another_template() {
+    let network = ProvingNetwork::new(&[ValidatorSetFixture::new(1)], 0);
+    let swap_resource = resource_address_from_seed(6);
+    // The vaults pair the right resources, so only the template tells this component from a pool.
+    serve_pool(&network, TemplateAddress::from_array([9; 32]), [
+        swap_resource,
+        TARI_TOKEN,
+    ]);
+
+    let reason = expect_fee_swap_refused(network, swap_resource).await;
+    assert!(reason.contains("is not a liquidity pool"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fee_swap_refuses_a_pool_without_tari() {
+    let network = ProvingNetwork::new(&[ValidatorSetFixture::new(1)], 0);
+    let swap_resource = resource_address_from_seed(6);
+    serve_pool(&network, LIQUIDITY_POOL_TEMPLATE_ADDRESS, [
+        swap_resource,
+        resource_address_from_seed(7),
+    ]);
+
+    let reason = expect_fee_swap_refused(network, swap_resource).await;
+    assert!(reason.contains("Neither resource"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fee_swap_refuses_a_pool_of_another_input_resource() {
+    let network = ProvingNetwork::new(&[ValidatorSetFixture::new(1)], 0);
+    let swap_resource = resource_address_from_seed(6);
+    serve_pool(&network, LIQUIDITY_POOL_TEMPLATE_ADDRESS, [
+        TARI_TOKEN,
+        resource_address_from_seed(7),
+    ]);
+
+    let reason = expect_fee_swap_refused(network, swap_resource).await;
+    assert!(reason.contains("is not the non-TARI side"), "{reason}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
 async fn stealth_transfer_with_stealth_fee_swap_declares_account_vault_and_swap_view_key() {
@@ -850,26 +1007,8 @@ async fn stealth_transfer_with_stealth_fee_swap_declares_account_vault_and_swap_
             ),
         )
         .unwrap();
-    let pool_address: ComponentAddress = "component_0dc41b5cc74b36d696c7b140323a40a2f98b71df5d60e5a6bf4c1a07fffffffd"
-        .parse()
-        .unwrap();
-    network.serve_substate(
-        SubstateId::Component(pool_address),
-        SubstateVersion::ZERO,
-        Component {
-            header: ComponentHeader {
-                template_address: ACCOUNT_TEMPLATE_ADDRESS,
-                owner_rule: SubstateOwnerRule::None,
-                access_rules: ComponentAccessRules::new(),
-                entity_id: Default::default(),
-                upgrade_rule: Default::default(),
-                rules_updater: None,
-            },
-            body: ComponentBody::empty(),
-        }
-        .into(),
-        None,
-    );
+    let pool_address = fee_swap_pool_address();
+    let pool_vaults = serve_pool(&network, LIQUIDITY_POOL_TEMPLATE_ADDRESS, [swap_resource, TARI_TOKEN]);
     add_owned_stealth_output(&test, &owner_account, swap_resource, 500);
 
     let (lock, swap_tx) = sdk
@@ -914,6 +1053,16 @@ async fn stealth_transfer_with_stealth_fee_swap_declares_account_vault_and_swap_
             .contains(&InputDeclaration::write(Test::test_vault_address())),
         "stealth fee swap must declare owner TARI vault as write input"
     );
+    for input in [
+        InputDeclaration::write(pool_address),
+        InputDeclaration::write(pool_vaults[0]),
+        InputDeclaration::write(pool_vaults[1]),
+    ] {
+        assert!(
+            swap_tx.transaction.inputs().contains(&input),
+            "fee swap must declare the pool and both of its vaults as write inputs"
+        );
+    }
     let fee_stealth_stmt = swap_tx
         .transaction
         .fee_instructions()
@@ -962,26 +1111,8 @@ async fn stealth_transfer_with_revealed_fee_swap_declares_swap_vault_input() {
             ),
         )
         .unwrap();
-    let pool_address: ComponentAddress = "component_0dc41b5cc74b36d696c7b140323a40a2f98b71df5d60e5a6bf4c1a07fffffffd"
-        .parse()
-        .unwrap();
-    network.serve_substate(
-        SubstateId::Component(pool_address),
-        SubstateVersion::ZERO,
-        Component {
-            header: ComponentHeader {
-                template_address: ACCOUNT_TEMPLATE_ADDRESS,
-                owner_rule: SubstateOwnerRule::None,
-                access_rules: ComponentAccessRules::new(),
-                entity_id: Default::default(),
-                upgrade_rule: Default::default(),
-                rules_updater: None,
-            },
-            body: ComponentBody::empty(),
-        }
-        .into(),
-        None,
-    );
+    let pool_address = fee_swap_pool_address();
+    serve_pool(&network, LIQUIDITY_POOL_TEMPLATE_ADDRESS, [swap_resource, TARI_TOKEN]);
     let swap_vault_id: VaultId = "vault_0dc41b5cc74b36d696c7b140323a40a2f98b71df5d60e5a6bf4c1a07fffffffc"
         .parse()
         .unwrap();

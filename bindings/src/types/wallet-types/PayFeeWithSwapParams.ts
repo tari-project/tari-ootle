@@ -4,6 +4,10 @@ import type { ComponentAddress } from "../ComponentAddress";
 import type { ResourceAddress } from "../ResourceAddress";
 
 export type PayFeeWithSwapParams = {
+  /**
+   * The pool to swap through. Must be an instance of the builtin liquidity pool template that pairs
+   * `input_resource` with TARI.
+   */
   pool_address: ComponentAddress;
   input_resource: ResourceAddress;
   /**

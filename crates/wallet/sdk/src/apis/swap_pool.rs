@@ -157,6 +157,35 @@ where
     })
 }
 
+/// Checks that `pool_address` is a builtin liquidity pool pairing `input_resource` with TARI, and returns its
+/// `(reserve_in, reserve_out)`, where `reserve_in` is the `input_resource` reserve and `reserve_out` is the TARI
+/// reserve.
+pub async fn get_tari_swap_reserves<TStore, TNetworkInterface>(
+    substate_api: &SubstatesApi<'_, TStore, TNetworkInterface>,
+    pool_address: ComponentAddress,
+    input_resource: ResourceAddress,
+) -> Result<(Amount, Amount), SwapPoolApiError>
+where
+    TStore: WalletStore,
+    TNetworkInterface: WalletNetworkInterface,
+    TNetworkInterface::Error: IsNotFoundError,
+{
+    let reserves = get_pool_reserves(substate_api, pool_address).await?;
+    let (non_tari_resource, reserve_in, reserve_out) = reserves
+        .tari_swap_reserves()
+        .ok_or(SwapPoolApiError::NeitherResourceIsTari { pool_address })?;
+
+    if input_resource != non_tari_resource {
+        return Err(SwapPoolApiError::InputResourceMismatch {
+            pool_address,
+            input_resource,
+            expected_resource: non_tari_resource,
+        });
+    }
+
+    Ok((reserve_in, reserve_out))
+}
+
 /// Derives the amount of `input_resource` that must be swapped through `pool_address` to yield at least
 /// `desired_tari_output` of TARI, using the pool's current reserves. This is what a caller would otherwise have to
 /// compute up-front via [`get_pool_reserves`] + [`calculate_swap_input`].
@@ -175,18 +204,7 @@ where
         return Err(SwapPoolApiError::NonPositiveDesiredOutput);
     }
 
-    let reserves = get_pool_reserves(substate_api, pool_address).await?;
-    let (non_tari_resource, reserve_in, reserve_out) = reserves
-        .tari_swap_reserves()
-        .ok_or(SwapPoolApiError::NeitherResourceIsTari { pool_address })?;
-
-    if input_resource != non_tari_resource {
-        return Err(SwapPoolApiError::InputResourceMismatch {
-            pool_address,
-            input_resource,
-            expected_resource: non_tari_resource,
-        });
-    }
+    let (reserve_in, reserve_out) = get_tari_swap_reserves(substate_api, pool_address, input_resource).await?;
 
     calculate_swap_input(desired_tari_output, reserve_in, reserve_out).ok_or(
         SwapPoolApiError::InsufficientPoolLiquidity {

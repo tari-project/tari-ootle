@@ -372,6 +372,8 @@ impl TransferFeeParams {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "wallet-types/"))]
 pub struct PayFeeWithSwapParams {
+    /// The pool to swap through. Must be an instance of the builtin liquidity pool template that pairs
+    /// `input_resource` with TARI.
     pub pool_address: ComponentAddress,
     pub input_resource: ResourceAddress,
     /// The exact amount of `input_resource` withdrawn and swapped to pay the fee. Must be positive: it is the

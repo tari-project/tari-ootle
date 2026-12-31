@@ -99,20 +99,26 @@ where TConsensusSpec: ConsensusSpec
             return Ok(CollectedTimeoutVote::default());
         };
 
+        // A member waiting on a stalled view re-signs its `to_leader` NEWVIEW vote when it learns a higher
+        // certificate, while keeping `to_members` unchanged. Because the caller has verified the accompanying
+        // `high_pc` certificate (and answers from `answer_member_behind` never arrive as NEWVIEWs), a higher
+        // `high_pc_height` supersedes the held vote in both stores: any certificate formed from this view reflects
+        // the higher claim, and subsequent re-sends of the upgraded NEWVIEW are not mistaken for answers.
         let pacing = self
-            .count_pacing_vote(&sender_vn, current_height, epoch_state, vote.clone())
+            .count_pacing_vote(&sender_vn, current_height, epoch_state, vote.clone(), true)
             .await;
 
         let current_epoch = epoch_state.epoch();
         let height = vote.height;
         let result = self
             .certified_votes
-            .collect_vote(
+            .collect_vote_replacing(
                 &sender_vn,
                 current_epoch,
                 current_height,
                 vote,
                 epoch_state.local_committee(),
+                has_higher_high_pc,
             )
             .await;
 
@@ -154,7 +160,7 @@ where TConsensusSpec: ConsensusSpec
             return Ok(PacingTimeoutVotes::default());
         };
         Ok(self
-            .count_pacing_vote(&sender_vn, current_height, epoch_state, vote)
+            .count_pacing_vote(&sender_vn, current_height, epoch_state, vote, false)
             .await)
     }
 
@@ -212,13 +218,19 @@ where TConsensusSpec: ConsensusSpec
         current_height: NodeHeight,
         epoch_state: &EpochState<TConsensusSpec::Addr>,
         vote: TimeoutVote,
+        replace_higher_high_pc: bool,
     ) -> PacingTimeoutVotes {
         let epoch = epoch_state.epoch();
         let committee = epoch_state.local_committee();
         let height = vote.height;
+        let supersedes = if replace_higher_high_pc {
+            has_higher_high_pc
+        } else {
+            |_: &TimeoutVote, _: &TimeoutVote| false
+        };
         let (timed_out_view, duplicates_held_vote) = match self
             .pacing_votes
-            .collect_vote(sender_vn, epoch, current_height, vote, committee)
+            .collect_vote_replacing(sender_vn, epoch, current_height, vote, committee, supersedes)
             .await
         {
             Ok(Some(_)) => {
@@ -261,6 +273,10 @@ where TConsensusSpec: ConsensusSpec
 
         Ok(())
     }
+}
+
+fn has_higher_high_pc(held: &TimeoutVote, incoming: &TimeoutVote) -> bool {
+    incoming.high_pc_height > held.high_pc_height
 }
 
 /// Not equivocation, and no evidence can be built from it: a timeout vote signs its view and the height of the
@@ -386,5 +402,526 @@ mod tests {
     fn it_rejects_a_vote_from_another_epoch() {
         let err = check_timeout_vote_epoch(Epoch(2), &vote(1)).unwrap_err();
         assert!(matches!(err, HotStuffError::InvalidVote { .. }), "{err}");
+    }
+
+    mod collector_behavior {
+        use std::{collections::HashMap, sync::Arc};
+
+        use ootle_byte_type::ToByteType;
+        use tari_consensus_types::{TimeoutVoteMessage, ToSignatureMessage, ValidatorSchnorrSignature};
+        use tari_crypto::{
+            keys::PublicKey as _,
+            ristretto::{RistrettoPublicKey, RistrettoSecretKey},
+        };
+        use tari_engine_types::{creation_check::CreationCheck, fees::ExhaustBurnRate, substate::Substate};
+        use tari_epoch_manager::{EpochManagerError, EpochManagerEvent, EpochManagerReader, PendingActivation};
+        use tari_ootle_common_types::{
+            NumPreshards,
+            ShardGroup,
+            SubstateAddress,
+            SubstateRequirement,
+            ValidatorSetHash,
+            committee::CommitteeInfo,
+        };
+        use tari_ootle_storage::consensus_models::{LockedEpoch, TransactionExecution};
+        use tari_ootle_transaction::Transaction;
+        use tari_sidechain::FixedHash;
+        use tari_state_store_rocksdb::{DatabaseOptions, RocksDbStateStore};
+        use tari_state_tree::ValidatorSetCommitteeProof;
+        use tokio::sync::broadcast;
+
+        use super::*;
+        use crate::{
+            hotstuff::ProposalValidationError,
+            leader_selection::SmoothWeightedRoundRobin,
+            messages::HotstuffMessage,
+            traits::{
+                BlockTransactionExecutor,
+                BlockTransactionExecutorError,
+                BlockTransactionValidator,
+                InboundMessaging,
+                InboundMessagingError,
+                OutboundMessaging,
+                OutboundMessagingError,
+                PresyncStatus,
+                SyncManager,
+                SyncStatus,
+                UncommittedChainTemplates,
+                ValidatorSignerService,
+                hooks::NoopHooks,
+            },
+        };
+
+        type TestAddr = RistrettoPublicKeyBytes;
+        type TestStore = RocksDbStateStore<TestAddr>;
+
+        #[derive(Clone)]
+        struct TestStub {
+            validators: HashMap<RistrettoPublicKeyBytes, ValidatorNode<TestAddr>>,
+        }
+
+        impl ValidatorSignatureVerifierService for TestStub {}
+
+        impl ValidatorSignerService for TestStub {
+            fn sign<M: ToSignatureMessage>(&self, _message: &M) -> ValidatorSchnorrSignature {
+                unimplemented!()
+            }
+
+            fn public_key(&self) -> &RistrettoPublicKey {
+                unimplemented!()
+            }
+        }
+
+        impl BlockTransactionValidator for TestStub {
+            type Error = ProposalValidationError;
+
+            fn validate_full(&self, _current_epoch: Epoch, _transaction: &Transaction) -> Result<(), Self::Error> {
+                unimplemented!()
+            }
+
+            fn validate_epoch(&self, _current_epoch: Epoch, _transaction: &Transaction) -> Result<(), Self::Error> {
+                unimplemented!()
+            }
+        }
+
+        impl BlockTransactionExecutor<TestStore> for TestStub {
+            fn execute(
+                &self,
+                _transaction: &Transaction,
+                _locked_epoch: LockedEpoch,
+                _input_fanout: u32,
+                _resolved_inputs: &HashMap<SubstateRequirement, Substate>,
+                _templates: &UncommittedChainTemplates,
+                _creation_check: &dyn CreationCheck,
+            ) -> Result<TransactionExecution, BlockTransactionExecutorError> {
+                unimplemented!()
+            }
+        }
+
+        impl SyncManager for TestStub {
+            type Error = HotStuffError;
+
+            async fn check_sync(&self) -> Result<SyncStatus, Self::Error> {
+                unimplemented!()
+            }
+
+            async fn sync(&mut self, _target_epoch: Option<Epoch>) -> Result<(), Self::Error> {
+                unimplemented!()
+            }
+
+            async fn presync(&mut self, _shard_group: ShardGroup, _epoch: Epoch) -> Result<PresyncStatus, Self::Error> {
+                unimplemented!()
+            }
+        }
+
+        impl InboundMessaging for TestStub {
+            type Addr = TestAddr;
+
+            async fn next_message(&mut self) -> Option<Result<(Self::Addr, HotstuffMessage), InboundMessagingError>> {
+                unimplemented!()
+            }
+        }
+
+        impl OutboundMessaging for TestStub {
+            type Addr = TestAddr;
+
+            fn encoded_len(&self, _message: &HotstuffMessage) -> usize {
+                0
+            }
+
+            async fn send_self<T: Into<HotstuffMessage> + Send>(
+                &mut self,
+                _message: T,
+            ) -> Result<(), OutboundMessagingError> {
+                unimplemented!()
+            }
+
+            async fn send<T: Into<HotstuffMessage> + Send>(
+                &mut self,
+                _to: Self::Addr,
+                _message: T,
+            ) -> Result<(), OutboundMessagingError> {
+                unimplemented!()
+            }
+
+            async fn multicast<T, I>(&mut self, _addresses: I, _message: T) -> Result<(), OutboundMessagingError>
+            where
+                I: IntoIterator<Item = Self::Addr> + Send,
+                T: Into<HotstuffMessage> + Send,
+            {
+                unimplemented!()
+            }
+
+            async fn broadcast<T>(&mut self, _message: T) -> Result<(), OutboundMessagingError>
+            where T: Into<HotstuffMessage> + Send {
+                unimplemented!()
+            }
+        }
+
+        impl EpochManagerReader for TestStub {
+            type Addr = TestAddr;
+
+            fn subscribe(&self) -> broadcast::Receiver<EpochManagerEvent> {
+                unimplemented!()
+            }
+
+            async fn wait_for_initial_scanning_to_complete(&self) -> Result<(), EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_all_validator_nodes(
+                &self,
+                _epoch: Epoch,
+            ) -> Result<Vec<ValidatorNode<Self::Addr>>, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_committee_info_by_validator_address(
+                &self,
+                _epoch: Epoch,
+                _address: &Self::Addr,
+            ) -> Result<CommitteeInfo, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_committee_for_substate(
+                &self,
+                _epoch: Epoch,
+                _substate_address: SubstateAddress,
+            ) -> Result<Arc<Committee<Self::Addr>>, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_validator_node_by_public_key(
+                &self,
+                epoch: Epoch,
+                public_key: RistrettoPublicKeyBytes,
+            ) -> Result<ValidatorNode<Self::Addr>, EpochManagerError> {
+                self.validators
+                    .get(&public_key)
+                    .cloned()
+                    .ok_or_else(|| EpochManagerError::ValidatorNodeNotRegistered {
+                        address: public_key.to_string(),
+                        epoch,
+                    })
+            }
+
+            async fn get_our_validator_node(
+                &self,
+                _epoch: Epoch,
+            ) -> Result<ValidatorNode<Self::Addr>, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_local_committee_info(&self, _epoch: Epoch) -> Result<CommitteeInfo, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_committee_info(
+                &self,
+                _epoch: Epoch,
+                _shard_group: ShardGroup,
+            ) -> Result<CommitteeInfo, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_committee_info_for_substate(
+                &self,
+                _epoch: Epoch,
+                _shard: SubstateAddress,
+            ) -> Result<CommitteeInfo, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn current_epoch(&self) -> Result<Epoch, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_current_epoch_hash(&self) -> Result<FixedHash, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_epoch_hash(&self, _epoch: Epoch) -> Result<FixedHash, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_validator_set_hash(&self, _epoch: Epoch) -> Result<ValidatorSetHash, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_validator_set_committee_proof(
+                &self,
+                _epoch: Epoch,
+                _shard_group: ShardGroup,
+            ) -> Result<ValidatorSetCommitteeProof, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_num_committees(&self, _epoch: Epoch) -> Result<u32, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_committee_by_shard_group(
+                &self,
+                _epoch: Epoch,
+                _shards: ShardGroup,
+            ) -> Result<Arc<Committee<Self::Addr>>, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_committees_overlapping_shard_group(
+                &self,
+                _epoch: Epoch,
+                _shard_group: ShardGroup,
+            ) -> Result<HashMap<ShardGroup, Committee<Self::Addr>>, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_random_committee_member(
+                &self,
+                _epoch: Epoch,
+                _shard_group: Option<ShardGroup>,
+                _excluding: std::collections::HashSet<Self::Addr>,
+            ) -> Result<ValidatorNode<Self::Addr>, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn lock_epoch(&self, _epoch: Epoch) -> Result<(), EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_observed_epoch_hash(&self, _epoch: Epoch) -> Result<Option<FixedHash>, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_birthday_epoch(&self) -> Result<Option<Epoch>, EpochManagerError> {
+                unimplemented!()
+            }
+
+            async fn get_pending_activation(&self) -> Result<Option<PendingActivation>, EpochManagerError> {
+                unimplemented!()
+            }
+        }
+
+        #[derive(Clone)]
+        struct TestSpec;
+
+        impl ConsensusSpec for TestSpec {
+            type Addr = TestAddr;
+            type EpochManager = TestStub;
+            type Hooks = NoopHooks;
+            type InboundMessaging = TestStub;
+            type LeaderStrategy = SmoothWeightedRoundRobin;
+            type OutboundMessaging = TestStub;
+            type SignerService = TestStub;
+            type StateStore = TestStore;
+            type SyncManager = TestStub;
+            type TransactionExecutor = TestStub;
+            type TransactionValidator = TestStub;
+        }
+
+        const NETWORK: Network = Network::LocalNet;
+        const EPOCH: Epoch = Epoch(1);
+
+        struct Signer {
+            secret: RistrettoSecretKey,
+            public_key: RistrettoPublicKeyBytes,
+        }
+
+        impl Signer {
+            fn new(seed: u64) -> Self {
+                let secret = RistrettoSecretKey::from(seed);
+                let public_key = RistrettoPublicKey::from_secret_key(&secret).to_byte_type();
+                Self { secret, public_key }
+            }
+
+            fn sign_vote(&self, height: u64, high_pc_height: u64, nonce_seed: u64) -> TimeoutVote {
+                let msg = TimeoutVoteMessage::new(NETWORK, EPOCH, NodeHeight(height), NodeHeight(high_pc_height));
+                let nonce = RistrettoSecretKey::from(nonce_seed);
+                let sig = ValidatorSchnorrSignature::sign_with_nonce_and_message(
+                    &self.secret,
+                    nonce,
+                    msg.to_signature_message(),
+                )
+                .unwrap()
+                .to_byte_type();
+                TimeoutVote {
+                    epoch: EPOCH,
+                    height: NodeHeight(height),
+                    high_pc_height: NodeHeight(high_pc_height),
+                    signature: ValidatorSignatureBytes::new(self.public_key, sig),
+                }
+            }
+        }
+
+        fn setup(signers: &[Signer]) -> (tempfile::TempDir, TimeoutVoteCollector<TestSpec>, EpochState<TestAddr>) {
+            let dir = tempfile::tempdir().unwrap();
+            let store = TestStore::open(dir.path(), DatabaseOptions::default()).unwrap();
+            let shard_group = ShardGroup::all_shards(NumPreshards::P256);
+            let mut validators = HashMap::new();
+            let mut members = Vec::new();
+            for signer in signers {
+                validators.insert(signer.public_key, ValidatorNode {
+                    address: signer.public_key,
+                    public_key: signer.public_key,
+                    shard_key: SubstateAddress::zero(),
+                    start_epoch: Epoch(0),
+                    end_epoch: None,
+                    fee_claim_public_key: signer.public_key,
+                    vote_power: VotePower::of(1),
+                });
+                members.push(CommitteeMember {
+                    address: signer.public_key,
+                    public_key: signer.public_key,
+                    vote_power: VotePower::of(1),
+                });
+            }
+            let stub = TestStub { validators };
+            let collector = TimeoutVoteCollector::<TestSpec>::new(NETWORK, store, stub.clone(), stub);
+            let epoch_state = EpochState {
+                epoch: EPOCH,
+                epoch_hash: FixedHash::zero(),
+                exhaust_burn_rate: ExhaustBurnRate::new(0),
+                local_committee_info: CommitteeInfo::new(
+                    NumPreshards::P256,
+                    signers.len() as u32,
+                    1,
+                    shard_group,
+                    EPOCH,
+                    VotePower::of(signers.len() as u64),
+                ),
+                local_committee: Arc::new(Committee::new(members)),
+            };
+            (dir, collector, epoch_state)
+        }
+
+        #[tokio::test]
+        async fn a_certified_vote_with_a_higher_high_pc_supersedes_the_held_vote_and_stays_answerable() {
+            let signers = [Signer::new(1), Signer::new(2), Signer::new(3), Signer::new(4)];
+            let (_dir, collector, epoch_state) = setup(&signers);
+            let current_height = NodeHeight(5);
+
+            // Voter 0 first times out view 10 at high_pc 4, then learns certificate 6 and re-sends NEWVIEW for view 10.
+            let initial = signers[0].sign_vote(10, 4, 100);
+            let first = collector
+                .check_and_collect_vote(signers[0].public_key, current_height, &epoch_state, initial)
+                .await
+                .unwrap();
+            assert!(!first.pacing.duplicates_held_vote);
+            assert!(first.certificate.is_none());
+
+            let upgraded = signers[0].sign_vote(10, 6, 101);
+            let second = collector
+                .check_and_collect_vote(signers[0].public_key, current_height, &epoch_state, upgraded.clone())
+                .await
+                .unwrap();
+            assert!(
+                !second.pacing.duplicates_held_vote,
+                "a certified NEWVIEW advancing high_pc_height must not be flagged as a duplicate answer"
+            );
+
+            // Re-sending the persisted upgraded vote on a subsequent timeout is recognized as the held vote.
+            let resend = collector
+                .check_and_collect_vote(signers[0].public_key, current_height, &epoch_state, upgraded)
+                .await
+                .unwrap();
+            assert!(!resend.pacing.duplicates_held_vote);
+
+            // A re-signed certified vote that does not advance high_pc_height is still flagged as duplicate and does
+            // not downgrade the stored claim.
+            let lower = signers[0].sign_vote(10, 5, 102);
+            let downgraded = collector
+                .check_and_collect_vote(signers[0].public_key, current_height, &epoch_state, lower)
+                .await
+                .unwrap();
+            assert!(downgraded.pacing.duplicates_held_vote);
+
+            // Completing quorum incorporates voter 0's upgraded high_pc_height (6) into a valid TimeoutCertificate.
+            let v1 = signers[1].sign_vote(10, 4, 200);
+            assert!(
+                collector
+                    .check_and_collect_vote(signers[1].public_key, current_height, &epoch_state, v1)
+                    .await
+                    .unwrap()
+                    .certificate
+                    .is_none()
+            );
+            let v2 = signers[2].sign_vote(10, 4, 300);
+            let (tc, _) = collector
+                .check_and_collect_vote(signers[2].public_key, current_height, &epoch_state, v2)
+                .await
+                .unwrap()
+                .certificate
+                .expect("third signer completes quorum");
+            assert_eq!(tc.max_high_pc_height(), NodeHeight(6));
+            crate::validations::check_quorum_certificate_signatures::<TestSpec>(
+                NETWORK,
+                (&tc).into(),
+                epoch_state.local_committee(),
+                &collector.vote_signer_service,
+            )
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_waiting_member_whose_newview_advances_high_pc_after_pacing_quorum_stays_answerable() {
+            let signers = [Signer::new(1), Signer::new(2), Signer::new(3), Signer::new(4)];
+            let (_dir, collector, epoch_state) = setup(&signers);
+            let current_height = NodeHeight(5);
+
+            // This node first counts view 10 out through uncertified pacing votes at high_pc 4 (e.g. before a
+            // leader-skip boundary redirects NEWVIEW(10) to this node), without forming a TC.
+            for (idx, signer) in signers[..3].iter().enumerate() {
+                let pacing = collector
+                    .check_and_count_vote(
+                        signer.public_key,
+                        current_height,
+                        &epoch_state,
+                        signer.sign_vote(10, 4, 10 + idx as u64),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(pacing.timed_out_view, (idx == 2).then_some(NodeHeight(10)));
+            }
+
+            // Voter 0 learns certificate 6 and sends NEWVIEW(10) with its newly signed `to_leader` vote, then re-sends
+            // it on a subsequent timeout. Neither delivery may emit a second pacing quorum or be flagged as an answer.
+            let upgraded = signers[0].sign_vote(10, 6, 99);
+            for _ in 0..2 {
+                let collected = collector
+                    .check_and_collect_vote(signers[0].public_key, current_height, &epoch_state, upgraded.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(collected.pacing.timed_out_view, None);
+                assert!(!collected.pacing.duplicates_held_vote);
+                assert!(collected.certificate.is_none());
+            }
+        }
+
+        #[tokio::test]
+        async fn an_uncertified_timeout_vote_with_a_higher_high_pc_still_duplicates_the_held_vote() {
+            let signers = [Signer::new(1), Signer::new(2), Signer::new(3), Signer::new(4)];
+            let (_dir, collector, epoch_state) = setup(&signers);
+            let current_height = NodeHeight(5);
+
+            let initial = signers[0].sign_vote(10, 4, 100);
+            let first = collector
+                .check_and_count_vote(signers[0].public_key, current_height, &epoch_state, initial)
+                .await
+                .unwrap();
+            assert!(!first.duplicates_held_vote);
+
+            // An answer from `answer_member_behind` arrives as an uncertified `TimeoutVote` signed afresh at the
+            // sender's current HighPc, which may exceed its initial vote's `high_pc_height`.
+            let answer = signers[0].sign_vote(10, 7, 101);
+            let second = collector
+                .check_and_count_vote(signers[0].public_key, current_height, &epoch_state, answer)
+                .await
+                .unwrap();
+            assert!(
+                second.duplicates_held_vote,
+                "an uncertified timeout vote must not replace the held vote or trigger an answer loop"
+            );
+        }
     }
 }

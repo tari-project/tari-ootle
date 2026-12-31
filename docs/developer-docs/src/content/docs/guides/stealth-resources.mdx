@@ -350,7 +350,8 @@ per-UTXO identity (e.g. a vault nonce) into the leaf's arguments when they must 
 `OutputTo` is a minimum-payment obligation: value beyond `min_value` is unconstrained. Payments are never shared. Every
 `OutputTo(R, m)` revealed in a transfer is a separate debt of `m` to `R`, even when the inputs commit the same tree, so
 N inputs under `OutputTo(R, m)` owe `N × m`. The `minimum_value_promise`s of the outputs locked under `R` must add up to
-at least the total owed, in one output or several, and at least one output must promise each individual `m`.
+at least the total owed, in one output or several, and at least one output must promise each individual `m`. With
+`min_value` 0 nothing is owed, and the covenant only requires that an output locked under `R` exists.
 
 A transfer that owes `R` cannot also spend an input that commits `R` via the script path. Input values are hidden, so
 the engine could not tell a payment from the destination's own value coming back to it. Pay `R` in one transfer and

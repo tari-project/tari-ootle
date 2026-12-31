@@ -100,7 +100,8 @@ impl StatementSpendView {
     ///
     /// Every atom is a separate debt of its `min_value` to its destination root, whether or not other inputs commit
     /// the same leaf or root. A destination is paid by the promised value of the outputs locked under it, so those
-    /// promises must add up to at least the sum of its debts.
+    /// promises must add up to at least the sum of its debts. A `min_value` of zero owes nothing: it only requires that
+    /// an output to the root exists, which [`Self::has_output_to`] checks.
     ///
     /// An input that already commits a destination root cannot be spent alongside a debt to that root. Input values are
     /// hidden, so the part of the outputs that merely returns the destination's own value could not be told apart from
@@ -114,7 +115,8 @@ impl StatementSpendView {
             if let AtomicCondition::Covenant(Covenant::OutputTo {
                 condition_root,
                 min_value,
-            }) = condition
+            }) = condition &&
+                *min_value > 0
             {
                 *debts.entry(*condition_root).or_default() += u128::from(*min_value);
             }

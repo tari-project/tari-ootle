@@ -1676,6 +1676,18 @@ fn builtin_output_to_rejects_payment_from_the_destinations_own_value() {
     submit_expect_rejected(&mut test, resx, transfer, "also spends an input");
 }
 
+#[test]
+fn builtin_output_to_of_zero_allows_spending_from_the_destination() {
+    let mut test = TemplateTest::new(CRATE_PATH, TEMPLATE_PATHS);
+    let payer = test.to_public_key_bytes();
+    let destination = covenant(Covenant::BalancePreserved(0));
+    let (resx, transfer) = mint_and_spend_all(&mut test, vec![output_to(&destination, 0), destination.clone()], vec![
+        promised(100, destination),
+        promised(100, key_path(payer)),
+    ]);
+    submit_expect_success(&mut test, resx, transfer);
+}
+
 // ---- Hashlock (witness-carrying) ----
 
 #[test]

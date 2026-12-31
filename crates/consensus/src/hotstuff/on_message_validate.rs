@@ -36,7 +36,7 @@ use crate::{
         ProposalValidationError,
         epoch_state::EpochState,
         error::HotStuffError,
-        on_receive_foreign_proposal::{OnReceiveForeignProposalHandler, validate_foreign_proposal_contents},
+        on_receive_foreign_proposal::{OnReceiveForeignProposalHandler, validate_foreign_proposal},
         on_receive_new_transaction::OnReceiveNewTransaction,
     },
     messages::{
@@ -743,12 +743,9 @@ impl<TConsensusSpec: ConsensusSpec> OnMessageValidate<TConsensusSpec> {
             )
             .await
             {
-                Ok(()) => validate_foreign_proposal_contents(
-                    foreign_proposal,
-                    epoch_state.local_committee_info().shard_group(),
-                )
-                .err()
-                .filter(|err| err.rejects_message_not_block()),
+                Ok(()) => validate_foreign_proposal(foreign_proposal, epoch_state.local_committee_info())
+                    .err()
+                    .filter(|err| err.rejects_message_not_block()),
                 Err(HotStuffError::ProposalValidationError(err)) => Some(err),
                 Err(err) => return Err(err),
             };
@@ -898,6 +895,18 @@ impl<TConsensusSpec: ConsensusSpec> OnMessageValidate<TConsensusSpec> {
         from: TConsensusSpec::Addr,
         msg: ForeignProposalMessage,
     ) -> Result<MessageValidationResult<TConsensusSpec::Addr>, HotStuffError> {
+        if let Err(err) = validate_foreign_proposal(&msg.proposal, local_committee_info) {
+            if err.rejects_message_not_block() {
+                warn!(target: LOG_TARGET, "⚠️ Discarding foreign proposal from {from}: {err}");
+                return Ok(MessageValidationResult::Discard);
+            }
+            warn!(target: LOG_TARGET, "⚠️ Invalid foreign proposal from {from}: {err}");
+            return Ok(MessageValidationResult::Ready {
+                from,
+                message: HotstuffMessage::ForeignProposal(msg),
+            });
+        }
+
         self.store.with_write_tx(|tx| {
             let all_involved_transactions = msg
                 .proposal
@@ -937,16 +946,6 @@ impl<TConsensusSpec: ConsensusSpec> OnMessageValidate<TConsensusSpec> {
                 target: LOG_TARGET,
                 "⏳ Foreign Block {} has {} missing transactions", msg.proposal, missing_tx_ids.len(),
             );
-
-            // The first parked message carrying a block holds its slot until unparked, so a message that withholds a
-            // command or whose pledges its evidence does not commit to is turned away here, leaving the slot for
-            // another delivery of the block.
-            if let Err(err) = validate_foreign_proposal_contents(&msg.proposal, local_committee_info.shard_group()) &&
-                err.rejects_message_not_block()
-            {
-                warn!(target: LOG_TARGET, "⚠️ Discarding foreign proposal from {from}: {err}");
-                return Ok(MessageValidationResult::Discard);
-            }
 
             let parked_block = ForeignParkedProposal::from(msg);
             if parked_block.save(tx)? {
@@ -2219,6 +2218,183 @@ mod tests {
             assert!(
                 matches!(result, MessageValidationResult::Discard),
                 "expected local-shard-group ForeignProposalMessage to be discarded, got {result:?}"
+            );
+        }
+
+        fn make_foreign_proposal_with_commands(
+            epoch: Epoch,
+            shard_group: ShardGroup,
+            commands: Vec<tari_ootle_storage::consensus_models::CommandOrHash>,
+        ) -> tari_ootle_storage::consensus_models::ForeignProposal {
+            use tari_ootle_storage::consensus_models::{BlockHeaderMetadata, BlockPledge, CommandsCommitProof};
+            use tari_sidechain::{SidechainBlockCommitProof, SidechainBlockHeader};
+
+            let metadata = BlockHeaderMetadata {
+                total_leader_fee: 0,
+                timestamp: 0,
+                extra_data: ExtraData::new(),
+                timeout_certificate_id: None,
+                is_dummy: false,
+            };
+            let commit_proof = CommandsCommitProof::new_latest(commands, SidechainBlockCommitProof {
+                header: SidechainBlockHeader {
+                    network: Network::LocalNet.as_byte(),
+                    protocol_version: ProtocolVersion::at(Network::LocalNet, epoch).as_u32(),
+                    parent_id: Default::default(),
+                    justify_id: Default::default(),
+                    height: 1,
+                    epoch: epoch.as_u64(),
+                    epoch_hash: FixedHash::zero(),
+                    shard_group: tari_sidechain::ShardGroup {
+                        start: shard_group.start().as_u32(),
+                        end_inclusive: shard_group.end().as_u32(),
+                    },
+                    proposed_by: Default::default(),
+                    state_merkle_root: Default::default(),
+                    command_merkle_root: Default::default(),
+                    transaction_merkle_root: Default::default(),
+                    signature: Default::default(),
+                    accumulated_data: Default::default(),
+                    metadata_hash: metadata.calculate_hash(),
+                },
+                proof_elements: vec![],
+            });
+            tari_ootle_storage::consensus_models::ForeignProposal::new(commit_proof, BlockPledge::default(), metadata)
+        }
+
+        #[test]
+        fn admit_or_park_foreign_proposal_discards_withheld_command_instead_of_condemning_block() {
+            use tari_ootle_storage::consensus_models::{CommandOrHash, PrunedCommand};
+
+            let epoch = Epoch(5);
+            let local_shard_group = ShardGroup::new(0, 127);
+            let foreign_shard_group = ShardGroup::new(128, 255);
+
+            let dir = tempfile::tempdir().unwrap();
+            let store = TestStore::open(dir.path(), DatabaseOptions::default()).unwrap();
+            let on_message_validate = new_on_message_validate(&store);
+
+            let local_committee_info =
+                CommitteeInfo::new(NumPreshards::P256, 1, 2, local_shard_group, epoch, VotePower::of(1));
+
+            let proposal =
+                make_foreign_proposal_with_commands(epoch, foreign_shard_group, vec![CommandOrHash::Pruned(
+                    PrunedCommand {
+                        hash: FixedHash::from([0x22; 32]),
+                        full_command_shard_groups: vec![local_shard_group],
+                    },
+                )]);
+
+            let result = on_message_validate
+                .admit_or_park_foreign_proposal(
+                    &local_committee_info,
+                    RistrettoPublicKeyBytes::default(),
+                    ForeignProposalMessage::from(proposal),
+                )
+                .unwrap();
+
+            assert!(
+                matches!(result, MessageValidationResult::Discard),
+                "expected withheld command message to be discarded rather than reported Invalid, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn admit_or_park_foreign_proposal_does_not_park_out_of_window_proposals_missing_transactions() {
+            use tari_engine_types::commit_result::AbortReason;
+            use tari_ootle_storage::{
+                StateStoreReadTransaction,
+                consensus_models::{
+                    CommandOrHash,
+                    Evidence,
+                    FOREIGN_PROPOSAL_EPOCH_WINDOW,
+                    LockedEpoch,
+                    MultiShardAtom,
+                },
+            };
+
+            let local_epoch = Epoch(10);
+            let local_shard_group = ShardGroup::new(0, 127);
+            let foreign_shard_group = ShardGroup::new(128, 255);
+
+            let dir = tempfile::tempdir().unwrap();
+            let store = TestStore::open(dir.path(), DatabaseOptions::default()).unwrap();
+            let on_message_validate = new_on_message_validate(&store);
+
+            let local_committee_info = CommitteeInfo::new(
+                NumPreshards::P256,
+                1,
+                2,
+                local_shard_group,
+                local_epoch,
+                VotePower::of(1),
+            );
+
+            let mut evidence = Evidence::empty();
+            evidence.add_shard_group(local_shard_group);
+            evidence.add_shard_group(foreign_shard_group);
+
+            let make_cmd = |seed: u8, epoch: Epoch| {
+                CommandOrHash::for_shard_group(
+                    ProtocolVersion::at(Network::LocalNet, epoch),
+                    &Command::LocalAccept(MultiShardAtom {
+                        id: TransactionId::new([seed; 32]),
+                        decision: Decision::Abort(AbortReason::ExecutionFailure),
+                        evidence: evidence.clone(),
+                        transaction_fee: 0,
+                        leader_fee: None,
+                        fee_intent_only: false,
+                        locked_epoch: LockedEpoch::new(epoch, Default::default(), ExhaustBurnRate::new(0)),
+                    }),
+                    local_shard_group,
+                )
+            };
+
+            let future_epoch = local_epoch + Epoch(FOREIGN_PROPOSAL_EPOCH_WINDOW + 1);
+            let future_proposal =
+                make_foreign_proposal_with_commands(future_epoch, foreign_shard_group, vec![make_cmd(
+                    0x31,
+                    future_epoch,
+                )]);
+            let future_block_id = future_proposal.calculate_block_id();
+
+            let future_result = on_message_validate
+                .admit_or_park_foreign_proposal(
+                    &local_committee_info,
+                    RistrettoPublicKeyBytes::default(),
+                    ForeignProposalMessage::from(future_proposal),
+                )
+                .unwrap();
+            assert!(
+                matches!(future_result, MessageValidationResult::Discard),
+                "future-epoch foreign proposal must be discarded instead of parked, got {future_result:?}"
+            );
+            assert!(
+                !store
+                    .with_read_tx(|tx| tx.foreign_parked_blocks_exists(&future_block_id))
+                    .unwrap()
+            );
+
+            let past_epoch = local_epoch.saturating_sub(Epoch(FOREIGN_PROPOSAL_EPOCH_WINDOW + 1));
+            let past_proposal =
+                make_foreign_proposal_with_commands(past_epoch, foreign_shard_group, vec![make_cmd(0x32, past_epoch)]);
+            let past_block_id = past_proposal.calculate_block_id();
+
+            let past_result = on_message_validate
+                .admit_or_park_foreign_proposal(
+                    &local_committee_info,
+                    RistrettoPublicKeyBytes::default(),
+                    ForeignProposalMessage::from(past_proposal),
+                )
+                .unwrap();
+            assert!(
+                !matches!(past_result, MessageValidationResult::ParkedProposal { .. }),
+                "past-epoch foreign proposal must not be parked or request missing transactions, got {past_result:?}"
+            );
+            assert!(
+                !store
+                    .with_read_tx(|tx| tx.foreign_parked_blocks_exists(&past_block_id))
+                    .unwrap()
             );
         }
     }

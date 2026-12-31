@@ -53,6 +53,7 @@ use crate::{
             TransferStatementParams,
         },
         substate::{SubstatesApi, ValidatorScanResult},
+        swap_pool::{SwapPoolApiError, get_tari_swap_reserves},
     },
     models::{
         AccountWithAddress,
@@ -80,6 +81,29 @@ const MERGED_STATEMENT_CREDIT_UTILISATION_PERCENT: u64 = 80;
 fn merged_statement_fits_credit(num_inputs: usize, num_outputs: usize, has_view_key: bool) -> bool {
     let budget = FREE_COMPUTE_GRACE_POINTS / 100 * MERGED_STATEMENT_CREDIT_UTILISATION_PERCENT;
     transfer_native_points_for_shape(num_inputs, num_outputs, has_view_key) <= budget
+}
+
+/// Names the pool address as the invalid parameter when the component is not a pool the fee can be swapped through, and
+/// keeps failures to read the pool as they are.
+fn fee_swap_pool_error(err: SwapPoolApiError) -> StealthTransferApiError {
+    match err {
+        SwapPoolApiError::SubstateApi(err) => err.into(),
+        SwapPoolApiError::NotAComponent { .. } |
+        SwapPoolApiError::NotALiquidityPool { .. } |
+        SwapPoolApiError::NeitherResourceIsTari { .. } |
+        SwapPoolApiError::InputResourceMismatch { .. } |
+        SwapPoolApiError::InsufficientPoolLiquidity { .. } |
+        SwapPoolApiError::NonPositiveDesiredOutput => StealthTransferApiError::InvalidParameter {
+            param: "pay_fee_with_swap.pool_address",
+            reason: err.to_string(),
+        },
+        SwapPoolApiError::IndexedValue(_) |
+        SwapPoolApiError::InsufficientVaults { .. } |
+        SwapPoolApiError::VaultNotFound { .. } |
+        SwapPoolApiError::NotAVault { .. } => StealthTransferApiError::UnexpectedIndexerResponse {
+            details: err.to_string(),
+        },
+    }
 }
 
 pub struct StealthTransferApi<'a, TSpec: WalletSdkSpec> {
@@ -815,6 +839,11 @@ impl<'a, TSpec: WalletSdkSpec> StealthTransferApi<'a, TSpec> {
 
         // Resolve the swap pool's dependent substates (e.g. its vaults) before entering the critical section
         let swap_pool_deps = if let Some(swap) = params.fee_params.pay_fee_with_swap.as_ref() {
+            // The swap is a top-level call that may carry the account owner's signature, and everything the component
+            // refers to is declared as a write input, so the component must be one whose code is known.
+            get_tari_swap_reserves(&self.substate_api, swap.pool_address, swap.input_resource)
+                .await
+                .map_err(fee_swap_pool_error)?;
             self.substate_api
                 .locate_dependent_substates(&[swap.pool_address.into()], true)
                 .await?

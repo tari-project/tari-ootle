@@ -59,7 +59,10 @@ use tari_ootle_walletd_client::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::handlers::HandlerContext;
+use crate::handlers::{
+    HandlerContext,
+    helpers::{OrJrpcNotFound, invalid_params},
+};
 
 /// Prefix all minted keys with this so the bearer-token router knows when to
 /// resolve via the api_keys table vs. decode as JWT, and so they're
@@ -178,33 +181,42 @@ pub async fn handle_create_api_key(
     context.authorize_user_only(token, &[Permission::Admin])?;
 
     if request.name.trim().is_empty() {
-        return Err(anyhow!("API key name must not be empty"));
+        return Err(invalid_params("name", Some("API key name must not be empty")));
     }
     if request
         .name
         .trim()
         .eq_ignore_ascii_case(crate::handlers::context::LOCAL_COOKIE_REQUESTER)
     {
-        return Err(anyhow!(
-            "API key name '{}' is reserved for the daemon's local cookie",
-            crate::handlers::context::LOCAL_COOKIE_REQUESTER
+        return Err(invalid_params(
+            "name",
+            Some(format!(
+                "API key name '{}' is reserved for the daemon's local cookie",
+                crate::handlers::context::LOCAL_COOKIE_REQUESTER
+            )),
         ));
     }
 
-    let permissions = Permissions::try_from(request.permissions.as_slice())
-        .map_err(|e| anyhow!("Invalid permissions in API key request: {e}"))?;
+    let permissions = Permissions::try_from(request.permissions.as_slice()).map_err(|e| {
+        invalid_params(
+            "permissions",
+            Some(format!("Invalid permissions in API key request: {e}")),
+        )
+    })?;
     if permissions.is_empty() {
-        return Err(anyhow!(
-            "API key must grant at least one permission; refusing to issue an unusable key"
+        return Err(invalid_params(
+            "permissions",
+            Some("API key must grant at least one permission; refusing to issue an unusable key"),
         ));
     }
-    reject_user_only_grants(&permissions)?;
+    reject_user_only_grants(&permissions).map_err(|e| invalid_params("permissions", Some(e)))?;
     // Granting Admin to an API key is allowed (the issuer already has it)
     // but is dangerous, so we require explicit acknowledgement so a UI
     // checkbox can be the gate rather than the JSON-RPC payload alone.
     if permissions.has_permission(&Permission::Admin) && !request.confirm_admin {
-        return Err(anyhow!(
-            "Granting the Admin permission to an API key requires `confirm_admin: true` in the request"
+        return Err(invalid_params(
+            "confirm_admin",
+            Some("Granting the Admin permission to an API key requires `confirm_admin: true` in the request"),
         ));
     }
 
@@ -214,11 +226,16 @@ pub async fn handle_create_api_key(
     let expires_at = request
         .expires_at
         .map(|secs| {
-            let ts = time::OffsetDateTime::from_unix_timestamp(secs)
-                .map_err(|e| anyhow!("Invalid expires_at unix timestamp {secs}: {e}"))?;
+            let ts = time::OffsetDateTime::from_unix_timestamp(secs).map_err(|e| {
+                invalid_params(
+                    "expires_at",
+                    Some(format!("Invalid expires_at unix timestamp {secs}: {e}")),
+                )
+            })?;
             if ts <= time::OffsetDateTime::now_utc() {
-                return Err(anyhow!(
-                    "expires_at must be in the future; refusing to mint an already-expired key"
+                return Err(invalid_params(
+                    "expires_at",
+                    Some("expires_at must be in the future; refusing to mint an already-expired key"),
                 ));
             }
             Ok(time::PrimitiveDateTime::new(ts.date(), ts.time()))
@@ -319,8 +336,9 @@ pub async fn handle_revoke_api_key(
         .store()
         .create_write_tx()
         .context("Failed to open write transaction")?;
-    tx.api_key_revoke(request.id).context("Failed to revoke api_key")?;
+    tx.api_key_revoke(request.id).or_jrpc_not_found()?;
     tx.commit().context("Failed to commit api_key revocation")?;
+    context.clear_api_key_last_used_bump(request.id);
 
     Ok(AuthRevokeApiKeyResponse {})
 }
@@ -669,5 +687,79 @@ mod shim_tests {
             tx.api_key_get_by_id(id).unwrap().last_used_at.unwrap()
         };
         assert!(third >= second);
+    }
+
+    #[tokio::test]
+    async fn revoke_api_key_maps_missing_and_revoked_ids_to_not_found_and_create_validates_params() {
+        use axum_jrpc::error::{JsonRpcError, JsonRpcErrorReason};
+
+        use crate::{handlers::test_support::TestDaemon, server::ApplicationErrorCode};
+
+        let daemon = TestDaemon::start().await;
+        let session = Some(&daemon.session);
+
+        // Invalid parameters on create must surface as InvalidParams rather than 500 GeneralError.
+        for bad_req in [
+            AuthCreateApiKeyRequest {
+                name: "   ".to_string(),
+                permissions: vec!["accounts:read".to_string()],
+                expires_at: None,
+                confirm_admin: false,
+            },
+            AuthCreateApiKeyRequest {
+                name: "empty-perms".to_string(),
+                permissions: vec![],
+                expires_at: None,
+                confirm_admin: false,
+            },
+            AuthCreateApiKeyRequest {
+                name: "unconfirmed-admin".to_string(),
+                permissions: vec!["admin".to_string()],
+                expires_at: None,
+                confirm_admin: false,
+            },
+            AuthCreateApiKeyRequest {
+                name: "already-expired".to_string(),
+                permissions: vec!["accounts:read".to_string()],
+                expires_at: Some(0),
+                confirm_admin: false,
+            },
+        ] {
+            let err = handle_create_api_key(&daemon.context, session, bad_req)
+                .await
+                .unwrap_err();
+            let jrpc = err
+                .downcast_ref::<JsonRpcError>()
+                .unwrap_or_else(|| panic!("expected InvalidParams JsonRpcError, got: {err:?}"));
+            assert!(matches!(jrpc.error_reason(), JsonRpcErrorReason::InvalidParams));
+        }
+
+        let created = handle_create_api_key(&daemon.context, session, AuthCreateApiKeyRequest {
+            name: "revocable".to_string(),
+            permissions: vec!["accounts:read".to_string()],
+            expires_at: None,
+            confirm_admin: false,
+        })
+        .await
+        .unwrap();
+
+        handle_revoke_api_key(&daemon.context, session, AuthRevokeApiKeyRequest { id: created.id })
+            .await
+            .unwrap();
+
+        for missing_or_revoked_id in [created.id, 999_999] {
+            let err = handle_revoke_api_key(&daemon.context, session, AuthRevokeApiKeyRequest {
+                id: missing_or_revoked_id,
+            })
+            .await
+            .unwrap_err();
+            let jrpc = err
+                .downcast_ref::<JsonRpcError>()
+                .unwrap_or_else(|| panic!("expected NotFound JsonRpcError, got: {err:?}"));
+            assert!(matches!(
+                jrpc.error_reason(),
+                JsonRpcErrorReason::ApplicationError(code) if code == ApplicationErrorCode::NotFound as i32
+            ));
+        }
     }
 }

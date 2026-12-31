@@ -78,11 +78,13 @@ impl<T: SessionData + Clone> SessionStore<T> {
         Ok(session_id)
     }
 
-    /// Removes session, if it does not exists, this call have no effect.
+    /// Removes and returns a non-expired session by ID. Expired entries are still evicted from storage and treated as
+    /// not found.
     pub async fn remove(&self, session_id: &str) -> Result<T, SessionStoreError> {
         let mut sessions = self.sessions.write().await;
         sessions
             .remove(session_id)
+            .filter(|session| !self.is_expired(session))
             .ok_or_else(|| SessionStoreError::SessionNotFound {
                 session_id: session_id.to_string(),
             })
@@ -193,5 +195,20 @@ mod tests {
         store.remove(&session_id).await.unwrap();
         assert!(store.remove(&session_id).await.is_err());
         assert!(store.sessions.read().await.by_age.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_sessions_are_rejected_and_cleaned_up_on_remove() {
+        let store = SessionStore::new(Duration::from_millis(1), 64);
+        let expired = store.add(TestSession(Instant::now())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        assert!(
+            store.remove(&expired).await.is_err(),
+            "remove must not return a session past its TTL"
+        );
+        let sessions = store.sessions.read().await;
+        assert!(!sessions.by_id.contains_key(&expired));
+        assert!(sessions.by_age.is_empty());
     }
 }

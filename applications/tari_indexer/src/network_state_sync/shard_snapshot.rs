@@ -74,6 +74,11 @@ impl ShardSnapshot {
         last_leaf_proof: &[u8],
     ) -> Result<Vec<SnapshotSubstate>, SnapshotError> {
         if substates.is_empty() {
+            if !last_leaf_proof.is_empty() {
+                return Err(SnapshotError::Malformed(
+                    "an empty snapshot page carries a leaf proof".to_string(),
+                ));
+            }
             return Ok(Vec::new());
         }
         let mut staged = Vec::new();
@@ -93,9 +98,13 @@ impl ShardSnapshot {
                     "{substate_id} carries template metadata, though it is not a template"
                 )));
             }
+            if is_template && data.value.value().is_some_and(|v| v.as_template().is_none()) {
+                return Err(SnapshotError::Malformed(format!(
+                    "{substate_id} carries a non-template substate value"
+                )));
+            }
             let is_indexed = self.value_filters.contains_substate(&substate_id);
-            let carries_value = data.value.value().is_some() || (is_template && data.template_metadata.is_some());
-            if is_indexed && !carries_value {
+            if !carries_selected_data(self.value_filters, is_template, &data) {
                 return Err(SnapshotError::ValueWithheld { substate_id });
             }
             let staged_substate = is_indexed.then(|| rpc::SubstateData::from(data.clone()).encode_to_vec());
@@ -146,6 +155,19 @@ impl ShardSnapshot {
             });
         }
         Ok(self.leaf)
+    }
+}
+
+fn carries_selected_data(value_filters: SubstateValueFilterFlags, is_template: bool, data: &SubstateData) -> bool {
+    if is_template {
+        let has_binary = !value_filters.contains(SubstateValueFilterFlags::TEMPLATE) || data.value.value().is_some();
+        let has_metadata =
+            !value_filters.contains(SubstateValueFilterFlags::TEMPLATE_METADATA) || data.template_metadata.is_some();
+        has_binary && has_metadata
+    } else if value_filters.contains_substate(&data.substate_id) {
+        data.value.value().is_some()
+    } else {
+        true
     }
 }
 
@@ -518,6 +540,114 @@ mod tests {
         let mut snapshot = state.snapshot();
         assert!(matches!(
             state.add_pages(&mut snapshot, &tampered, 100),
+            Err(SnapshotError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_template_sent_without_requested_metadata_is_withheld() {
+        let state = ShardState::new();
+        let mut without_metadata = state.substates.clone();
+        let index = without_metadata
+            .iter()
+            .position(|substate| !substate.substate.as_ref().unwrap().template_metadata.is_empty())
+            .unwrap();
+        let epoch = Epoch::from(without_metadata[index].created_epoch.unwrap());
+        let id = SubstateData::try_from(without_metadata[index].substate.clone().unwrap())
+            .unwrap()
+            .substate_id;
+        let (_, value) = (0..3u8)
+            .map(template)
+            .find(|(candidate_id, _)| *candidate_id == id)
+            .unwrap();
+        // Sending the full template value with `template_metadata: None` hashes to the same JMT leaf via
+        // `to_tree_change`, so `add_page` must reject the missing metadata when `TEMPLATE_METADATA` is requested.
+        without_metadata[index] = rpc::SnapshotSubstate {
+            substate: Some(
+                SubstateData {
+                    substate_id: id,
+                    version: SubstateVersion::ZERO,
+                    value: SubstateValueOrHash::Value(Box::new(value)),
+                    template_metadata: None,
+                }
+                .into(),
+            ),
+            created_epoch: Some(epoch.into()),
+        };
+
+        let mut snapshot = state.snapshot();
+        assert!(matches!(
+            state.add_pages(&mut snapshot, &without_metadata, 100),
+            Err(SnapshotError::ValueWithheld { .. })
+        ));
+    }
+
+    #[test]
+    fn a_template_sent_without_requested_binary_is_withheld() {
+        let state = ShardState::new();
+        for requested in [
+            SubstateValueFilterFlags::COMPONENT | SubstateValueFilterFlags::TEMPLATE,
+            SubstateValueFilterFlags::COMPONENT |
+                SubstateValueFilterFlags::TEMPLATE |
+                SubstateValueFilterFlags::TEMPLATE_METADATA,
+        ] {
+            let mut snapshot = ShardSnapshot::new(NETWORK, leaf_with_root(state.root), requested);
+            assert!(
+                matches!(
+                    state.add_pages(&mut snapshot, &state.substates, 100),
+                    Err(SnapshotError::ValueWithheld { .. })
+                ),
+                "expected ValueWithheld under {requested:?}"
+            );
+        }
+
+        // Serving both the binary and the metadata satisfies `TEMPLATE | TEMPLATE_METADATA`.
+        let both_filters = SubstateValueFilterFlags::COMPONENT |
+            SubstateValueFilterFlags::TEMPLATE |
+            SubstateValueFilterFlags::TEMPLATE_METADATA;
+        let mut with_binaries = state.substates.clone();
+        for entry in &mut with_binaries {
+            let mut data = SubstateData::try_from(entry.substate.clone().unwrap()).unwrap();
+            if data.substate_id.is_template() {
+                let (_, value) = (0..3u8)
+                    .map(template)
+                    .find(|(candidate_id, _)| *candidate_id == data.substate_id)
+                    .unwrap();
+                data.value = SubstateValueOrHash::Value(Box::new(value));
+                entry.substate = Some(data.into());
+            }
+        }
+        let mut snapshot = ShardSnapshot::new(NETWORK, leaf_with_root(state.root), both_filters);
+        let staged = state.add_pages(&mut snapshot, &with_binaries, 100).unwrap();
+        assert_eq!(staged.len(), 23);
+        assert_eq!(snapshot.finish().unwrap(), leaf_with_root(state.root));
+    }
+
+    #[test]
+    fn an_empty_page_carrying_a_leaf_proof_is_malformed() {
+        let mut snapshot = ShardSnapshot::new(NETWORK, leaf_with_root(TreeHash::zero()), filters());
+        assert!(snapshot.add_page(Vec::new(), &[]).unwrap().is_empty());
+        assert!(matches!(
+            snapshot.add_page(Vec::new(), &[0x01]),
+            Err(SnapshotError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_template_carrying_a_non_template_value_is_malformed() {
+        let state = ShardState::new();
+        let mut wrong_kind = state.substates.clone();
+        let index = wrong_kind
+            .iter()
+            .position(|substate| !substate.substate.as_ref().unwrap().template_metadata.is_empty())
+            .unwrap();
+        let mut data = SubstateData::try_from(wrong_kind[index].substate.take().unwrap()).unwrap();
+        data.value = SubstateValueOrHash::Value(Box::new(SubstateValue::NonFungible(NonFungibleContainer::no_data())));
+        wrong_kind[index].substate = Some(data.into());
+
+        let mut snapshot = state.snapshot();
+        assert!(matches!(
+            state.add_pages(&mut snapshot, &wrong_kind, 100),
             Err(SnapshotError::Malformed(_))
         ));
     }

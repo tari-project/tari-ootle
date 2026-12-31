@@ -380,3 +380,54 @@ fn block_diffs_follow_commits_and_snapshots() {
         "a read view lost changes removed after it was opened"
     );
 }
+
+#[test]
+fn block_diffs_repeated_same_version_up_returns_latest_value() {
+    let (db, _tmp) = create_rocksdb();
+    let mut tx = db.create_write_tx().unwrap();
+
+    let chain = create_chain(10);
+    commit_chain(&mut tx, &chain);
+
+    let substate_id = create_random_substate_id();
+    let version = SubstateVersion::ZERO;
+    let first_value = build_substate_value(None);
+    let second_value = build_substate_value(None);
+    assert_ne!(
+        tari_bor::encode(&first_value).unwrap(),
+        tari_bor::encode(&second_value).unwrap()
+    );
+
+    let shard = chain[8].shard_group().start();
+    tx.block_diffs_insert(chain[8].id(), &[
+        SubstateChange::Up {
+            id: substate_id.clone(),
+            shard,
+            substate: Box::new(Substate::new(version, first_value)),
+        },
+        SubstateChange::Up {
+            id: substate_id.clone(),
+            shard,
+            substate: Box::new(Substate::new(version, second_value.clone())),
+        },
+    ])
+    .unwrap();
+
+    let expected_bytes = tari_bor::encode(&second_value).unwrap();
+    let versioned = VersionedSubstateId::new(substate_id.clone(), version);
+    let chain9 = tx.pending_chain_get(chain[9].id()).unwrap();
+
+    for got in [
+        tx.block_diffs_get_last_change_for_substate(chain[9].id(), &substate_id)
+            .unwrap(),
+        tx.block_diffs_get_change_for_versioned_substate(chain[9].id(), &versioned)
+            .unwrap(),
+        tx.block_diffs_get_up_for_versioned_substate_in_chain(&chain9, &versioned)
+            .unwrap(),
+    ] {
+        let up_substate = got.into_up().expect("expected Up change");
+        assert_eq!(tari_bor::encode(up_substate.substate_value()).unwrap(), expected_bytes);
+    }
+
+    tx.rollback().unwrap();
+}

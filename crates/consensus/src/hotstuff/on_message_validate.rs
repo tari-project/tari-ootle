@@ -1386,6 +1386,7 @@ mod tests {
         };
         use tari_crypto::ristretto::RistrettoPublicKey;
         use tari_engine_types::{
+            commit_result::RejectReason,
             creation_check::CreationCheck,
             fees::ExhaustBurnRate,
             substate::{Substate, SubstateId},
@@ -2104,6 +2105,129 @@ mod tests {
                         "unpooled transaction with max_epoch == block_epoch must be resequenced into the pool even \
                          when epoch_state is at a later epoch"
                     );
+                    Ok::<_, HotStuffError>(())
+                })
+                .unwrap();
+        }
+
+        fn transaction_with_input_from(input_seed: u8, max_epoch: Epoch) -> TransactionRecord {
+            let input = SubstateId::Component(ComponentAddress::from_array([input_seed; ObjectKey::LENGTH]));
+            TransactionRecord::new(
+                Transaction::builder_localnet(max_epoch)
+                    .add_input(SubstateRequirement::unversioned(input))
+                    .build_and_seal(&tari_common_types::types::PrivateKey::from(1u64)),
+            )
+        }
+
+        fn committee_info(num_committees: u32, shard_group: ShardGroup, epoch: Epoch) -> CommitteeInfo {
+            CommitteeInfo::new(
+                NumPreshards::P256,
+                1,
+                num_committees,
+                shard_group,
+                epoch,
+                VotePower::of(1),
+            )
+        }
+
+        /// Stores `tx_rec` as a transaction that finalized with an abort in `epoch`.
+        fn store_finalized_abort(store: &TestStore, tx_rec: &TransactionRecord, epoch: Epoch) {
+            let pool = TransactionPool::<TestStore>::new();
+            let block = make_catch_up_proposal(epoch, ShardGroup::all_shards(NumPreshards::P256), *tx_rec.id()).block;
+            store
+                .with_write_tx(|tx| {
+                    tx_rec.save(tx)?;
+                    TransactionExecution::abort(tx_rec.id(), RejectReason::SubstateNotFound("test".to_string()))
+                        .for_block(block.as_leaf(), *tx_rec.id())
+                        .insert_if_required(tx)?;
+                    pool.insert_new_batched(tx, NumPreshards::P256, 1, [(tx_rec, Decision::Commit, true)])?;
+                    let pooled = pool.get_all(&**tx, usize::MAX)?;
+                    TransactionRecord::finalize_all(tx, epoch, pooled.iter().map(|rec| (rec, None)))?;
+                    pool.remove_all(tx, [tx_rec.id()])?;
+                    Ok::<_, HotStuffError>(())
+                })
+                .unwrap();
+        }
+
+        /// Asserts that the abort of `tx_id` is still recorded, and that epoch cleanup prunes the transaction.
+        fn assert_abort_is_kept_until_epoch_cleanup(store: &TestStore, tx_id: &TransactionId) {
+            store
+                .with_write_tx(|tx| {
+                    let decision = TransactionRecord::get_finalized_decision(&**tx, tx_id)?;
+                    assert!(decision.is_some_and(|d| d.is_abort()), "the abort must stay recorded");
+
+                    tx.epoch_cleanup(Epoch(100))?;
+                    assert!(
+                        !TransactionRecord::exists(&**tx, tx_id)?,
+                        "epoch cleanup must prune the transaction"
+                    );
+                    Ok::<_, HotStuffError>(())
+                })
+                .unwrap();
+        }
+
+        #[test]
+        fn pool_repair_that_refuses_an_expired_transaction_keeps_its_abort() {
+            let aborted_epoch = Epoch(1);
+            let current_epoch = Epoch(2);
+            let dir = tempfile::tempdir().unwrap();
+            let store = TestStore::open(dir.path(), DatabaseOptions::default()).unwrap();
+            let new_transactions = new_transactions_handler(&store);
+            let tx_rec = transaction_with_input_from(1, aborted_epoch);
+            store_finalized_abort(&store, &tx_rec, aborted_epoch);
+
+            let committee_info = committee_info(1, ShardGroup::all_shards(NumPreshards::P256), current_epoch);
+            let num_sequenced = store
+                .with_write_tx(|tx| {
+                    new_transactions.resequence_known_transactions(tx, current_epoch, [*tx_rec.id()], &committee_info)
+                })
+                .unwrap();
+
+            assert_eq!(num_sequenced, 0);
+            assert_abort_is_kept_until_epoch_cleanup(&store, tx_rec.id());
+        }
+
+        #[test]
+        fn pool_repair_keeps_the_abort_of_a_transaction_without_local_inputs() {
+            let epoch = Epoch(1);
+            let dir = tempfile::tempdir().unwrap();
+            let store = TestStore::open(dir.path(), DatabaseOptions::default()).unwrap();
+            let new_transactions = new_transactions_handler(&store);
+            let tx_rec = transaction_with_input_from(1, epoch);
+            store_finalized_abort(&store, &tx_rec, epoch);
+
+            let committee_info = NumPreshards::P256
+                .all_shard_groups_iter(2)
+                .map(|shard_group| committee_info(2, shard_group, epoch))
+                .find(|info| !tx_rec.is_involved_in_inputs(info))
+                .unwrap();
+            let num_sequenced = store
+                .with_write_tx(|tx| {
+                    new_transactions.resequence_known_transactions(tx, epoch, [*tx_rec.id()], &committee_info)
+                })
+                .unwrap();
+
+            assert_eq!(num_sequenced, 0);
+            assert_abort_is_kept_until_epoch_cleanup(&store, tx_rec.id());
+        }
+
+        #[test]
+        fn pool_repair_replaces_the_abort_of_a_transaction_it_sequences() {
+            let epoch = Epoch(1);
+            let dir = tempfile::tempdir().unwrap();
+            let store = TestStore::open(dir.path(), DatabaseOptions::default()).unwrap();
+            let new_transactions = new_transactions_handler(&store);
+            let tx_rec = transaction_with_input_from(1, epoch);
+            store_finalized_abort(&store, &tx_rec, epoch);
+
+            let committee_info = committee_info(1, ShardGroup::all_shards(NumPreshards::P256), epoch);
+            store
+                .with_write_tx(|tx| {
+                    let num_sequenced =
+                        new_transactions.resequence_known_transactions(tx, epoch, [*tx_rec.id()], &committee_info)?;
+                    assert_eq!(num_sequenced, 1);
+                    assert!(TransactionPool::<TestStore>::new().exists(&**tx, tx_rec.id())?);
+                    assert_eq!(TransactionRecord::get_finalized_decision(&**tx, tx_rec.id())?, None);
                     Ok::<_, HotStuffError>(())
                 })
                 .unwrap();

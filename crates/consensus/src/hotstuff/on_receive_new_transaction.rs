@@ -23,6 +23,8 @@ const LOG_TARGET: &str = "tari::ootle::consensus::hotstuff::on_receive_new_trans
 enum TransactionSource {
     /// Received from our own mempool, where it has already passed full validation.
     OwnMempool,
+    /// Already stored by this node after passing full validation, but absent from the transaction pool.
+    PoolRepair,
     /// Requested from a peer as a missing transaction; not yet validated locally.
     Requested,
 }
@@ -194,7 +196,7 @@ where TConsensusSpec: ConsensusSpec
                 current_epoch,
                 rec,
                 local_committee_info,
-                TransactionSource::OwnMempool,
+                TransactionSource::PoolRepair,
             )? {
                 batch.push(validate_data);
             }
@@ -241,27 +243,16 @@ where TConsensusSpec: ConsensusSpec
         // rather than on finalization keeps the outcome identical on every node regardless of what
         // its local records remember, so a proposal containing a previously-aborted id can never
         // split votes.
-        match TransactionRecord::get_finalized_decision(&**tx, rec.id())? {
+        let was_aborted = match TransactionRecord::get_finalized_decision(&**tx, rec.id())? {
             Some(decision) if decision.is_commit() => {
                 warn!(
                     target: LOG_TARGET, "Transaction {} is already committed. Consensus will ignore it.", rec.id()
                 );
                 return Ok(None);
             },
-            Some(_) => {
-                info!(
-                    target: LOG_TARGET,
-                    "🔄 Transaction {} was previously finalized as aborted. Removing the previous attempt and \
-                     sequencing it again.",
-                    rec.id()
-                );
-                // The aborted attempt's bookkeeping must not survive into the new lifecycle,
-                // otherwise the stale execution could be returned as this id's finalized result
-                // after the new attempt finalizes.
-                TransactionRecord::remove_finalized(tx, rec.id())?;
-            },
-            None => {},
-        }
+            Some(_) => true,
+            None => false,
+        };
 
         // The local records are only a cache: the receipt's existence in synced state proves the id
         // has committed even when this node's records no longer (or never) knew it — freshly synced
@@ -277,11 +268,13 @@ where TConsensusSpec: ConsensusSpec
             return Ok(None);
         }
 
-        // Mempool-originated transactions have already passed full validation; their structural properties are
-        // immutable, so only the epoch-dependent rules are re-checked. Peer-requested transactions have not been
+        // Mempool-originated and stored transactions have already passed full validation; their structural properties
+        // are immutable, so only the epoch-dependent rules are re-checked. Peer-requested transactions have not been
         // validated locally and are validated in full.
         let result = match source {
-            TransactionSource::OwnMempool => self.validator.validate_epoch(current_epoch, rec.transaction()),
+            TransactionSource::OwnMempool | TransactionSource::PoolRepair => {
+                self.validator.validate_epoch(current_epoch, rec.transaction())
+            },
             TransactionSource::Requested => self.validator.validate_full(current_epoch, rec.transaction()),
         };
 
@@ -293,8 +286,6 @@ where TConsensusSpec: ConsensusSpec
             return Ok(None);
         }
 
-        rec.save(tx)?;
-
         let is_involved_in_inputs_or_all_foreign_inputs = rec.is_involved_in_inputs(local_committee_info) ||
             rec.has_all_foreign_input_pledges(&**tx, local_committee_info)?;
 
@@ -304,7 +295,27 @@ where TConsensusSpec: ConsensusSpec
                 "Transaction {} has no local inputs or all foreign inputs. Will sequence once we have received the LocalAccept foreign proposal.",
                 rec.id()
             );
+            // Pool repair has nothing to pool here. The record is already stored, and an earlier abort stays this
+            // id's result until the transaction is submitted again.
+            if matches!(source, TransactionSource::PoolRepair) {
+                return Ok(None);
+            }
         }
+
+        if was_aborted {
+            info!(
+                target: LOG_TARGET,
+                "🔄 Transaction {} was previously finalized as aborted. Removing the previous attempt and sequencing \
+                 it again.",
+                rec.id()
+            );
+            // The aborted attempt's bookkeeping must not survive into the new lifecycle, otherwise the stale
+            // execution could be returned as this id's finalized result after the new attempt finalizes. Epoch
+            // cleanup finds the stored transaction through this bookkeeping, so it is removed only once the
+            // transaction is accepted.
+            TransactionRecord::remove_finalized(tx, rec.id())?;
+        }
+        rec.save(tx)?;
 
         Ok(Some(NewTransactionValidation {
             transaction: rec,

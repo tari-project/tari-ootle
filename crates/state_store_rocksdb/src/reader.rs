@@ -74,6 +74,7 @@ use tari_ootle_storage::{
         EpochCheckpoint,
         FinalizedTransactionInclusion,
         ForeignProposalRecord,
+        GrantedSubstateLock,
         LivenessCounters,
         LockedSubstateValue,
         PendingShardStateTreeDiff,
@@ -1785,6 +1786,27 @@ impl<'tx, TAddr: NodeAddressable + Serialize + DeserializeOwned + 'tx, R: RocksR
             item: "SubstateLock",
             key: format!("for substate {substate_id} in block {}", scope.leaf()),
         })
+    }
+
+    fn substate_locks_get_all_for_substate_in_chain(
+        &self,
+        scope: &PendingChain,
+        substate_id: &SubstateId,
+    ) -> Result<Vec<GrantedSubstateLock>, StorageError> {
+        self.debug_assert_chain_is_current(scope)?;
+        let pending = self.pending_state();
+
+        let mut held = Vec::new();
+        for (block_id, block, locks) in pending.locks.blocks_locking_substate(substate_id) {
+            if self.is_in_chain_scope(scope, block_id, block.epoch, block.height)? {
+                held.extend(locks.iter().map(|lock| GrantedSubstateLock {
+                    lock: *lock,
+                    epoch: block.epoch,
+                    height: block.height,
+                }));
+            }
+        }
+        Ok(held)
     }
 
     fn pending_state_tree_diffs_get_all_up_to_commit_block(

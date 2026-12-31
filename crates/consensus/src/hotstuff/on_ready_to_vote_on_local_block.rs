@@ -1731,7 +1731,7 @@ mod tests {
                     catch_up_page_bytes: crate::hotstuff::DEFAULT_CATCH_UP_PAGE_BYTES,
                 };
                 let (tx_events, _rx_events) = broadcast::channel(16);
-                let manager = ConsensusTransactionManager::new(NoopExecutor, NETWORK, 2160, usize::MAX, usize::MAX);
+                let manager = ConsensusTransactionManager::new(NoopExecutor, NETWORK, 2160, usize::MAX, usize::MAX, 30);
                 let voter = OnReadyToVoteOnLocalBlock::new(
                     RistrettoPublicKey::default(),
                     config,

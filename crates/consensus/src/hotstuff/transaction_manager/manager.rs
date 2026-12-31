@@ -73,6 +73,7 @@ pub struct ConsensusTransactionManager<TExecutor, TStateStore> {
     max_transaction_validity_epochs: u64,
     max_transaction_pledge_bytes: usize,
     max_transaction_input_load_bytes: usize,
+    max_cross_shard_lock_wait_blocks: u64,
     _store: PhantomData<TStateStore>,
 }
 
@@ -85,6 +86,7 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
         max_transaction_validity_epochs: u64,
         max_transaction_pledge_bytes: usize,
         max_transaction_input_load_bytes: usize,
+        max_cross_shard_lock_wait_blocks: u64,
     ) -> Self {
         Self {
             executor,
@@ -93,8 +95,75 @@ impl<TStateStore: StateStore, TExecutor: BlockTransactionExecutor<TStateStore>>
             max_transaction_validity_epochs,
             max_transaction_pledge_bytes,
             max_transaction_input_load_bytes,
+            max_cross_shard_lock_wait_blocks,
             _store: PhantomData,
         }
+    }
+
+    /// The abort for a transaction whose local inputs are locked by other transactions, if it has waited on them for
+    /// as long as it may, or `None` if it keeps waiting.
+    ///
+    /// A transaction with a foreign input may hold a lock in another shard group while it waits here, so it may be
+    /// part of a cycle of cross-shard transactions that each wait on the next. The one with the lowest id in any cycle
+    /// waits on a higher id, so aborting a transaction that waits too long on a higher id breaks every cycle. The
+    /// transaction holds no lock in this shard group and has not been prepared by it, so this shard group is free to
+    /// abort it.
+    ///
+    /// The proposer measures the wait at the block it extends and a replica at the proposed block, which is later. A
+    /// wait that is too long for the proposer is therefore too long for every replica.
+    pub fn abort_if_lock_wait_expired<TTx: StateStoreReadTransaction>(
+        &self,
+        store: &PendingSubstateStore<TTx>,
+        local_committee_info: &CommitteeInfo,
+        transaction: &Transaction,
+        transaction_id: &TransactionId,
+        chain_tip: &LeafBlock,
+    ) -> Result<Option<TransactionExecution>, BlockTransactionExecutorError> {
+        let has_foreign_input = transaction
+            .all_inputs_iter()
+            .any(|input| !local_committee_info.includes_substate_id(input.substate_id()));
+        if !has_foreign_input {
+            return Ok(None);
+        }
+
+        for input in transaction.all_inputs_iter() {
+            if !local_committee_info.includes_substate_id(input.substate_id()) {
+                continue;
+            }
+            let is_write = input.is_write() && !input.substate_id().is_read_only();
+            let locks = store
+                .read_transaction()
+                .substate_locks_get_all_for_substate_in_chain(store.parent_chain(), input.substate_id())?;
+            let expired = locks.iter().find(|held| {
+                (is_write || !held.lock.is_read()) &&
+                    !held.lock.is_local_only() &&
+                    transaction_id < held.lock.transaction_id() &&
+                    held.is_held_longer_than(
+                        self.max_cross_shard_lock_wait_blocks,
+                        chain_tip.epoch(),
+                        chain_tip.height(),
+                    )
+            });
+            if let Some(held) = expired {
+                warn!(
+                    target: LOG_TARGET,
+                    "⚠️ PREPARE: Transaction {transaction_id} is ABORTED: input {} has been locked since {}/{} by {}",
+                    input.substate_id(),
+                    held.epoch,
+                    held.height,
+                    held.lock,
+                );
+                return Ok(Some(TransactionExecution::abort(
+                    transaction_id,
+                    RejectReason::FailedToLockInputs(format!(
+                        "another cross-shard transaction has held a lock on an input for more than {} blocks",
+                        self.max_cross_shard_lock_wait_blocks
+                    )),
+                )));
+            }
+        }
+
+        Ok(None)
     }
 
     /// Loads the transaction's local inputs, counting them toward what the block loads. Returns the loaded inputs,
@@ -1539,7 +1608,7 @@ mod tests {
     }
 
     fn manager() -> ConsensusTransactionManager<RefusingExecutor, RocksDbStateStore<String>> {
-        ConsensusTransactionManager::new(RefusingExecutor, Network::LocalNet, 2160, usize::MAX, usize::MAX)
+        ConsensusTransactionManager::new(RefusingExecutor, Network::LocalNet, 2160, usize::MAX, usize::MAX, 30)
     }
 
     fn calling(component: ComponentAddress) -> PledgedTransaction {
@@ -2021,6 +2090,7 @@ mod tests {
                     2160,
                     usize::MAX,
                     usize::MAX,
+                    30,
                 );
                 let ResolvedTransactionInputs::OnlyLocalInputs { local_versions } =
                     manager.resolve_inputs(&mut store, transaction, &committee)?
@@ -2496,6 +2566,7 @@ mod tests {
                 2160,
                 usize::MAX,
                 usize::MAX,
+                30,
             );
             let prepared = manager.prepare_multishard_from_execution(
                 &mut store,
@@ -2565,6 +2636,7 @@ mod tests {
                 2160,
                 usize::MAX,
                 usize::MAX,
+                30,
             );
             let prepared = manager.prepare_multishard_from_execution(
                 &mut store,
@@ -2696,6 +2768,7 @@ mod tests {
                 2160,
                 usize::MAX,
                 usize::MAX,
+                30,
             );
             let prepared = match entry {
                 PrepareEntry::LocalInputs => {
@@ -3002,6 +3075,7 @@ mod tests {
                     2160,
                     usize::MAX,
                     usize::MAX,
+                    30,
                 );
                 let ResolvedTransactionInputs::OnlyLocalInputs { local_versions } =
                     manager.resolve_inputs(&mut store, &transaction, &committee)?
@@ -3281,6 +3355,7 @@ mod tests {
                 2160,
                 usize::MAX,
                 usize::MAX,
+                30,
             );
             manager.prepare_local_input_transaction(
                 store,

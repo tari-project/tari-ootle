@@ -11,7 +11,9 @@ use tari_engine_types::{
     substate::{SubstateId, SubstateValue},
 };
 use tari_ootle_common_types::{
+    Epoch,
     LockIntent,
+    NodeHeight,
     SubstateAddress,
     SubstateLockType,
     SubstateRequirementRef,
@@ -88,6 +90,31 @@ impl fmt::Display for SubstateLock {
             "SubstateLock(version: {}, lock_flag: {}, is_local_only: {}, transaction_id: {})",
             self.version, self.lock_type, self.is_local_only, self.transaction_id,
         )
+    }
+}
+
+/// A lock and the position in the chain of the block that granted it.
+#[derive(Debug, Clone, Copy)]
+pub struct GrantedSubstateLock {
+    pub lock: SubstateLock,
+    pub epoch: Epoch,
+    pub height: NodeHeight,
+}
+
+impl GrantedSubstateLock {
+    /// Whether the lock has been held for more than `max_blocks` blocks at the chain position `tip_epoch`,
+    /// `tip_height`.
+    ///
+    /// Heights restart at zero each epoch. In the epoch after the one that granted the lock, only that epoch's blocks
+    /// are counted, and a lock held through a whole epoch counts as held for longer than any limit. A later tip never
+    /// turns the answer from true to false.
+    pub fn is_held_longer_than(&self, max_blocks: u64, tip_epoch: Epoch, tip_height: NodeHeight) -> bool {
+        match tip_epoch.as_u64().checked_sub(self.epoch.as_u64()) {
+            None => false,
+            Some(0) => tip_height.as_u64().saturating_sub(self.height.as_u64()) > max_blocks,
+            Some(1) => tip_height.as_u64() > max_blocks,
+            Some(_) => true,
+        }
     }
 }
 
@@ -198,5 +225,35 @@ mod tests {
             assert!(input_lock.satisfies_requirements(versioned_req));
             assert!(input_lock.satisfies_requirements(unversioned_req));
         }
+    }
+
+    fn granted_at(epoch: u64, height: u64) -> GrantedSubstateLock {
+        GrantedSubstateLock {
+            lock: SubstateLock::new(
+                TransactionId::default(),
+                SubstateVersion::ZERO,
+                SubstateLockType::Read,
+                false,
+            ),
+            epoch: Epoch(epoch),
+            height: NodeHeight(height),
+        }
+    }
+
+    #[test]
+    fn a_lock_is_held_longer_than_the_limit_once_that_many_blocks_have_passed() {
+        let held = granted_at(1, 10);
+        assert!(!held.is_held_longer_than(5, Epoch(1), NodeHeight(10)));
+        assert!(!held.is_held_longer_than(5, Epoch(1), NodeHeight(15)));
+        assert!(held.is_held_longer_than(5, Epoch(1), NodeHeight(16)));
+    }
+
+    #[test]
+    fn the_wait_is_bounded_across_epochs_although_heights_restart() {
+        let held = granted_at(1, 100);
+        assert!(!held.is_held_longer_than(5, Epoch(2), NodeHeight(5)));
+        assert!(held.is_held_longer_than(5, Epoch(2), NodeHeight(6)));
+        assert!(held.is_held_longer_than(5, Epoch(3), NodeHeight(0)));
+        assert!(!held.is_held_longer_than(5, Epoch(0), NodeHeight(1_000)));
     }
 }

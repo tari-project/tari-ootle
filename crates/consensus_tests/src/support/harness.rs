@@ -727,6 +727,7 @@ impl TestBuilder {
                     probation_base_blocks: 100,
                     probation_max_backoff_exp: 6,
                     max_transaction_validity_epochs: 100,
+                    max_cross_shard_lock_wait_blocks: ConsensusConstants::DEVNET.max_cross_shard_lock_wait_blocks,
                     // Keep the weight budget effectively unbounded in tests so behaviour stays
                     // count-limited (as before) unless a test specifically exercises the weight budget.
                     max_block_weight: 1_000_000,

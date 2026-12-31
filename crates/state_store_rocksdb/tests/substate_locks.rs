@@ -1021,3 +1021,37 @@ fn reopen(db: RocksDbStateStore<String>, tmp: &tempfile::TempDir) -> RocksDbStat
     drop(db);
     RocksDbStateStore::open(tmp.path().join("rocksdb"), DatabaseOptions::default()).unwrap()
 }
+
+#[test]
+fn every_holder_of_a_substate_in_the_chain_is_returned() {
+    let (db, _tmp) = create_rocksdb();
+    let mut tx = db.create_write_tx().unwrap();
+
+    let chain = create_chain(10);
+    commit_chain(&mut tx, &chain);
+    let b2 = chain[2].as_leaf();
+    let b9 = chain[9].as_leaf();
+    let substate_id = create_random_substate_id();
+    let (first, second) = ordered_transaction_ids();
+    let read = |id| SubstateLock::new(id, SubstateVersion::new(0), SubstateLockType::Read, false);
+    tx.substate_locks_insert_all(&b2, &IndexMap::from([(substate_id.clone(), vec![read(first)])]))
+        .unwrap();
+    tx.substate_locks_insert_all(&b9, &IndexMap::from([(substate_id.clone(), vec![read(second)])]))
+        .unwrap();
+
+    let held_at = |leaf: &LeafBlock| {
+        let scope = tx.pending_chain_get(leaf.block_id()).unwrap();
+        let mut held = tx
+            .substate_locks_get_all_for_substate_in_chain(&scope, &substate_id)
+            .unwrap()
+            .into_iter()
+            .map(|held| (*held.lock.transaction_id(), held.height))
+            .collect::<Vec<_>>();
+        held.sort();
+        held
+    };
+    assert_eq!(held_at(&b9), vec![(first, b2.height()), (second, b9.height())]);
+    assert_eq!(held_at(&chain[8].as_leaf()), vec![(first, b2.height())]);
+
+    tx.rollback().unwrap();
+}

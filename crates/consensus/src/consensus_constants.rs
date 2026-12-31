@@ -235,7 +235,18 @@ pub struct ConsensusConstants {
     /// consensus sequencing. CONSENSUS RULE: must be uniform network-wide, otherwise nodes
     /// diverge on which transactions may be sequenced.
     pub max_transaction_validity_epochs: u64,
+    /// The most blocks for which a cross-shard transaction waits on a lock held by another cross-shard transaction
+    /// with a higher id. Shard groups lock independently, so transactions can hold a lock in one group while waiting
+    /// for one in another and never finish. Every such cycle has a transaction waiting on a higher id, and aborting
+    /// it lets the others finish. Counted in blocks of the local shard group from the block that granted the lock.
+    /// Must be well above the blocks a cross-shard transaction normally holds its locks for, including while a
+    /// foreign shard group replaces failed leaders, or transactions that would have committed abort. CONSENSUS RULE:
+    /// must be uniform network-wide, otherwise nodes diverge on which transactions abort.
+    pub max_cross_shard_lock_wait_blocks: u64,
 }
+
+/// See [`ConsensusConstants::max_cross_shard_lock_wait_blocks`].
+const MAX_CROSS_SHARD_LOCK_WAIT_BLOCKS: u64 = 30;
 
 impl ConsensusConstants {
     /// The committee size [`Self::DEVNET`] is built at. A devnet that wants another size sets it in a
@@ -294,6 +305,7 @@ impl ConsensusConstants {
         max_block_validation_foreign_proposal_bytes: MAX_BLOCK_VALIDATION_FOREIGN_PROPOSAL_BYTES,
         exhaust_burn_rate: ExhaustBurnRate::new(500), // 5%
         max_transaction_validity_epochs: 2160,
+        max_cross_shard_lock_wait_blocks: MAX_CROSS_SHARD_LOCK_WAIT_BLOCKS,
     };
     pub const MAINNET: Self = Self {
         // Minotari's `coinbase_min_maturity` (720) plus 60 blocks (~2 hours) of margin. Must stay a
@@ -354,6 +366,7 @@ impl ConsensusConstants {
         max_block_validation_foreign_proposal_bytes: MAX_BLOCK_VALIDATION_FOREIGN_PROPOSAL_BYTES,
         exhaust_burn_rate: ExhaustBurnRate::new(10_000), // 100%
         max_transaction_validity_epochs: 2160,
+        max_cross_shard_lock_wait_blocks: MAX_CROSS_SHARD_LOCK_WAIT_BLOCKS,
     };
     pub const TESTNET: Self = Self {
         base_layer_confirmations: 100,
@@ -406,6 +419,7 @@ impl ConsensusConstants {
         max_block_validation_foreign_proposal_bytes: MAX_BLOCK_VALIDATION_FOREIGN_PROPOSAL_BYTES,
         exhaust_burn_rate: ExhaustBurnRate::new(500), // 5%
         max_transaction_validity_epochs: 2160,
+        max_cross_shard_lock_wait_blocks: MAX_CROSS_SHARD_LOCK_WAIT_BLOCKS,
     };
 
     pub const fn mainnet() -> Self {
@@ -472,6 +486,7 @@ impl ConsensusConstants {
             max_block_validation_foreign_proposal_bytes: MAX_BLOCK_VALIDATION_FOREIGN_PROPOSAL_BYTES,
             exhaust_burn_rate: ExhaustBurnRate::new(500), // 5%
             max_transaction_validity_epochs: 2160,
+            max_cross_shard_lock_wait_blocks: MAX_CROSS_SHARD_LOCK_WAIT_BLOCKS,
         }
     }
 

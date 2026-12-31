@@ -13,6 +13,8 @@ mod catch_up_rewind;
 #[cfg(test)]
 mod consensus;
 #[cfg(test)]
+mod cross_shard_lock_cycle;
+#[cfg(test)]
 mod deferred_lock_conflict;
 #[cfg(test)]
 mod dummy_blocks;
